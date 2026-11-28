@@ -9,6 +9,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fail } from "./errors.mjs";
+import { isEpisodeId } from "./util.mjs";
 import { QUALITIES } from "./stream.mjs";
 import { transcodeAvailable, stageVvcInput, stageHevcInput, stageHevcStream, pumpHevcStream, hevcTranscodeEnabled, dropStage, h264Args } from "./transcode.mjs";
 
@@ -244,7 +245,7 @@ function checkParams(req, quality) {
 // GET /api/tc/:epId/:q/index.m3u8 —— 返回（并在需要时启动）该档位的转码清单。
 export async function serveTranscodePlaylist({ provider, epId, quality, req, res, logger, authSuffix = "" }) {
   checkParams(req, quality);
-  if (!/^\d{1,30}$/.test(String(epId))) throw fail("BAD_INPUT", "剧集 id 无效");
+  if (!isEpisodeId(epId)) throw fail("BAD_INPUT", "剧集 id 无效");
   const job = await createJob({ provider, epId, quality, logger });
   job.lastAccess = Date.now();
   const ok = await waitForPlaylist(job, job.state === "done" ? 2000 : 25000);

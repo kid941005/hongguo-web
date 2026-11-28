@@ -7,7 +7,7 @@ import axios from "axios";
 import { fail } from "./errors.mjs";
 import { createOfficial, dataDir } from "./official.mjs";
 import { createDeviceStore } from "./device.mjs";
-import { withTimeout } from "./util.mjs";
+import { withTimeout, isEpisodeId } from "./util.mjs";
 import {
   acquire,
   breakerSeconds,
@@ -38,6 +38,7 @@ const VENDOR_EXPORTS = [
   "itemToCard",
   "appSearchPage",
   "appSeriesSeasons",
+  "appSeriesEpisodes",
   "APP_DEVICE",
   "websiteSearch",
   "routerData",
@@ -50,6 +51,7 @@ const VENDOR_EXPORTS = [
   "pageCache",
   "appSearchCache",
   "rankPageRich",
+  "rankPayload",
   "rule",
   "CATEGORIES",
   "CATEGORY_CONFIG",
@@ -207,6 +209,105 @@ async function seriesSeasons(rawId) {
   return task;
 }
 
+// ---- 官方 App：短剧「全量分集列表」 ----
+// 官网 SSR 只给 accessible_episode_cnt 集（实测 3 集，且分集 id 是 v1_ token，
+// 官方播放接口不认）；App 的 video_tab/multi_video_detail 通道才给全量分集，
+// 且每集是官方播放接口唯一接受的「数字 vid」。
+// 与 App 搜索/季表共用同一设备身份；空正文（风控）时同样换身份重试一次。
+const EPISODE_TTL = 10 * 60 * 1000;
+const EPISODE_NEGATIVE_TTL = 5 * 60 * 1000;
+const EPISODE_NEGATIVE_CODES = /EPISODE_REJECTED|EPISODE_EMPTY|EPISODE_INDEX_GAP|INVALID_SERIES_ID/;
+const episodeCache = new Map();
+const episodePending = new Map();
+
+// 把 App 返回的分集行归一成服务内部的分集结构；格式异常一律抛「分集数据异常」。
+export function toEpisodeList(rows) {
+  const list = Array.isArray(rows) ? rows : [];
+  const episodes = list.map((row, position) => {
+    const id = String((row && (row.vid ?? row.id)) || "");
+    const number = Number(row && row.index) > 0 ? Number(row.index) : position + 1;
+    return {
+      id,
+      title: `第 ${number} 集`,
+      number,
+      duration: Number((row && row.duration) || 0) || 0,
+    };
+  });
+  if (!episodes.length) throw new Error("分集数据异常");
+  if (episodes.some((e) => !isEpisodeId(e.id))) throw new Error("分集数据异常");
+  if (new Set(episodes.map((e) => e.id)).size !== episodes.length) throw new Error("分集数据异常");
+  return episodes;
+}
+
+async function seriesEpisodes(rawId) {
+  const id = String(rawId == null ? "" : rawId).replace(/^hongguo:/, "");
+  if (!/^[1-9]\d{9,29}$/.test(id)) throw fail("BAD_INPUT", "剧集 id 无效");
+  const cached = episodeCache.get(id);
+  if (cached && Date.now() - cached.at < (cached.ttl || EPISODE_TTL)) return cached.value;
+  if (episodePending.has(id)) return episodePending.get(id);
+  const task = (async () => {
+    useAppIdentity(await devices.get({ maxAgeMs: APP_IDENTITY_MAX_AGE }));
+    let result;
+    try {
+      result = await api.appSeriesEpisodes(id);
+    } catch (error) {
+      const message = String((error && error.message) || "");
+      if (!APP_EMPTY_BODY.test(message)) {
+        if (EPISODE_NEGATIVE_CODES.test(message)) {
+          episodeCache.set(id, { at: Date.now(), value: null, ttl: EPISODE_NEGATIVE_TTL });
+          while (episodeCache.size > 200) episodeCache.delete(episodeCache.keys().next().value);
+        }
+        throw error;
+      }
+      // 空正文 = 身份被风控：换一对身份重试一次。
+      const rotated = await devices.rotate("episode-risk");
+      if (rotated.rotated && rotated.identity) useAppIdentity(rotated.identity);
+      else useAppIdentity(await devices.get({ maxAgeMs: APP_IDENTITY_MAX_AGE }));
+      result = await api.appSeriesEpisodes(id);
+    }
+    const value = {
+      ...result,
+      episodes: toEpisodeList(result && result.episodes),
+    };
+    episodeCache.set(id, { at: Date.now(), value });
+    while (episodeCache.size > 200) episodeCache.delete(episodeCache.keys().next().value);
+    return value;
+  })().finally(() => episodePending.delete(id));
+  episodePending.set(id, task);
+  return task;
+}
+
+// ---- 官网 web 通道（360P 明文 mp4）的分集 token 对齐 ----
+// 官网 fallback-play-info 只认 v1_ token 分集 id；App 通道给的是数字 vid，
+// 两者不是同一个 id 体系。官网 SSR 的 vid_list 与 App 分集列表同序（第 1 集起），
+// 据此把 token 对齐记下来：官方通道失效时，这些集仍能退到 360P 兼容线路。
+const WEB_TOKEN_TTL = 30 * 60 * 1000;
+const webTokens = new Map(); // 数字 vid -> { token, at }
+
+function rememberWebTokens(tokens, episodes) {
+  const list = Array.isArray(tokens) ? tokens : [];
+  const rows = Array.isArray(episodes) ? episodes : [];
+  const limit = Math.min(list.length, rows.length);
+  for (let index = 0; index < limit; index += 1) {
+    const vid = String((rows[index] && rows[index].id) || "");
+    const token = String(list[index] || "");
+    if (!vid || !token) continue;
+    webTokens.set(vid, { token, at: Date.now() });
+  }
+  while (webTokens.size > 2000) webTokens.delete(webTokens.keys().next().value);
+}
+
+function webTokenFor(vid) {
+  const key = String(vid == null ? "" : vid);
+  const hit = webTokens.get(key);
+  if (!hit) return "";
+  if (Date.now() - hit.at > WEB_TOKEN_TTL) {
+    webTokens.delete(key);
+    return "";
+  }
+  return hit.token;
+}
+
 const SITE = "https://hongguoduanju.com";
 const card = (row) => ({
   id: String(row.url),
@@ -237,10 +338,138 @@ const rankCard = (row) => ({
   description: row.content || "",
   tags: row.tname || "",
   score: Number(row.score) || 0,
+  scoreText: row.scoreText || "",
   heat: row.heat || "",
+  heatValue: Number(row.heatValue) || 0,
+  favorite: row.favorite || "",
+  like: row.like || "",
+  share: row.share || "",
+  scoreCount: row.scoreCount || "",
+  statusTags: Array.isArray(row.statusTags) ? row.statusTags : [],
   bang: row.bang || "",
   rank: Number(row.rank) || 0,
 });
+
+// ---- 榜单富字段：名次 / 热度 / 评分 / 收藏 / 点赞 / 分享 ----
+// vendor 的 rule「一级」对 rank 分类走的是 rankPage（只出基础卡片，热度/名次全丢）。
+// 但这些字段本来就在 rankPayload 的原始 rankList 里——官网 SSR 直接给
+// rank / heatText / scoreText / favoriteText / likeText / shareText。
+// 所以这里绕开 rule，直接读原始 rankList 补齐，前端就能显示真正的「榜」。
+const RANK_META = {
+  rank_hot: { route: "hot-drama", name: "红果热播榜" },
+  rank_human: { route: "hot-real-drama", name: "真人剧热播榜" },
+  rank_comic: { route: "hot-comic-drama", name: "漫剧热播榜" },
+  rank_ai: { route: "hot-ai-drama", name: "AI剧热播榜" },
+};
+
+function firstNumberOf(value) {
+  const match = String(value == null ? "" : value).match(/(\d+(?:\.\d+)?)/);
+  return match ? Number(match[1]) : 0;
+}
+
+// 「9096万热度」「1.2亿热度」→ 可比较的整数
+function heatNumberOf(value) {
+  const raw = String(value == null ? "" : value);
+  const amount = firstNumberOf(raw);
+  if (/亿/.test(raw)) return Math.round(amount * 100000000);
+  if (/万/.test(raw)) return Math.round(amount * 10000);
+  return Math.round(amount);
+}
+
+function rankRichCard(item, meta) {
+  const base = api.itemToCard({
+    series_id: item?.seriesId || item?.id,
+    series_name: item?.title,
+    series_cover: item?.cover,
+    series_intro: item?.description,
+    episode_cnt: item?.episodeCount,
+    tags: item?.tags,
+  });
+  return {
+    ...base,
+    score: firstNumberOf(item?.scoreText),
+    scoreText: String(item?.scoreText || ""),
+    heat: String(item?.heatText || item?.primaryMetricText || ""),
+    heatValue: heatNumberOf(item?.heatText),
+    favorite: String(item?.favoriteText || ""),
+    like: String(item?.likeText || ""),
+    share: String(item?.shareText || ""),
+    scoreCount: String(item?.scoreCountText || ""),
+    rank: Number(item?.rank || 0),
+    bang: meta.name,
+    statusTags: Array.isArray(item?.statusTags) ? item.statusTags : [],
+  };
+}
+
+async function rankItems(route, page, meta) {
+  const payload = await withTimeout(api.rankPayload(route, page), 20000, "榜单页超时");
+  const rows = Array.isArray(payload?.rankList) ? payload.rankList : [];
+  // rankRichCard 出来还是 vendor 的字段名（url/img/desc），
+  // 必须再过一遍 rankCard 变成对外的 id/cover/remarks，否则 catalog 会当成无 id 的条目丢掉。
+  const list = rows
+    .map((row) => rankCard(rankRichCard(row, meta)))
+    .filter((row) => row.id && row.title);
+  const pageCount = Number(payload?.pagination?.totalPages) || 0;
+  return { items: list, page, pageCount, hasMore: pageCount ? page < pageCount : false };
+}
+
+// ---- 热搜词：从四条榜的原始数据里抽 ----
+// 上游没有「热搜词榜」这个页面（官网只有 4 个 rank 路由，App 私有接口拿不到），
+// 但榜目标签里全是题材词（重生/闪婚/复仇…）。把它们按出现频次排出来，
+// 再配上头部剧名，就得到一组可点的热搜入口——体验上等价于热搜榜。
+const HOT_WORDS_TTL = 10 * 60 * 1000;
+const HOT_WORDS_MAX = 24;
+let hotWordsCache = null;
+let hotWordsAt = 0;
+let hotWordsPending = null;
+
+async function buildHotWords() {
+  const tagCounts = new Map();
+  const titles = [];
+  for (const meta of Object.values(RANK_META)) {
+    const payload = await withTimeout(api.rankPayload(meta.route, 1), 20000, "榜单页超时").catch(() => null);
+    const rows = Array.isArray(payload?.rankList) ? payload.rankList : [];
+    rows.forEach((row) => {
+      const title = String(row?.title || "").trim();
+      if (title && titles.length < 12) {
+        titles.push({ word: title, type: "title", bang: meta.name, heat: String(row?.heatText || "") });
+      }
+      const tags = Array.isArray(row?.tags) ? row.tags : [];
+      tags.forEach((tag) => {
+        const key = String(tag || "").trim();
+        // 太长的多半是人名或剧名片段（"陈极 · 林琅天"），不是题材词
+        if (!key || key.length > 6) return;
+        const hit = tagCounts.get(key) || { word: key, type: "tag", count: 0 };
+        hit.count += 1;
+        tagCounts.set(key, hit);
+      });
+    });
+  }
+  const tags = Array.from(tagCounts.values())
+    .filter((item) => item.count >= 2)
+    .sort((a, b) => b.count - a.count)
+    .slice(0, HOT_WORDS_MAX - titles.length);
+  return [...titles, ...tags].slice(0, HOT_WORDS_MAX);
+}
+
+async function getHotWords(limit) {
+  const now = Date.now();
+  if (hotWordsCache && now - hotWordsAt < HOT_WORDS_TTL) return hotWordsCache.slice(0, limit);
+  if (!hotWordsPending) {
+    hotWordsPending = buildHotWords()
+      .then((words) => {
+        hotWordsCache = words;
+        hotWordsAt = Date.now();
+        return words;
+      })
+      .catch(() => [])
+      .finally(() => {
+        hotWordsPending = null;
+      });
+  }
+  const words = await hotWordsPending;
+  return words.slice(0, limit);
+}
 
 // 并发抓四条榜的全部分页，按 seriesId 去重、按真实评分降序（同分比热度）。
 // 单页失败只丢该页，不让整批推荐失败。
@@ -254,8 +483,11 @@ async function buildRecommendPool() {
     while (cursor < jobs.length) {
       const [route, page] = jobs[cursor++];
       try {
-        const data = await withTimeout(api.rankPageRich(route, page), 20000, "榜单页超时");
-        for (const item of data.list) rows.push(item);
+        // 直接读原始 rankList（而不是 rankPageRich）：收藏/点赞/分享只有原始数据里有
+        const meta = Object.values(RANK_META).find((entry) => entry.route === route);
+        const payload = await withTimeout(api.rankPayload(route, page), 20000, "榜单页超时");
+        const list = Array.isArray(payload?.rankList) ? payload.rankList : [];
+        for (const item of list) rows.push(rankRichCard(item, meta));
       } catch {
         /* 单页失败/超时忽略 */
       }
@@ -277,7 +509,22 @@ async function buildRecommendPool() {
   return list;
 }
 
+// 分集 id 的形态随上游变过（详见 util.mjs 的 EPISODE_ID_RE）：
+//   早期官网 SSR 直接下发纯数字；2026-11 起改发 v<版本>_<base64url> 的 vid token。
+// 两种都要放行——2026-11-28 就是因为这里写死 /^\d+$/，所有剧目的详情都抛
+// 「分集数据异常」，监控探针连续失败把整个播放通道判成 down。
+// 仍然拒绝的：空值、畸形值、重复 id（重复 id 会让播放器出现两集同号）。
+export function buildEpisodes(vidList) {
+  // 官网 SSR 给的是一串分集 id（2026-11 起是 v1_<base64url> token，之前是纯数字）；
+  // 归一与校验统一走 toEpisodeList，和 App 全量分集通道共用同一份口径。
+  return toEpisodeList(Array.from(vidList || [], (vid) => ({ vid: String(vid) })));
+}
+
 export const provider = {
+  async hotWords(limit = 20) {
+    const max = Math.min(30, Math.max(1, Math.floor(Number(limit) || 20)));
+    return getHotWords(max);
+  },
   async home(page = 1) {
     const data = await api.categoryPage("tab=1&sort_type=1", page);
     const pageData =
@@ -298,6 +545,10 @@ export const provider = {
   },
   async category(typeId, page = 1, filters = {}) {
     const id = String(typeId || "short");
+    // 榜单分类走原始 rankList：名次/热度/评分/收藏/点赞都在里面，
+    // 走 rule 的话这些字段会被 rankPage 丢掉，前端就只能看到一列剧名。
+    const rankMeta = RANK_META[id];
+    if (rankMeta) return rankItems(rankMeta.route, page, rankMeta);
     const config = api.CATEGORY_CONFIG[id] || api.CATEGORY_CONFIG.short;
     if (!config) throw new Error("未知分类");
     if (config.kind === "category") {
@@ -371,23 +622,58 @@ export const provider = {
   },
   // 官方季表（多季选择）：失败由调用方按「无季信息」处理，不影响详情主流程。
   seriesSeasons,
+  // 官方 App 全量分集（数字 vid）：与详情共用缓存，失败时由调用方回落官网 SSR。
+  seriesEpisodes,
+  // 这一集能不能走官网 360P 兼容通道（web 端只认 token 分集 id）。
+  // 官方通道失效时它就是唯一的兜底；没有就别在清晰度菜单里列死选项。
+  hasWebFallback(id) {
+    const key = String(id == null ? "" : id);
+    if (!/^\d{1,30}$/.test(key)) return true; // 本身就是官网 token 分集 id
+    return Boolean(webTokenFor(key));
+  },
 
+  // 详情：官网 SSR 给标题/封面/简介/标签，App 通道给全量分集。
+  // 官网 SSR 只暴露 accessible_episode_cnt 集（2026-11 实测 3 集，且分集 id 是
+  // v1_ token，官方播放接口不认）；App 通道才有 150 集的数字 vid。两条通道并行取。
   async detail(id) {
-    const data = await api.routerData(`${SITE}/detail?series_id=${id}`);
-    const series = data?.loaderData?.detail_page?.seriesDetail;
-    if (!series || !Array.isArray(series.vid_list) || !series.vid_list.length)
-      throw new Error("剧集不存在或分集暂不可用");
-    const episodes = Array.from(series.vid_list, (vid, index) => ({
-      id: String(vid),
-      title: `第 ${index + 1} 集`,
-      number: index + 1,
-    }));
-    if (
-      episodes.some((e) => !/^\d+$/.test(e.id)) ||
-      new Set(episodes.map((e) => e.id)).size !== episodes.length
-    )
-      throw new Error("分集数据异常");
-    return { ...card(api.itemToCard(series)), id, episodes };
+    const webTask = (async () => {
+      const data = await api.routerData(`${SITE}/detail?series_id=${id}`);
+      const series = data?.loaderData?.detail_page?.seriesDetail;
+      if (!series) throw new Error("剧集不存在或分集暂不可用");
+      return { ...card(api.itemToCard(series)), series };
+    })().catch((error) => ({ error }));
+    const appTask = seriesEpisodes(id).catch((error) => ({ error }));
+
+    const [web, app] = await Promise.all([webTask, appTask]);
+    const webOk = Boolean(web && web.series);
+    const appOk = Boolean(app && !app.error && Array.isArray(app.episodes) && app.episodes.length);
+    if (!webOk && !appOk) {
+      // 两条通道都失败：优先抛官网通道的原始错误（catalog 依此翻译 404/502）。
+      const error = (web && web.error) || (app && app.error) || new Error("剧集不存在或分集暂不可用");
+      throw error;
+    }
+    const episodes = appOk ? app.episodes : buildEpisodes(web.series.vid_list);
+    // 官网 web 通道（360P 明文 mp4）只认 v1_ token 分集 id，App 通道给的是数字 vid。
+    // 官网 SSR 的 vid_list 与 App 分集列表同序（都是第 1 集起），据此把 token 对齐记下来，
+    // 让「有官网回落」的那几集在官方通道失效时仍能退到 360P 兼容线路。
+    if (appOk && webOk) rememberWebTokens(web.series.vid_list, episodes);
+    const base = webOk
+      ? web
+      : {
+          title: app.title,
+          cover: app.cover,
+          description: app.intro,
+          badge: "",
+          tags: "",
+        };
+    // 集数徽标必须与实际能选到的集数一致：官网写「全150集」但只给 3 集时，
+    // 页面就会自相矛盾（用户反馈「剧情数量不对」）。分集不全时如实写「可看 N 集 · 共 M 集」。
+    const total = Number(webOk ? web.series.episode_cnt : app.episodeCnt) || episodes.length;
+    const badge =
+      total > episodes.length
+        ? `可看 ${episodes.length} 集 · 共 ${total} 集`
+        : base.badge || `全${total}集`;
+    return { ...base, id, badge, episodes };
   },
   async recommendPool() {
     if (recommendPool && Date.now() - recommendPoolAt < RECOMMEND_TTL) return recommendPool;
@@ -461,10 +747,13 @@ export const provider = {
       throw cooldownError(waitCompat);
     }
     if (track) METRICS.attempts += 1;
+    // 官网 web 通道只认 v1_ token 分集 id；数字 vid 要换成对齐好的 token 才走得通。
+    // 没有 token 的集（官网只开放前几集）拿不到 web 回落，只能靠官方通道。
+    const webEpisodeId = webTokenFor(id) || String(id);
     // 上游 CDN 偶发 DNS/TLS 抖动（getaddrinfo EAI_AGAIN、socket hang up 等），
     // 这类错误跟身份/风控无关，立刻重试一次就能救回来，没必要把 502 抛给播放器。
     const resolve = async () => {
-      const stream = await api.resolveStream(id, "auto");
+      const stream = await api.resolveStream(webEpisodeId, "auto");
       const prepared = await api.prepareHeader(stream);
       return { stream, prepared };
     };

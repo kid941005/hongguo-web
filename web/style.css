@@ -116,6 +116,18 @@ input:focus,textarea:focus,.select:focus{border-color:var(--brand)}
   border-radius:999px;font-size:13px;cursor:pointer}
 .chip:hover{color:var(--text-strong)}
 .chip.active{background:linear-gradient(90deg,var(--brand),var(--brand2));color:#fff;border-color:transparent}
+
+/* 热搜词快捷入口：上游没有热搜榜页面，这里用榜单抽出的题材词 + 头部剧名做搜索入口 */
+.hotwords{display:flex;align-items:flex-start;gap:10px;margin:2px 0 14px;padding:10px 12px;
+  background:var(--panel);border:1px solid var(--line);border-radius:var(--radius)}
+.hotwords-title{flex:0 0 auto;font-size:12.5px;font-weight:700;color:var(--brand2);padding-top:4px}
+.hotword-list{display:flex;flex-wrap:wrap;gap:7px;flex:1;min-width:0}
+.hotword{background:var(--panel2);border:1px solid var(--line);color:var(--muted);padding:4px 10px;
+  border-radius:999px;font-size:12px;cursor:pointer;max-width:260px;overflow:hidden;
+  text-overflow:ellipsis;white-space:nowrap}
+.hotword:hover{color:var(--text-strong);border-color:var(--brand)}
+.hotword.title{color:var(--text);font-weight:600}
+.hotword.title:hover{color:var(--brand2);border-color:var(--brand2)}
 .banners{display:flex;flex-direction:column;gap:8px;margin-bottom:14px}
 .notice{background:var(--warn-bg);border:1px solid var(--warn-line);color:var(--warn-text);padding:10px 14px;
   border-radius:10px;font-size:13px}
@@ -159,7 +171,8 @@ input:focus,textarea:focus,.select:focus{border-color:var(--brand)}
 .lines{display:flex;gap:8px;flex-wrap:wrap;margin:18px 0 6px}
 .lines .chip{cursor:pointer}
 .ep-head{margin:18px 0 10px;font-size:15px;color:var(--ep-head)}
-.eps{display:grid;grid-template-columns:repeat(auto-fill,minmax(84px,1fr));gap:8px}
+/* 全量分集可达 150 集：网格限高并内部滚动，别把详情页顶出屏幕外。 */
+.eps{display:grid;grid-template-columns:repeat(auto-fill,minmax(84px,1fr));gap:8px;max-height:min(52vh,520px);overflow-y:auto;padding-right:4px}
 .ep{background:var(--panel);border:1px solid var(--line);border-radius:9px;padding:9px 6px;
   text-align:center;font-size:12.5px;cursor:pointer;color:var(--ep-text);
   white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
@@ -194,6 +207,21 @@ input:focus,textarea:focus,.select:focus{border-color:var(--brand)}
 .scorebadge{position:absolute;top:8px;right:8px;z-index:2;padding:2px 7px;border-radius:7px;
   font-size:11px;line-height:1.5;font-weight:700;color:#fff;
   background:linear-gradient(90deg,var(--brand),var(--brand2));box-shadow:0 2px 8px rgba(0,0,0,.35)}
+
+/* 榜单名次角标：左上角，三名内高亮；有名次时榜名徽标往下让一行 */
+.rankbadge{position:absolute;top:8px;left:8px;z-index:3;padding:2px 7px;border-radius:7px;
+  font-size:11px;line-height:1.5;font-weight:800;color:#fff;
+  background:rgba(20,24,34,.82);border:1px solid rgba(255,255,255,.16);backdrop-filter:blur(4px);
+  box-shadow:0 2px 8px rgba(0,0,0,.35)}
+.rankbadge.top{background:linear-gradient(135deg,#ffb020,#ff6a00);border-color:rgba(255,255,255,.3)}
+.card.has-rank .cbadge{top:32px}
+
+/* 卡片指标行：热度 / 点赞 / 收藏 / 分享 */
+.card .cmetrics{display:flex;flex-wrap:wrap;gap:8px;margin-top:6px;font-size:10.5px;color:var(--muted);
+  line-height:1.4}
+.card .cmeta{white-space:nowrap}
+.card .cmeta:first-child{color:var(--brand2);font-weight:700}
+.card .ctag.status{color:var(--warn-text);background:var(--warn-bg);border:1px solid var(--warn-line)}
 
 /* 源管理面板 */
 .modal-box.wide{width:min(820px,100%)}

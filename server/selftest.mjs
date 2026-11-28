@@ -15,7 +15,8 @@ import path from "node:path";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 
-import { provider, vendor, assertCencSupported } from "./provider.mjs";
+import { provider, vendor, assertCencSupported, buildEpisodes, toEpisodeList } from "./provider.mjs";
+import { isEpisodeId, EPISODE_ID_SOURCE } from "./util.mjs";
 import { splitPlayUrl, classifyUrl } from "./catalog.mjs";
 import { probeMp4Head } from "./mp4.mjs";
 import {
@@ -83,6 +84,7 @@ const EXPECTED_EXPORTS = [
   "itemToCard",
   "appSearchPage",
   "appSeriesSeasons",
+  "appSeriesEpisodes",
   "APP_DEVICE",
   "websiteSearch",
   "routerData",
@@ -95,6 +97,7 @@ const EXPECTED_EXPORTS = [
   "pageCache",
   "appSearchCache",
   "rankPageRich",
+  "rankPayload",
   "rule",
   "CATEGORIES",
   "CATEGORY_CONFIG",
@@ -112,6 +115,50 @@ eq(typeof vendor.remoteRange, "function", "remoteRange 是函数");
 eq(typeof vendor.prepareHeader, "function", "prepareHeader 是函数");
 eq(typeof vendor.registerPlaybackDevice, "function", "registerPlaybackDevice 是函数");
 ok(Array.isArray(vendor.CATEGORIES) && vendor.CATEGORIES.length > 0, "CATEGORIES 是非空数组");
+
+// ------------------------------------------------- 分集 id 兼容上游两种形态
+
+section("分集 id 兼容上游两种形态");
+
+// 2026-11 上游把分集 id 从纯数字换成了 v<版本>_<base64url> 的 vid token
+// （实测 v1_OrVn8y1MeMEceiaS9W_vEwgRLqA）。两种都要放行，
+// 否则所有剧目的详情都抛「分集数据异常」，播放通道整体不可用。
+eq(buildEpisodes(["7710503618658454553"]).length, 1, "纯数字分集 id（历史形态）仍被接受");
+eq(
+  buildEpisodes(["v1_OrVn8y1MeMEceiaS9W_vEwgRLqA"]).length,
+  1,
+  "v1_ token 分集 id（当前上游形态）被接受"
+);
+eq(
+  buildEpisodes(["v1_OrVn8y1MeMEceiaS9W_vEwgRLqA", "v2_pJI0GeMn7pTPZTxhN0yZHzstMLU"]).length,
+  2,
+  "多集 token 全部保留"
+);
+eq(buildEpisodes(["v1_a_b"])[0].id, "v1_a_b", "token 内的下划线不被截断");
+throwsWith(() => buildEpisodes(["v1_a", "v1_a"]), /分集数据异常/, "重复 id 被拒绝");
+throwsWith(() => buildEpisodes([""]), /分集数据异常/, "空 id 被拒绝");
+throwsWith(() => buildEpisodes(["../etc/passwd"]), /分集数据异常/, "路径穿越形态的 id 被拒绝");
+throwsWith(() => buildEpisodes(["a|b"]), /分集数据异常/, "含 | 的 id 被拒绝（播放缓存键会撞）");
+throwsWith(() => buildEpisodes(["v1_a", "v1_a"]), /分集数据异常/, "重复 id 抛的是分集数据异常");
+
+// 分集 id 校验器（util.mjs）：catalog/stream/hls-tc/http 共用同一份口径
+ok(isEpisodeId("7710503618658454553"), "校验器放行纯数字分集 id");
+ok(isEpisodeId("v1_OrVn8y1MeMEceiaS9W_vEwgRLqA"), "校验器放行 v1_ token 分集 id");
+ok(!isEpisodeId(""), "校验器拒绝空 id");
+ok(!isEpisodeId("../etc/passwd"), "校验器拒绝路径穿越形态");
+ok(!isEpisodeId("a|b"), "校验器拒绝含 | 的 id");
+ok(!isEpisodeId("v1_a b"), "校验器拒绝含空格的 id");
+ok(!isEpisodeId(null) && !isEpisodeId(undefined), "校验器拒绝 null/undefined");
+eq(
+  new RegExp("^/api/stream/(" + EPISODE_ID_SOURCE + ")$").test("/api/stream/v1_OrVn8y1MeMEceiaS9W_vEwgRLqA"),
+  true,
+  "播放路由能匹配 token 形态的分集 id"
+);
+eq(
+  new RegExp("^/api/stream/(" + EPISODE_ID_SOURCE + ")$").test("/api/stream/v1_a/b"),
+  false,
+  "播放路由不会匹配多段路径"
+);
 
 // ------------------------------------------------------------ 官方季表（多季）
 
@@ -139,6 +186,62 @@ ok(
   !!seriesProviderErr && seriesProviderErr.code === "BAD_INPUT",
   "provider.seriesSeasons 非法 id 归一成 BAD_INPUT",
   seriesProviderErr && seriesProviderErr.code
+);
+
+// ------------------------------------------------- 官方 App 全量分集（video_tab）
+
+section("官方 App 全量分集（appSeriesEpisodes）");
+
+// 官网 SSR 只给 accessible_episode_cnt 集（实测 3 集）且分集 id 是 v1_ token，
+// 官方播放接口只认数字 vid；全量 150 集只能走 App 的
+// GET /reading/bookapi/video_tab/multi_video_detail/v?video_series_id=..&vs_id_type=1。
+ok(typeof vendor.appSeriesEpisodes === "function", "本地补丁已暴露 appSeriesEpisodes");
+let episodePatchErr = null;
+try {
+  await vendor.appSeriesEpisodes("abc");
+} catch (error) {
+  episodePatchErr = error;
+}
+ok(
+  !!episodePatchErr && /INVALID_SERIES_ID/.test(String(episodePatchErr.message)),
+  "补丁拒绝非法剧 id（不联网）",
+  episodePatchErr && String(episodePatchErr.message)
+);
+let episodeProviderErr = null;
+try {
+  await provider.seriesEpisodes("abc");
+} catch (error) {
+  episodeProviderErr = error;
+}
+ok(
+  !!episodeProviderErr && episodeProviderErr.code === "BAD_INPUT",
+  "provider.seriesEpisodes 非法 id 归一成 BAD_INPUT",
+  episodeProviderErr && episodeProviderErr.code
+);
+
+// 分集归一（toEpisodeList）：App 通道返回的行 → 内部分集结构。
+const appRows = [
+  { vid: "7709153182684826686", index: 1, duration: 61 },
+  { vid: "7709153182718364734", index: 2, duration: 67 },
+];
+const appEpisodes = toEpisodeList(appRows);
+eq(appEpisodes.length, 2, "App 分集行全部保留");
+eq(appEpisodes[0].id, "7709153182684826686", "App 分集 id 是官方数字 vid");
+eq(appEpisodes[0].title, "第 1 集", "App 分集按 vid_index 命名");
+eq(appEpisodes[1].title, "第 2 集", "App 第二集命名正确");
+eq(appEpisodes[0].duration, 61, "App 分集时长透传");
+throwsWith(() => toEpisodeList([]), /分集数据异常/, "空分集列表被拒绝");
+throwsWith(
+  () => toEpisodeList([{ vid: "7709153182684826686" }, { vid: "7709153182684826686" }]),
+  /分集数据异常/,
+  "重复 vid 被拒绝"
+);
+throwsWith(() => toEpisodeList([{ vid: "" }]), /分集数据异常/, "空 vid 被拒绝");
+throwsWith(() => toEpisodeList([{ vid: "../etc/passwd" }]), /分集数据异常/, "路径穿越形态 vid 被拒绝");
+throwsWith(() => toEpisodeList([{ vid: "a|b" }]), /分集数据异常/, "含 | 的 vid 被拒绝");
+ok(
+  toEpisodeList([{ vid: "7709153182684826686", index: 7 }])[0].title === "第 7 集",
+  "分集名沿用上游 vid_index"
 );
 
 // -------------------------------------------- CENC 能力守卫（快速失败，防花屏）

@@ -1,6 +1,7 @@
 import http from "node:http";
 import { timingSafeEqual } from "node:crypto";
 import { fail, statusOf, publicMessage, headersOf } from "./errors.mjs";
+import { EPISODE_ID_SOURCE } from "./util.mjs";
 import { createStaticHandler } from "./static.mjs";
 import { createStreamHandler } from "./stream.mjs";
 import { serveTranscodePlaylist, serveTranscodeFile, hlsTranscodeStats } from "./hls-tc.mjs";
@@ -377,6 +378,11 @@ export function createServer({ provider, sources, catalog, users = null, monitor
       json(200, await catalog.home(q.get("source") || undefined, pageOf(q)))],
     ["GET", /^\/api\/recommend$/, async ({ json, q }) =>
       json(200, await catalog.recommend(pageOf(q)))],
+    // 热搜词：上游没有热搜榜页面，这里给前端一组可点的题材词 + 头部剧名
+    ["GET", /^\/api\/hot-words$/, async ({ json, q }) => {
+      const limit = Math.min(30, Math.max(1, Math.floor(Number(q.get("limit") || 20)) || 20));
+      return json(200, { words: await catalog.hotWords(limit) });
+    }],
     ["GET", /^\/api\/category$/, async ({ json, q }) => {
       const tid = (q.get("tid") || "").trim();
       if (!tid) throw fail("BAD_INPUT", "缺少分类参数");
@@ -439,14 +445,14 @@ export function createServer({ provider, sources, catalog, users = null, monitor
     }],
 
     // ---- 内置红果：服务端解密流 ----
-    ["GET", /^\/api\/stream\/(\d{1,30})$/, async ({ req, res, params, q }) => {
+    ["GET", new RegExp("^/api/stream/(" + EPISODE_ID_SOURCE + ")$"), async ({ req, res, params, q }) => {
       return serveStream(req, res, params[0], q.get("q") || "auto", q.get("vvc") === "1");
     }],
 
     // ---- 内置红果：VVC 档位的服务端 HLS 转码（可拖动进度）----
     // 清单里写的是绝对路径分片地址；带访问口令的部署要把 at 一路带到分片请求上，
     // 否则 hls.js 请求分片时没有口令，全部 401。
-    ["GET", /^\/api\/tc\/(\d{1,30})\/([^/]+)\/index\.m3u8$/, async ({ req, res, params, url }) => {
+    ["GET", new RegExp("^/api/tc/(" + EPISODE_ID_SOURCE + ")/([^/]+)/index\\.m3u8$"), async ({ req, res, params, url }) => {
       const at = url.searchParams.get("at");
       await serveTranscodePlaylist({
         provider,
@@ -458,7 +464,7 @@ export function createServer({ provider, sources, catalog, users = null, monitor
         authSuffix: at ? "?at=" + encodeURIComponent(at) : "",
       });
     }],
-    ["GET", /^\/api\/tc\/(\d{1,30})\/([^/]+)\/([^/]+)$/, async ({ req, res, params }) => {
+    ["GET", new RegExp("^/api/tc/(" + EPISODE_ID_SOURCE + ")/([^/]+)/([^/]+)$"), async ({ req, res, params }) => {
       await serveTranscodeFile({
         epId: params[0],
         quality: decode(params[1]),
@@ -528,7 +534,20 @@ export function createServer({ provider, sources, catalog, users = null, monitor
       let pathname = req.url || "/";
       try { pathname = new URL(pathname, "http://localhost").pathname; } catch { /* 非法 URL 原样记 */ }
       const isApi = pathname.startsWith("/api/");
-      if (!isApi && res.statusCode < 400) return;
+      if (!isApi && res.statusCode < 400) {
+        // 页面文档与 sw.js 单独记一条：排查「页面自动刷新循环」时需要数导航次数，
+        // 以及看 service worker 是否在反复注册/更新。其它静态资源不记，避免刷爆日志。
+        if (pathname === "/" || pathname === "/index.html" || pathname === "/sw.js") {
+          console.log(JSON.stringify({
+            event: "doc",
+            method: req.method,
+            path: pathname,
+            status: res.statusCode,
+            ms: Date.now() - startedAt,
+          }));
+        }
+        return;
+      }
       console.log(JSON.stringify({
         event: "access",
         method: req.method,

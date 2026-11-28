@@ -315,6 +315,7 @@ docker run -d --name hongguo-web \
 ### 播放与清晰度
 
 - **选集**：点卡片 → 详情页选集；多线路先选线路。支持 HLS（m3u8）与 MP4 直链；flv 能识别但没有播放器。
+- **全量分集**：短剧的分集列表来自官方 App 的分集接口（见 [docs/app-protocol.md](docs/app-protocol.md)），一部 150 集的剧在详情页能选到全部 150 集，不再只给官网开放的前几集；每集用官方数字 id，因此官方 1080P 档位对每一集都可用。分集数与标题始终一致（拿不到全量时会如实显示「可看 N 集 · 共 M 集」）。
 - **多季**：内置红果系列剧在详情页显示「季」选择条，观看进度按季独立记录。
 - **清晰度**：控制条常显当前解码分辨率徽标。点「清晰度」可查看档位；HLS master 多码率源支持自动 / 各档切换并尽量保持播放位置；单码率 HLS 与 MP4 直链只显示「该源仅此一种清晰度」，不伪造选项。
 - **倍速**：0.5×–2× 首尾循环（点 1.0× 前进，逗号键反向），刷新和换集保持。
@@ -502,7 +503,7 @@ hongguo-web/
 ├─ Dockerfile / compose.yaml / .dockerignore
 ├─ LICENSE
 ├─ .github/workflows/docker.yml     # 构建并推送 GHCR + Docker Hub：main→:edge，tag→:版本+:latest
-├─ docs/                            # research.md + screenshots/
+├─ docs/                            # research.md（上游调研）+ app-protocol.md（官方 App 协议逆向）+ screenshots/
 ├─ server/
 │  ├─ index.mjs                     # 入口：装配 provider + 源管理 + 目录 + HTTP + 监控
 │  ├─ provider.mjs                  # 内置红果取流编排 + 熔断
@@ -542,7 +543,8 @@ hongguo-web/
 - **内置红果搜索**：主通道是官网搜索 JSON 接口；失败才降级首页推荐池检索（fallback:true、结果不全）。
 - **需要 webview 嗅探的源（parse: 1）不可用**：本服务没有浏览器内核。
 - **同时播放上限**：内置红果解密流默认 6 路并发（MAX_STREAMS 可调）；同一集同一档位多人同时点开只取址一次。
-- **红果档位与编码**：360P 是 H.264；1080P 是 HEVC、360P–720P 中间档是 H.266/VVC，浏览器都没有解码器，只有服务端装了 ffmpeg 7.1+ 才转成 H.264 HLS（1080P 转码可用 `HONGGUO_HEVC_TRANSCODE=0` 关闭，关闭后 1080P 只给 HEVC 直连，设备不支持则回落低档）。转码约 12× 实时（单核），并发多了会排队；排队等不到会返回 503 并让前端原档重试。
+- **红果档位与编码**：官方 1080P/720P/540P/480P/360P 档位实测多为 HEVC（`h265_hvc1`）；部分内容中间档是 H.266/VVC，浏览器都没有解码器，只有服务端装了 ffmpeg 7.1+ 才转成 H.264 HLS（1080P 转码可用 `HONGGUO_HEVC_TRANSCODE=0` 关闭，关闭后 1080P 只给 HEVC 直连，设备不支持则回落低档）。转码约 12× 实时（单核），并发多了会排队；排队等不到会返回 503 并让前端原档重试。
+- **官网 360P 兼容线路只覆盖前几集**：官网 web 端只认它自己那套 `v1_` 分集 token（官方 App 通道给的是数字 id），所以「360P 兼容」这一档只在官网开放的那几集存在；其余集在官方通道失效时没有可播线路（界面会隐藏该选项，不给点不开的死选项）。
 - **红果加密格式**：只支持 CENC（AES-128-CTR）、每样本 8 字节 IV、无 subsample、moov 前置的非分片 MP4；上游若改格式会返回 CENC_UNSUPPORTED，而不是花屏。
 - **官方取址会被限流**：按匿名设备身份 + 出口 IP 双重限流，空正文 / 403 / 429 会进入冷却并回落 360P；这是有意为之，避免把 IP 打进惩罚窗。
 - **替代源依赖同名剧**：按标题相似度跨源匹配；红果独播剧、译名差异大的剧通常找不到候选。
@@ -557,6 +559,7 @@ hongguo-web/
 ## 版本说明
 
 最新发布见 [Releases](https://github.com/kid941005/hongguo-web/releases)。main 对应 `:edge`；正式版本打 v* 标签并同时推 `:版本号` 与 `:latest`。
+- **v0.14.22**：短剧「全量分集 + 官方高清档」。① 分集列表改走官方 App 的分集接口 `GET /reading/bookapi/video_tab/multi_video_detail/v?video_series_id=..&vs_id_type=1`（逆向自官方 APK 番茄小说 7.4.3.32，证据与参数见 [docs/app-protocol.md](docs/app-protocol.md)）：一部 150 集的剧现在能选到全部 150 集，不再只给官网开放的前 3 集。② 官网 SSR 的分集 id 是 `v1_<base64url>` token，官方播放接口只认数字 vid；改用 App 通道的数字 id 后，**每一集**都能走官方 SDK v5 取址拿到 1080P/720P/540P/480P/360P 全档（此前只有第 1 集可用），监控通道状态由 `degraded` 回到 `ok`。③ 详情页集数与徽标保持一致：拿不到全量时如实显示「可看 N 集 · 共 M 集」。④ 官网 360P 兼容线路只认 token，按集序对齐后仍保留给官网开放的那几集；其余集不再下发点不开的「360P 兼容」死选项。
 - **v0.14.21**：修复官方高清取流。上游把 App 取址接口（video_tab / multi_video_model）对匿名设备一律返回 HTTP 200 空正文，导致官方通道熔断、整站回落到 360P 兼容通道。本版新增**官方 SDK v5 取址通道**：匿名设备注册 → 下载并校验官方 SDK 素材（首次约 5.4MB，缓存到 `DATA_DIR/sdk-cache`）→ 本地模拟 SDK 计算签名 → 换取 token → 调播放接口拿 1080P/720P 的 HEVC 流与内容密钥，再由现有解密/转码链路输出。实测 1080P/720P/540P/480P/360P 全部恢复；首次播放需下载素材，起播约 6–8 秒，之后每集起播约 3–4 秒。可用 `HONGGUO_SDK_PLAYBACK=0` 关闭。
 - **v0.14.20**：数据目录改为本地 bind 挂载。默认 compose 的 `volumes` 从命名卷 `hongguo-data:/app/data` 改为 `./hongguo-data:/app/data`，账号库/历史/收藏/导入的源直接落在宿主机当前目录，方便查看与备份（README 升级章节已附旧卷迁移命令）；`compose.host.yaml` 同步改为 `./hongguo-data:/app/data`。 本机 8787 容器已升级到该版本（数据已从旧命名卷 `app_hongguo-data` 迁移到 `app/hongguo-data`，`/health` 报 `0.14.20`，状态 healthy）。
 - **v0.14.19**：部署方式增强。① 端口改为环境变量驱动：`PORT=9000 docker compose up -d` 即可换端口（bridge 模式下 ports 两侧同步跟随 `PORT`），无需改文件。② 新增 [compose.host.yaml](compose.host.yaml)：`network_mode: host`，不写 ports，监听端口只由 `PORT` 决定，适合 NAS / Linux 主机直连宿主机网络；健康检查同样按 `PORT` 探测。 本机 8787 容器已升级到该版本（`docker compose up -d` 后 `/health` 报 `0.14.19`，状态 healthy）。
@@ -609,4 +612,5 @@ BASE=http://127.0.0.1:8787 node server/scripts/smoke.mjs
 - 本项目代码：[GPL-3.0-only](LICENSE)。
 - server/vendor/hongguo.cjs 派生自 [drpys](https://github.com/drpys) 的实现，遵循 GPL；详见 server/vendor/LICENSE.drpys、LICENSE.template-tv、NOTICE.md。
 - 上游调研与可行性验证过程见 [docs/research.md](docs/research.md)。
+- 官方 App 协议逆向记录（分集接口、参数、实测证据）见 [docs/app-protocol.md](docs/app-protocol.md)。
 - 感谢糖葫芦（THLRedGuo / CatPaw）的 JS 源格式，以及所有上游开源实现。

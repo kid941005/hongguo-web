@@ -6,3 +6,7 @@ data-test/
 .tmp/
 *.log
 .DS_Store
+# 官方 SDK 取址用的本地 Python 环境与字节码缓存
+server/.venv/
+__pycache__/
+*.pyc
