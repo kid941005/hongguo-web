@@ -7,7 +7,7 @@ import axios from "axios";
 import { fail } from "./errors.mjs";
 import { createOfficial, dataDir } from "./official.mjs";
 import { createDeviceStore } from "./device.mjs";
-import { withTimeout, isEpisodeId } from "./util.mjs";
+import { withTimeout, isEpisodeId, isTokenEpisodeId } from "./util.mjs";
 import {
   acquire,
   breakerSeconds,
@@ -747,9 +747,16 @@ export const provider = {
       throw cooldownError(waitCompat);
     }
     if (track) METRICS.attempts += 1;
-    // 官网 web 通道只认 v1_ token 分集 id；数字 vid 要换成对齐好的 token 才走得通。
-    // 没有 token 的集（官网只开放前几集）拿不到 web 回落，只能靠官方通道。
-    const webEpisodeId = webTokenFor(id) || String(id);
+    // 官网 web 通道只认 v1_ token 分集 id：数字 vid 必须换成对齐好的 token 才走得通。
+    // 拿不到 token 的集（官网只开放前几集）在 web 通道必然 public_fallback_unavailable，
+    // 不去试它 —— 这些「必然失败」会把 compat 熔断器拉闸，连有 token 的集也一起受害。
+    const webEpisodeId = webTokenFor(id) || (isTokenEpisodeId(id) ? String(id) : "");
+    if (!webEpisodeId) {
+      throw fail(
+        "UPSTREAM_ERROR",
+        "该集没有兼容线路（官网未开放该集），官方通道恢复后即可播放；也可换数据源"
+      );
+    }
     // 上游 CDN 偶发 DNS/TLS 抖动（getaddrinfo EAI_AGAIN、socket hang up 等），
     // 这类错误跟身份/风控无关，立刻重试一次就能救回来，没必要把 502 抛给播放器。
     const resolve = async () => {
@@ -804,12 +811,15 @@ export const provider = {
   // 清晰度清单：给 /api/play 用，失败不抛错（前端只显示 360P 兼容档）。
   // timeoutMs 是首次探测的上限：/api/play 不能为了菜单把起播拖住。
   // 「菜单只剩 auto+compat」的偶发退化，多半是上游 6–8s 才返回、刚好越过首个超时窗口，
-  // 所以判定为超时/网络抖动时再等一次，总预算 9s。重试不会重复打上游：
+  // 所以判定为超时/网络抖动时再等一次，总预算 15s。重试不会重复打上游：
   // official.info 内部按集做了 inflight 合并，第二次只是接着等同一份在途请求。
-  async quality(id, timeoutMs = 6000) {
+  //
+  // 预算从 6s 提到 10s：官方 SDK 通道是子进程冷启动（实测 1.5–3.6s/次），
+  // 且遇到上游会话限流会自己重试一次 —— 6s 窗口会把那次重试直接掐断。
+  async quality(id, timeoutMs = 10000) {
     const wait = acquire(BREAKERS.official);
     if (wait) return { tiers: [], expire: 0, error: `上游限流，${wait} 秒后重试` };
-    const deadline = Date.now() + 9000;
+    const deadline = Date.now() + 15000;
     let lastError = null;
     try {
       for (let attempt = 0; attempt < 2; attempt += 1) {

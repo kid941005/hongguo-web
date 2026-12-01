@@ -178,3 +178,48 @@ POST /api/alerts/check                       → status "ok", channel "official"
 - 官网 360P 兼容线路只覆盖官网自己开放的那几集（实测 3 集）；其余集在官方通道失效时无可用线路（界面已如实隐藏该选项）。
 - App 通道返回的 `video_list` 里 `title` 是剧集简介而非分集标题（实测每集相同），故分集名统一用「第 N 集」。
 - 上游随时可能改路由/参数名。改动点集中在 `server/vendor/hongguo.series.patch.js` 的 `appSeriesEpisodes()`，改坏时该剧集会自动回落官网 SSR 的少量分集，不会整体报错。
+
+## 七、官方 SDK 通道的间歇性失败与自愈（2026-12-01）
+
+现象：同一批集里偶发「只有 360P 兼容」，而再点一次就正常（首次 `/api/play` 只花 1ms 就返回空档位）。
+
+### 证据链
+
+1. SDK 直连同一集时好时坏，连续 3 次里有 1 次失败，错误有两种：
+   - `SdkSessionError: sdk-response-empty`（`mssdk.zijieapi.com/sdi/get_token` 回 200 空正文）
+   - `ValueError: sdk-exchange-refused:-11`（上游回业务错误码 -11，无 ciphertext）
+   成功时耗时 1.5–3.6s（子进程冷启动）。
+2. `official` 指标显示 `sdkFailed: 3`、`lastSdkError: sdk-response-empty`、`officialSkipped: 35` —— 官方通道被大面积跳过。
+3. `stream.lastError` 为 `video_tab 取址失败: 两次注册后仍未返回片源`，`breaker.fails: 5` 且 compat 熔断器 `open: true` —— 连 360P 回落都被熔断了，所以表现为「完全看不了」。
+4. 第一次 `/api/play` 耗时 `ms=1` —— 说明**没有真正打上游**，直接吃了缓存里的错误。
+
+### 根因（三层叠加）
+
+1. **会话无法复用**：上游参考实现用 `SessionStore` 持久化 SDK 会话（一次 exchange、多次使用），但会话文件走 Windows DPAPI 加密（`phone_account_device.py` 的 `dpapi` 在 `os.name != "nt"` 时直接抛 `windows-protection-required`）。非 Windows 上这条路走不通，于是 `resolve_cli.py` **每次解析都重新做一次完整会话交换** —— 连续解析不同集时就是连续高频 exchange，正好撞上上游对该交换接口的频率限制。
+2. **失败被缓存 10 秒**：`official.mjs` 的 `MODEL_FAIL_TTL = 10s` 不区分失败性质。风控类失败缓存 10 秒，意味着用户「再点一次」根本打不到上游，必然继续失败。
+3. **熔断器把两类失败混为一谈**：数字 vid 打官网 web 通道必然 `public_fallback_unavailable`（web 只认 token），这类**必然失败**被当成「上游拒绝」记进 compat 熔断器，直接把有 token、能正常走 web 通道的那几集也一起熔断掉。
+
+### 已实施的修复
+
+| 位置 | 改动 |
+| --- | --- |
+| `server/official.mjs` | SDK 通道失败且属瞬态（空正文 / `-11` / 限流 / 网络抖动）时，间隔 300ms **自动重试一次**；`isTransientUpstreamError()` 导出供自测 |
+| `server/official.mjs` | 失败缓存按性质区分：瞬态失败只缓存 2s（`MODEL_FAIL_TTL_TRANSIENT`），确定性失败（集不存在、参数错误）仍缓存 10s |
+| `server/provider.mjs` | 官网 web 通道只在「这一集有 token」时才试（`webTokenFor(id)` 或 id 本身就是 token 形态）；没有 token 直接给出明确错误，**不再**用必然失败的请求污染 compat 熔断器 |
+| `server/provider.mjs` | 清晰度查询预算 6s → 10s（总 deadline 9s → 15s）：SDK 是子进程冷启动（1.5–3.6s/次）且现在会重试一次，6s 窗口会把那次重试掐断 |
+| `server/util.mjs` | 新增 `isTokenEpisodeId()`：区分「官网 token 形态」与「官方数字 vid」 |
+
+### 修复后实测
+
+```
+连测 6 个不同集（每次都是冷路径）：6/6 拿到 auto+1080p/720p/540p/480p/360p，耗时 1.0–3.3s
+《大明：我真不是万寿帝君第二季》第 108 集：冷路径 2.3s 拿到全档位
+/api/tc/<vid>/1080p/seg_00000.m4s：200, 865624 字节（fMP4）
+官方指标：requests 0 / ok 9 / failed 0 / sdkFailed 0；officialSkipped 0
+两个熔断器：state=closed, fails=0
+浏览器：第 108 集 1920×1080 实播，选集 127 集，无 console 报错
+```
+
+### 仍未根治的部分
+
+会话复用（修复第 1 层）在 macOS/Linux 上仍缺实现：需要给非 Windows 平台一个等价于 DPAPI 的会话存储（0600 权限的本地文件即可，与既有的明文 `device.json` 同级）。在那之前，SDK 通道仍是「每次解析一次会话交换」，高频连续看新集时依然可能触发上游限流——重试与短失败缓存只是让这种限流**变得透明**（最多多等一次），而不是消除它。

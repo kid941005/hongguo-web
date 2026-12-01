@@ -117,8 +117,21 @@ const BIZ_PARAM = {
 
 const MODEL_TTL = 10 * 60 * 1000; // 模型缓存 10 分钟（签名 URL 有效期约 6 小时）
 const MODEL_FAIL_TTL = 10 * 1000; // 失败缓存 10 秒，避免反复打上游风控
-const DEVICE_TTL = 6 * 60 * 60 * 1000;
+// 风控/限流类失败的缓存要短：上游很快恢复，缓存 10 秒会让用户「再点一次」
+// 直接吃到旧错误，表现成「怎么都看不了」。确定性失败（集不存在等）仍按 10 秒缓存。
+const MODEL_FAIL_TTL_TRANSIENT = 2 * 1000;
 const MODEL_TIMEOUT = 12000;
+
+// 上游「瞬态」失败的共同特征：SDK 会话交换被限流/风控、空正文、网络抖动。
+// 这类失败隔几百毫秒重试通常就恢复，必须与「确定性失败」分开处理。
+const TRANSIENT_UPSTREAM =
+  /sdk-response-empty|sdk-exchange-refused|sdk-session-status|空响应|限流|风控|冷却中|timeout|ETIMEDOUT|ECONN|EAI_AGAIN|socket hang up/i;
+export function isTransientUpstreamError(error) {
+  const text = String(
+    (error && (error.code ? error.code + " " : "") + ((error && error.message) || error)) || ""
+  );
+  return TRANSIENT_UPSTREAM.test(text);
+}
 
 // 质量档位：按分辨率从高到低，前端清晰度菜单直接用。
 
@@ -590,7 +603,12 @@ export function createOfficial({ register, deriveContentKey, devices } = {}) {
       const cached = cache.get(key);
       if (cached) {
         if (cached.value && Date.now() - cached.time < MODEL_TTL) return cached.value;
-        if (cached.error && Date.now() - cached.time < MODEL_FAIL_TTL) throw cached.error;
+        if (cached.error) {
+          const ttl = isTransientUpstreamError(cached.error)
+            ? MODEL_FAIL_TTL_TRANSIENT
+            : MODEL_FAIL_TTL;
+          if (Date.now() - cached.time < ttl) throw cached.error;
+        }
         cache.delete(key); // 已过期：顺手删掉，别把内存当垃圾场
       }
       const running = inflight.get(key);
@@ -614,18 +632,29 @@ export function createOfficial({ register, deriveContentKey, devices } = {}) {
     let lastError = null;
     // 1) 首选 SDK v5 通道：能拿 1080P/720P 全档与 CENC 密钥。失败（含未安装 Python）时继续走旧链。
     // 注意：旧链的「空正文冷却」不影响 SDK 通道——冷却只说明纯 HTTP 签名已失效，SDK 仍可能成功。
+    //
+    // SDK 通道会自己重建会话（mssdk get_token），而上游对该交换接口有频率限制：
+    // 实测连续解析不同集时约 1/3 概率回空正文或 sdk-exchange-refused:-11。
+    // 这类失败是瞬态的，隔 300ms 重试一次即可恢复（每次解析 1.5–3.6s）。
     if (sdkPlayback && sdkPlayback.available) {
-      try {
-        const model = await sdkPlayback.resolve(key);
-        quietUntil = 0;
-        remember(key, { time: Date.now(), value: model });
-        stats.ok += 1;
-        return model;
-      } catch (error) {
-        lastError = error;
-        stats.sdkFailed = (stats.sdkFailed || 0) + 1;
-        stats.lastSdkError = String((error && error.message) || error).slice(0, 300);
-        stats.lastSdkErrorAt = Date.now();
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        try {
+          const model = await sdkPlayback.resolve(key);
+          quietUntil = 0;
+          remember(key, { time: Date.now(), value: model });
+          stats.ok += 1;
+          return model;
+        } catch (error) {
+          lastError = error;
+          stats.sdkFailed = (stats.sdkFailed || 0) + 1;
+          stats.lastSdkError = String((error && error.message) || error).slice(0, 300);
+          stats.lastSdkErrorAt = Date.now();
+          if (attempt === 0 && isTransientUpstreamError(error)) {
+            await new Promise((resolve) => setTimeout(resolve, 300));
+            continue;
+          }
+          break;
+        }
       }
     }
     if (Date.now() < quietUntil) throw new Error("官方通道冷却中（上次空正文，稍后自动恢复）");

@@ -23,6 +23,15 @@ export function isEpisodeId(value) {
   return EPISODE_ID_RE.test(String(value == null ? "" : value));
 }
 
+// 官网分集 token 形态（v1_xxx）：官网 web 通道（fallback-play-info）只认这种 id，
+// 官方 App 通道给的数字 vid 打过去必然 public_fallback_unavailable。
+// 判定「这一集能不能走官网 360P 兼容线路」时用它，避免拿必然失败的请求去试上游。
+export const TOKEN_EPISODE_ID_RE = /^[A-Za-z0-9]{1,8}_[A-Za-z0-9_-]{1,128}$/;
+
+export function isTokenEpisodeId(value) {
+  return TOKEN_EPISODE_ID_RE.test(String(value == null ? "" : value));
+}
+
 // 标题归一：去掉空白/标点/「短剧」「全集」这类营销后缀，避免同一部剧在不同源写法不同而匹配不上。
 export function titleKey(value) {
   return String(value || "")

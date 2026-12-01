@@ -16,7 +16,8 @@ import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 
 import { provider, vendor, assertCencSupported, buildEpisodes, toEpisodeList } from "./provider.mjs";
-import { isEpisodeId, EPISODE_ID_SOURCE } from "./util.mjs";
+import { isEpisodeId, isTokenEpisodeId, EPISODE_ID_SOURCE } from "./util.mjs";
+import { isTransientUpstreamError } from "./official.mjs";
 import { splitPlayUrl, classifyUrl } from "./catalog.mjs";
 import { probeMp4Head } from "./mp4.mjs";
 import {
@@ -154,6 +155,29 @@ eq(
   true,
   "播放路由能匹配 token 形态的分集 id"
 );
+
+// 官网 token 形态判定：官网 web 通道（fallback-play-info）只认这种 id，
+// 官方 App 通道给的数字 vid 打过去必然 public_fallback_unavailable。
+ok(isTokenEpisodeId("v1_OrVn8y1MeMEceiaS9W_vEwgRLqA"), "token 形态判定放行 v1_ id");
+ok(!isTokenEpisodeId("7709153182684826686"), "token 形态判定拒绝纯数字 vid");
+ok(!isTokenEpisodeId(""), "token 形态判定拒绝空值");
+
+// 上游瞬态失败判定：风控/会话限流这类失败要重试，且失败缓存要短；
+// 确定性失败（集不存在、参数错误）重试无意义，仍按长缓存处理。
+ok(
+  isTransientUpstreamError(new Error("SDK 取址失败: SdkSessionError: sdk-response-empty")),
+  "SDK 会话空正文判为瞬态"
+);
+ok(
+  isTransientUpstreamError(new Error("SDK 取址失败: ValueError: sdk-exchange-refused:-11")),
+  "SDK 会话被拒（-11）判为瞬态"
+);
+ok(
+  isTransientUpstreamError(new Error("video_tab(v5) 空响应（上游限流）")),
+  "旧链空响应判为瞬态"
+);
+ok(!isTransientUpstreamError(new Error("model 返回错误码 101000")), "确定性错误码不判为瞬态");
+ok(!isTransientUpstreamError(new Error("剧集不存在或已下架")), "下架结论不判为瞬态");
 eq(
   new RegExp("^/api/stream/(" + EPISODE_ID_SOURCE + ")$").test("/api/stream/v1_a/b"),
   false,
