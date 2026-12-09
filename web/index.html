@@ -174,7 +174,7 @@
   <div class="player-inner">
     <div id="pBackdrop" class="p-backdrop" aria-hidden="true"></div>
     <div id="pStage" class="p-stage">
-      <video id="video" playsinline preload="metadata"></video>
+      <video id="video" playsinline preload="metadata" controlslist="nofullscreen"></video>
       <div class="p-ui">
         <div class="p-top">
           <div class="p-heading">
@@ -253,6 +253,9 @@
                 <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M4 6h2v2H4zM8 6h12v2H8zM4 11h2v2H4zM8 11h12v2H8zM4 16h2v2H4zM8 16h12v2H8z" fill="currentColor"/></svg><span>选集</span>
               </button>
               <button id="btnAutoNext" class="p-pill" type="button" aria-pressed="true" title="自动连播：开启时一集播完自动接下一集，关闭后播完停在当前集（会记住你的选择）">连播 开</button>
+              <button id="btnPrev" class="p-pill" type="button" title="上一集（快捷键 B）">
+                <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M19 5l-9 7 9 7V5zM5 5h2v14H5z" fill="currentColor"/></svg><span>上一集</span>
+              </button>
               <button id="btnNext" class="p-pill" type="button" title="下一集（快捷键 N）">
                 <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M5 5l9 7-9 7V5zm10 0h2v14h-2z" fill="currentColor"/></svg><span>下一集</span>
               </button>
@@ -270,8 +273,13 @@
           <div id="pEpList" class="p-eplist"></div>
         </div>
       </div>
+      <div id="pHud" class="p-hud" aria-hidden="true">
+        <span id="pHudEp" class="p-hud-ep">第 1 集</span>
+        <span id="pHudTime" class="p-hud-time">00:00 / --:--</span>
+        <span id="pHudState" class="p-hud-state">已暂停</span>
+      </div>
     </div>
-    <div class="phint">空格 播放/暂停 · ←/→ 快退/快进 5s · ↑/↓ 音量 · M 静音 · F 全屏 · , / . 倍速 · N 下一集</div>
+    <div class="phint">空格 播放/暂停 · ←/→ 快退/快进 5s · ↑/↓ 音量 · M 静音 · F 全屏 · B 上一集 / N 下一集 · , / . 倍速</div>
   </div>
 </div>
 

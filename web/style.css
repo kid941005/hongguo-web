@@ -254,7 +254,20 @@ html.player-open,html.player-open body{overflow:hidden;overscroll-behavior:none}
 .p-rateopt:hover{background:rgba(255,255,255,.1)}
 .p-rateopt.active{color:#ffd3de;border-color:rgba(255,77,109,.5);background:rgba(255,77,109,.16);font-weight:700}
 .player-inner.ui-idle .p-ui{opacity:0;pointer-events:none}
+.player-inner.ui-idle .p-top,.player-inner.ui-idle .p-bottom{pointer-events:none}
 .player-inner.ui-idle{cursor:none}
+/* 常显进度小面板：控制条淡出后仍能看到当前时间 / 总时长 / 集数 / 播放状态 */
+.p-hud{position:absolute;right:12px;bottom:12px;z-index:3;display:flex;align-items:center;gap:8px;
+  padding:5px 9px;border:1px solid rgba(255,255,255,.13);border-radius:999px;
+  background:rgba(8,10,16,.62);backdrop-filter:blur(10px);color:rgba(255,255,255,.82);
+  font-size:11px;line-height:1;font-variant-numeric:tabular-nums;pointer-events:none;
+  transition:bottom .18s ease,opacity .18s ease;white-space:nowrap}
+.p-hud-ep{color:rgba(255,255,255,.62);max-width:120px;overflow:hidden;text-overflow:ellipsis}
+.p-hud-time{color:#fff;font-weight:600}
+.p-hud-state{padding-left:7px;border-left:1px solid rgba(255,255,255,.16);color:rgba(255,255,255,.7)}
+.p-hud-state.playing{color:#8fe3ad}
+.player-inner:not(.ui-idle) .p-hud{bottom:96px}
+.player-inner.panel-open .p-hud{opacity:0}
 .modal{position:fixed;inset:0;background:rgba(0,0,0,.7);z-index:60;display:flex;align-items:center;justify-content:center;padding:16px}
 .modal-box{background:var(--panel);border:1px solid var(--line);border-radius:16px;padding:20px;
   width:min(620px,100%);max-height:90vh;overflow:auto}
@@ -470,6 +483,8 @@ html.player-open,html.player-open body{overflow:hidden;overscroll-behavior:none}
   .ptitle{font-size:14px}
   .pmeta{font-size:11px}
   .p-bottom{padding:44px 10px calc(10px + env(safe-area-inset-bottom,0px))}
+  .p-hud{right:10px;bottom:calc(10px + env(safe-area-inset-bottom,0px));font-size:10.5px;gap:6px;padding:5px 8px}
+  .player-inner:not(.ui-idle) .p-hud{bottom:calc(126px + env(safe-area-inset-bottom,0px))}
   .p-timeline{gap:8px}
   .p-time{font-size:11px;min-width:76px}
   .p-bar{gap:5px;flex-wrap:wrap}
@@ -498,7 +513,7 @@ html.player-open,html.player-open body{overflow:hidden;overscroll-behavior:none}
 /* 窄屏播放器：隐藏文字标签，只留图标，保证一行放得下 */
 @media (max-width:390px){
   .p-pill{padding:0 6px;font-size:11px;gap:2px}
-  #btnEpisodes span,#btnNext span{display:none}
+  #btnEpisodes span,#btnPrev span,#btnNext span{display:none}
   #btnRate{min-width:42px}
   #btnQuality{min-width:40px}
   .p-time{min-width:68px;font-size:10.5px}
