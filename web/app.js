@@ -8,6 +8,8 @@
     mode: 'home', tid: '', q: '', detail: null, line: 0, epIdx: 0, viewSource: '',
     hls: null, hlsMode: false, hlsLive: false, busyRetries: 0, histKey: null, lastSave: 0, pendingSeek: 0, pendingSeekEp: '', mediaReadyEp: '', srcEpKey: '', buffering: false, epSwitching: false,
     pendingResume: null, pendingPlay: null,
+    // 系统设置 / 轻量热更新：只保存当前状态，轮询句柄在打开设置页时创建
+    ota: { status: null, timer: null, busy: false, returnView: 'home' },
     rate: 1, quality: -1, levels: [], qualityOptions: [], qualityNote: '',
     qualityKey: '', playKind: '', hevcCap: null, hevcFallback: false, silentSeek: false, hevcWarned: false,
     // 高清优先：qUserChose=用户手动选过档（只有此时才写 URL ?quality=）；qParamOwner=?quality= 属于哪部剧；
@@ -1085,9 +1087,251 @@
 
   function setView(view) {
     state.mode = view;
-    $('main').classList.toggle('hidden', view === 'detail');
+    $('main').classList.toggle('hidden', view === 'detail' || view === 'settings');
     $('detail').classList.toggle('hidden', view !== 'detail');
+    var settingsEl = $('settings');
+    if (settingsEl) settingsEl.classList.toggle('hidden', view !== 'settings');
   }
+
+  // ---- 系统设置 / 轻量热更新 ----
+  var OTA_MODE_TEXT = { off: '关闭', notify: '仅限通知', idle: '闲时静默', realtime: '实时自动' };
+  var OTA_JOB_TEXT = {
+    idle: '空闲', checking: '正在检查', preparing: '准备更新', downloading: '正在下载补丁',
+    verifying: '正在校验', applying: '正在写入', restarting: '正在重启', restart_required: '等待手动重启',
+    error: '出错'
+  };
+  function otaFmtTime(ts) {
+    if (!ts) return '尚未检查';
+    try { return new Date(ts).toLocaleString(); } catch (e) { return String(ts); }
+  }
+  function otaFmtSize(n) {
+    n = Number(n) || 0;
+    if (n >= 1048576) return (n / 1048576).toFixed(1) + ' MB';
+    if (n >= 1024) return Math.round(n / 1024) + ' KB';
+    return n ? n + ' B' : '';
+  }
+  function otaSetNotice(text, kind) {
+    var el = $('otaNotice'); if (!el) return;
+    el.textContent = text || '';
+    el.className = 'ota-notice' + (text ? '' : ' hidden') + (kind ? ' ' + kind : '');
+  }
+  function otaRenderChoices(groupId, attr, value) {
+    var group = $(groupId); if (!group) return;
+    var items = group.querySelectorAll('[' + attr + ']');
+    for (var i = 0; i < items.length; i += 1) {
+      items[i].setAttribute('aria-checked', items[i].getAttribute(attr) === value ? 'true' : 'false');
+    }
+  }
+  function renderOtaStatus(st) {
+    if (!st) return;
+    state.ota.status = st;
+    var configured = !!st.configured;
+    var latest = st.latest || null;
+    var job = st.job || {};
+    var busy = ['checking', 'preparing', 'downloading', 'verifying', 'applying', 'restarting'].indexOf(job.phase) >= 0;
+    $('otaVersion').textContent = 'v' + (st.version || '—');
+    $('otaBaseVersion').textContent = 'v' + (st.baseVersion || '—');
+    if (st.pending) {
+      $('otaApplied').textContent = '补丁 v' + st.pending.version + ' 待重启确认';
+    } else if (st.applied && st.applied.length) {
+      var last = st.applied[st.applied.length - 1];
+      $('otaApplied').textContent = '已加载（' + st.applied.length + ' 个补丁）';
+      $('otaApplied').title = '最近应用：' + (last.version || '') + ' · ' + otaFmtTime(last.appliedAt);
+    } else {
+      $('otaApplied').textContent = '出厂版本已加载';
+      $('otaApplied').title = '';
+    }
+    var badge = $('otaStatusBadge');
+    var badgeText = '未配置更新源';
+    var badgeCls = '';
+    if (!configured) { badgeText = '未配置更新源'; }
+    else if (job.phase === 'error') { badgeText = '更新失败'; }
+    else if (st.pending) { badgeText = '待重启确认'; badgeCls = 'ok'; }
+    else if (st.restartRequired) { badgeText = '需要重启'; }
+    else if (busy) { badgeText = '更新中'; }
+    else if (latest && latest.available) { badgeText = '发现 v' + latest.version; }
+    else if (latest) { badgeText = '已是最新'; badgeCls = 'ok'; }
+    else { badgeText = '待检查'; }
+    badge.textContent = badgeText;
+    badge.className = 'ota-badge' + (badgeCls ? ' ' + badgeCls : '');
+
+    $('otaLatest').textContent = latest ? ('v' + latest.version + (latest.size ? ' · ' + otaFmtSize(latest.size) : '')) : '尚未检查';
+    $('otaLastCheck').textContent = otaFmtTime(st.lastCheckAt);
+    $('otaJob').textContent = (OTA_JOB_TEXT[job.phase] || job.phase || '空闲') + (job.message ? ' · ' + job.message : '');
+    $('otaJobState').textContent = OTA_JOB_TEXT[job.phase] || '空闲';
+    $('otaJobState').className = 'ota-mini' + (job.phase === 'error' ? ' warn' : (job.phase === 'idle' ? ' ok' : ''));
+    $('otaPending').textContent = st.pending ? ('v' + st.pending.version) : (st.restartRequired ? '是（需手动重启）' : '无');
+
+    var wrap = $('otaProgressWrap');
+    var total = Number(job.total) || 0;
+    var done = Number(job.progress) || 0;
+    if (busy && (job.phase === 'downloading' || total > 0)) {
+      wrap.classList.remove('hidden');
+      var pct = total > 0 ? Math.max(0, Math.min(100, Math.round(done / total * 100))) : 0;
+      $('otaProgressBar').style.width = pct + '%';
+      $('otaProgressText').textContent = (job.message || '正在更新') + (total > 0 ? ' · ' + otaFmtSize(done) + ' / ' + otaFmtSize(total) + '（' + pct + '%）' : '');
+    } else {
+      wrap.classList.add('hidden');
+    }
+
+    $('otaWindow').textContent = String(st.windowStart).padStart(2, '0') + ':00 – ' + String(st.windowEnd).padStart(2, '0') + ':00';
+    $('otaAutoNote').textContent = st.autoEnabled === false ? '服务端已禁用自动检查' : (OTA_MODE_TEXT[st.mode] || st.mode || '仅限通知');
+    otaRenderChoices('otaModeGroup', 'data-mode', st.mode);
+    otaRenderChoices('otaLineGroup', 'data-line', st.line);
+    var mirrorBtn = document.querySelector('#otaLineGroup [data-line="mirror"]');
+    if (mirrorBtn) {
+      mirrorBtn.disabled = !st.mirror;
+      mirrorBtn.title = st.mirror ? '' : '服务端未配置 UPDATE_MIRROR_URL';
+    }
+    $('otaLineNote').textContent = st.mirror ? '镜像已配置；自动优选会先走 GitHub，失败后尝试镜像。' : '镜像未配置时，「镜像加速」不可用。';
+    var interval = $('otaInterval');
+    if (interval) {
+      var want = String(st.checkIntervalMinutes || 360);
+      var found = false;
+      for (var i = 0; i < interval.options.length; i += 1) if (interval.options[i].value === want) found = true;
+      if (!found) {
+        var opt = document.createElement('option'); opt.value = want; opt.textContent = '每 ' + Math.round(Number(want) / 60) + ' 小时';
+        interval.appendChild(opt);
+      }
+      interval.value = want;
+    }
+    var safe = st.safe || { ok: true, streams: 0, transcodes: 0 };
+    var safeBadge = $('otaSafeBadge');
+    safeBadge.textContent = safe.ok ? '可安全重启' : '有播放/转码，暂缓';
+    safeBadge.className = 'ota-mini' + (safe.ok ? ' ok' : ' warn');
+    $('otaFactoryState').textContent = st.factoryReady ? '镜像内已内置出厂文件，可一键恢复' : '未找到出厂基线，无法恢复';
+    $('btnOtaFactory').disabled = !st.factoryReady;
+
+    var hist = $('otaHistory'); hist.textContent = '';
+    (st.applied || []).slice().reverse().forEach(function (entry) {
+      var row = document.createElement('div'); row.className = 'ota-hist';
+      var left = document.createElement('b'); left.textContent = 'v' + entry.version;
+      var right = document.createElement('span'); right.textContent = otaFmtTime(entry.appliedAt) + ' · ' + (entry.files || 0) + ' 个文件';
+      row.appendChild(left); row.appendChild(right); hist.appendChild(row);
+    });
+
+    $('btnOtaCheck').disabled = !configured || busy || !!st.pending;
+    $('btnOtaApply').disabled = !configured || busy || !!st.pending || !!st.restartRequired || !(latest && latest.available);
+    $('btnOtaRollback').disabled = busy || !!st.pending || !(st.applied && st.applied.length);
+
+    if (!configured) {
+      otaSetNotice('当前实例未配置更新源。镜像默认通过 UPDATE_REPO 指向 GitHub Releases；源码运行时可设置 UPDATE_REPO 或 UPDATE_MANIFEST_URL 后重启。', 'warn');
+    } else if (job.phase === 'error') {
+      otaSetNotice('上次更新失败：' + (job.error || st.lastError || '未知错误') + '。文件已按备份还原，可重试或换线路。', 'err');
+    } else if (st.pending) {
+      otaSetNotice('补丁 v' + st.pending.version + ' 已写入，等待重启确认。服务重启后 20 秒内健康即自动生效，否则下次启动回滚。');
+    } else if (st.restartRequired) {
+      otaSetNotice('补丁已写入，但当前禁用了自动重启（UPDATE_RESTART=0）。请手动重启容器或进程使更新生效。', 'warn');
+    } else if (latest && latest.available) {
+      otaSetNotice('发现新版本 v' + latest.version + '。应用会重启服务，通常中断数秒。');
+    } else if (st.lastError) {
+      otaSetNotice('检查更新失败：' + st.lastError + '。可切换到镜像线路后重试。', 'warn');
+    } else {
+      otaSetNotice('');
+    }
+  }
+  function loadOtaStatus(silent) {
+    if (!state.ota.status && !silent) otaSetNotice('正在读取更新状态…');
+    return api('/api/update').then(function (st) {
+      renderOtaStatus(st);
+      return st;
+    }).catch(function (e) {
+      if (e && e.code === 'UPDATE_NOT_CONFIGURED') {
+        renderOtaStatus({
+          configured: false, version: (state.serverVersion || '—'), baseVersion: (state.serverVersion || '—'),
+          mode: 'notify', line: 'auto', windowStart: 3, windowEnd: 6, checkIntervalMinutes: 360,
+          autoEnabled: true, latest: null, lastCheckAt: 0, lastError: '', applied: [], pending: null,
+          restartRequired: false, job: { phase: 'idle' }, safe: { ok: true, streams: 0, transcodes: 0 }, factoryReady: false, mirror: false
+        });
+      } else {
+        otaSetNotice('读取更新状态失败：' + ((e && e.message) || '未知错误'), 'err');
+      }
+      return null;
+    });
+  }
+  function startOtaPoll() {
+    stopOtaPoll();
+    state.ota.timer = setInterval(function () {
+      if (state.mode !== 'settings') return;
+      var job = state.ota.status && state.ota.status.job;
+      if (job && job.phase && job.phase !== 'idle' && job.phase !== 'error') loadOtaStatus(true);
+    }, 2000);
+  }
+  function stopOtaPoll() {
+    if (state.ota.timer) { clearInterval(state.ota.timer); state.ota.timer = null; }
+  }
+  function openSettings() {
+    state.ota.returnView = state.mode === 'detail' ? 'detail' : 'home';
+    closeMenus(); closeMobileMenu();
+    setView('settings');
+    setNav('');
+    window.scrollTo({ top: 0, behavior: 'auto' });
+    loadOtaStatus(false);
+    startOtaPoll();
+  }
+  function closeSettings() {
+    stopOtaPoll();
+    setView(state.ota.returnView === 'detail' ? 'detail' : 'home');
+    setNav('home');
+  }
+  function otaPost(path, body) {
+    if (state.ota.busy) return Promise.resolve(null);
+    state.ota.busy = true;
+    var buttons = ['btnOtaCheck', 'btnOtaApply', 'btnOtaRollback', 'btnOtaFactory'];
+    buttons.forEach(function (id) { var b = $(id); if (b) b.disabled = true; });
+    return postJson(path, body || {}).then(function (r) {
+      state.ota.busy = false;
+      loadOtaStatus(true);
+      return r;
+    }).catch(function (e) {
+      state.ota.busy = false;
+      loadOtaStatus(true);
+      otaSetNotice((e && e.message) || '操作失败', 'err');
+      return null;
+    });
+  }
+  function otaCheck() {
+    otaSetNotice('正在检查在线更新…');
+    otaPost('/api/update/check').then(function (r) {
+      if (r && r.available) toast('发现新版本 v' + r.latest.version);
+      else if (r) toast('已是最新版本');
+      loadOtaStatus(true);
+    });
+  }
+  function otaApply() {
+    var st = state.ota.status || {};
+    var latest = st.latest;
+    if (!latest || !latest.available) return;
+    var warn = st.safe && st.safe.ok === false
+      ? '\n\n当前有 ' + (st.safe.streams || 0) + ' 个播放、' + (st.safe.transcodes || 0) + ' 个转码任务，应用会中断它们。'
+      : '';
+    if (!window.confirm('应用 v' + latest.version + ' 会重启服务，播放会短暂中断。' + warn + '\n\n继续？')) return;
+    otaSetNotice('正在下载并校验补丁…');
+    otaPost('/api/update/apply').then(function (r) {
+      if (r) { toast('补丁已开始应用'); loadOtaStatus(true); startOtaPoll(); }
+    });
+  }
+  function otaRollback() {
+    if (!window.confirm('回滚到上一个版本？服务会重启一次。')) return;
+    otaPost('/api/update/rollback').then(function (r) { if (r) toast('已回滚，正在重启'); });
+  }
+  function otaFactory() {
+    if (!window.confirm('恢复为镜像出厂版本？\n\n所有在线更新补丁会被撤销，服务重启后回到当前镜像内置的版本。')) return;
+    otaPost('/api/update/factory-reset', { confirm: 'FACTORY_RESET' }).then(function (r) { if (r) toast('已恢复出厂版本，正在重启'); });
+  }
+  function otaSaveSettings(patch) {
+    var st = state.ota.status || {};
+    otaPost('/api/update/settings', patch).then(function (r) {
+      if (r && r.settings) {
+        st.mode = r.settings.mode; st.line = r.settings.line;
+        st.windowStart = r.settings.windowStart; st.windowEnd = r.settings.windowEnd;
+        st.checkIntervalMinutes = r.settings.checkIntervalMinutes;
+        renderOtaStatus(st);
+        toast('设置已保存');
+      }
+    });
+  }
+
 
   function loadSources() {
     return api('/api/sources').then(function (r) {
@@ -4198,6 +4442,43 @@
     if (!state.heroPool.length) return;
     state.heroIndex = (state.heroIndex + 1) % state.heroPool.length;
     renderHero();
+  });
+
+  // ---- 系统设置 / 轻量热更新 ----
+  var btnSettings = $('btnSettings');
+  if (btnSettings) btnSettings.addEventListener('click', openSettings);
+  var btnSettingsBack = $('btnSettingsBack');
+  if (btnSettingsBack) btnSettingsBack.addEventListener('click', closeSettings);
+  var btnOtaCheck = $('btnOtaCheck');
+  if (btnOtaCheck) btnOtaCheck.addEventListener('click', otaCheck);
+  var btnOtaApply = $('btnOtaApply');
+  if (btnOtaApply) btnOtaApply.addEventListener('click', otaApply);
+  var btnOtaRollback = $('btnOtaRollback');
+  if (btnOtaRollback) btnOtaRollback.addEventListener('click', otaRollback);
+  var btnOtaFactory = $('btnOtaFactory');
+  if (btnOtaFactory) btnOtaFactory.addEventListener('click', otaFactory);
+  var otaLineGroup = $('otaLineGroup');
+  if (otaLineGroup) otaLineGroup.addEventListener('click', function (e) {
+    var item = e.target && e.target.closest ? e.target.closest('[data-line]') : null;
+    if (!item || item.disabled) return;
+    var line = item.getAttribute('data-line');
+    if (!state.ota.status || state.ota.status.line === line) return;
+    otaSaveSettings({ line: line });
+  });
+  var otaModeGroup = $('otaModeGroup');
+  if (otaModeGroup) otaModeGroup.addEventListener('click', function (e) {
+    var item = e.target && e.target.closest ? e.target.closest('[data-mode]') : null;
+    if (!item) return;
+    var mode = item.getAttribute('data-mode');
+    if (!state.ota.status || state.ota.status.mode === mode) return;
+    otaSaveSettings({ mode: mode });
+  });
+  var otaInterval = $('otaInterval');
+  if (otaInterval) otaInterval.addEventListener('change', function () {
+    otaSaveSettings({ checkIntervalMinutes: Number(otaInterval.value) || 360 });
+  });
+  document.addEventListener('keydown', function (e) {
+    if (e.key === 'Escape' && state.mode === 'settings') { e.preventDefault(); closeSettings(); }
   });
 
   bindPlayerEvents();

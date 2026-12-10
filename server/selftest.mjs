@@ -36,6 +36,16 @@ import { createOfficial, officialFetchPlan } from "./official.mjs";
 import { createLogThrottle } from "./log-throttle.mjs";
 import { createUpstreamGuard, isRejectStatus, upstreamCooldown } from "./upstream-guard.mjs";
 import { createEpisodeCache } from "./episode-cache.mjs";
+import {
+  buildTarGz,
+  compareVersions,
+  extractTarGz,
+  isAllowedPath,
+  isNewer,
+  listPayloadFiles,
+  normalizeSettings,
+  validateManifest,
+} from "./updater.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const require = createRequire(import.meta.url);
@@ -1067,6 +1077,129 @@ try {
     if (savedEnv[key] === undefined) delete process.env[key];
     else process.env[key] = savedEnv[key];
   }
+}
+
+// ------------------------------------------------------------ 轻量热更新（OTA）
+
+section("OTA 补丁路径白名单");
+
+ok(isAllowedPath("web/app.js"), "web 下的 js 允许热更");
+ok(isAllowedPath("web/style.css"), "web 下的 css 允许热更");
+ok(isAllowedPath("server/http.mjs"), "server 根的 mjs 允许热更");
+ok(isAllowedPath("server/vendor/hongguo.cjs"), "server/vendor 的 cjs 允许热更");
+ok(isAllowedPath("server/sources/builtin/x.js"), "server/sources 下的脚本允许热更");
+ok(!isAllowedPath("server/updater.mjs"), "bootstrap：updater.mjs 不允许热更");
+ok(!isAllowedPath("server/start.mjs"), "bootstrap：start.mjs 不允许热更");
+ok(!isAllowedPath("server/package.json"), "package.json 不允许热更");
+ok(!isAllowedPath("server/pnpm-lock.yaml"), "lockfile 不允许热更");
+ok(!isAllowedPath("server/node_modules/a.js"), "node_modules 不允许热更");
+ok(!isAllowedPath("../web/app.js"), "路径穿越被拒绝");
+ok(!isAllowedPath("/etc/passwd"), "绝对路径被拒绝");
+ok(!isAllowedPath("web/../server/http.mjs"), "内嵌 .. 被拒绝");
+ok(!isAllowedPath("data/state.json"), "data 目录不允许热更");
+ok(!isAllowedPath("README.md"), "仓库根文件不允许热更");
+ok(!isAllowedPath("server/README.md"), "server 根的非代码文件不允许热更");
+
+section("OTA 版本比较与设置归一化");
+
+eq(compareVersions("0.14.42", "0.14.41"), 1, "补丁版本递增");
+eq(compareVersions("0.14.41", "0.14.42"), -1, "补丁版本递减");
+eq(compareVersions("0.15.0", "0.14.99"), 1, "次版本更高");
+eq(compareVersions("1.0.0", "1.0.0"), 0, "同版本相等");
+// 预发布后缀（-beta）当前按额外数字段视为更新；发布补丁只用纯 x.y.z，这里锁住既有行为。
+eq(compareVersions("0.14.42-beta", "0.14.42"), 1, "带后缀按数字段比较");
+ok(isNewer("0.14.42", "0.14.41"), "isNewer 判定新版本");
+ok(!isNewer("0.14.41", "0.14.41"), "isNewer 相同版本为 false");
+
+{
+  const s1 = normalizeSettings({}, { mode: "notify", line: "auto", checkIntervalMinutes: 360 });
+  eq(s1.mode, "notify", "默认策略为仅通知（不自动更新）");
+  eq(s1.line, "auto", "默认线路为自动优选");
+  eq(s1.windowStart, 3, "默认闲时窗口起点 03:00");
+  eq(s1.windowEnd, 6, "默认闲时窗口终点 06:00");
+  throwsWith(() => normalizeSettings({ mode: "bogus" }, s1), /策略/, "非法策略被拒绝");
+  throwsWith(() => normalizeSettings({ line: "nope" }, s1), /线路/, "非法线路被拒绝");
+  throwsWith(() => normalizeSettings({ checkIntervalMinutes: 5 }, s1), /间隔/, "低于下限的检查间隔被拒绝");
+  throwsWith(() => normalizeSettings({ windowStart: 24 }, s1), /时段/, "非法闲时时段被拒绝");
+  const s3 = normalizeSettings({ mode: "idle", line: "mirror", checkIntervalMinutes: 60, windowStart: 1, windowEnd: 4 }, s1);
+  eq(s3.mode, "idle", "合法策略被接受");
+  eq(s3.line, "mirror", "合法线路被接受");
+  eq(s3.checkIntervalMinutes, 60, "合法检查间隔被接受");
+  eq(s3.windowStart, 1, "闲时起点被接受");
+  eq(s3.windowEnd, 4, "闲时终点被接受");
+  eq(s1.mode, "notify", "归一化不会改动传入的默认对象");
+}
+
+section("OTA 补丁包打包与解包");
+
+{
+  const files = [
+    { path: "web/a.js", data: Buffer.from("console.log('a');") },
+    { path: "server/b.mjs", data: Buffer.from("export const b = 1;") },
+  ];
+  const gz = buildTarGz(files, { mtime: 1700000000 });
+  ok(gz.length > 0, "buildTarGz 产出非空");
+  const back = extractTarGz(gz);
+  eq(back.size, 2, "解包得到 2 个文件");
+  eq(back.get("web/a.js").toString("utf8"), "console.log('a');", "解包内容与打包一致");
+  eq(back.get("server/b.mjs").toString("utf8"), "export const b = 1;", "第二个文件内容一致");
+  throwsWith(() => buildTarGz([{ path: "../evil.js", data: Buffer.from("x") }]), /不允许的路径/, "打包拒绝穿越路径");
+  throwsWith(() => buildTarGz([{ path: "server/updater.mjs", data: Buffer.from("x") }]), /不允许的路径/, "打包拒绝 bootstrap 文件");
+}
+
+{
+  // 手搓一个符号链接条目：解包必须拒绝，避免补丁包覆盖任意路径。
+  const header = Buffer.alloc(512, 0);
+  header.write("evil", 0, 100, "utf8");
+  header.write("0000777\0", 100, 8, "ascii");
+  header.write("0000000\0", 108, 8, "ascii");
+  header.write("0000000\0", 116, 8, "ascii");
+  header.write("00000000000\0", 124, 12, "ascii");
+  header.write("00000000000\0", 136, 12, "ascii");
+  header.write("        ", 148, 8, "ascii");
+  header.write("2", 156, 1, "ascii");
+  header.write("ustar\0", 257, 6, "ascii");
+  header.write("00", 263, 2, "ascii");
+  let sum = 0;
+  for (const byte of header) sum += byte;
+  header.write(sum.toString(8).padStart(6, "0") + "\0 ", 148, 8, "ascii");
+  const gz = zlib.gzipSync(Buffer.concat([header, Buffer.alloc(1024)]));
+  throwsWith(() => extractTarGz(gz), /普通文件/, "解包拒绝符号链接条目");
+}
+
+section("OTA 更新清单校验");
+
+{
+  const good = {
+    schema: 1,
+    app: "hongguo-web",
+    version: "0.14.42",
+    archive: { name: "patch.tar.gz", sha256: "a".repeat(64), size: 100 },
+    files: [{ path: "web/app.js", sha256: "b".repeat(64), size: 10 }],
+  };
+  const parsed = validateManifest(good);
+  eq(parsed.version, "0.14.42", "合法清单被接受");
+  eq(parsed.files.length, 1, "清单文件数正确");
+  throwsWith(() => validateManifest({ ...good, schema: 2 }), /清单版本/, "拒绝未知 schema");
+  throwsWith(() => validateManifest({ ...good, app: "other" }), /不属于/, "拒绝其它应用的清单");
+  throwsWith(() => validateManifest({ ...good, version: "a/../b" }), /版本号/, "拒绝非法版本号");
+  throwsWith(() => validateManifest({ ...good, archive: { ...good.archive, sha256: "zz" } }), /sha256/, "拒绝非法包 sha256");
+  throwsWith(() => validateManifest({ ...good, files: [{ path: "server/updater.mjs", sha256: "b".repeat(64), size: 1 }] }), /不允许的路径/, "拒绝 bootstrap 文件");
+  throwsWith(() => validateManifest({ ...good, files: [{ path: "web/../server/http.mjs", sha256: "b".repeat(64), size: 1 }] }), /不允许的路径/, "拒绝穿越路径");
+  throwsWith(() => validateManifest({ ...good, files: [] }), /文件列表/, "拒绝空文件列表");
+}
+
+section("OTA 运行文件清单");
+
+{
+  const payload = listPayloadFiles(HERE + "/..");
+  ok(payload.length > 20, "运行文件清单非空（" + payload.length + " 个）");
+  ok(payload.every((rel) => isAllowedPath(rel)), "清单内全部是允许热更的路径");
+  ok(!payload.includes("server/updater.mjs"), "清单不含 updater.mjs");
+  ok(!payload.includes("server/start.mjs"), "清单不含 start.mjs");
+  ok(payload.includes("web/app.js"), "清单包含 web/app.js");
+  ok(payload.includes("server/index.mjs"), "清单包含 server/index.mjs");
+  ok(!payload.some((rel) => rel.startsWith("server/node_modules/")), "清单不含依赖目录");
 }
 
 // ------------------------------------------------------------------- 汇总

@@ -40,6 +40,23 @@ const STATUS = {
   UPSTREAM_EMPTY: 503,
   // 熔断冷却期：不是「上游坏了」，而是「我们主动不打上游」，语义上是「稍后重试」。
   UPSTREAM_COOLDOWN: 503,
+  // 轻量热更新（OTA）：配置/状态/清单/补丁/写入失败分别给明确业务码，
+  // 前端据此显示「更新源未配置」「有任务在跑」「清单不合法」等具体原因，而不是统一 502。
+  UPDATE_NOT_CONFIGURED: 503,
+  UPDATE_BUSY: 409,
+  UPDATE_NO_UPDATE: 409,
+  UPDATE_PENDING: 409,
+  UPDATE_NO_ROLLBACK: 409,
+  UPDATE_BAD_MANIFEST: 502,
+  UPDATE_BAD_PATCH: 502,
+  UPDATE_DOWNLOAD: 502,
+  UPDATE_EXTRACT: 502,
+  UPDATE_APPLY: 500,
+  UPDATE_ROLLBACK: 500,
+  UPDATE_RESTORE: 500,
+  UPDATE_NO_FACTORY: 500,
+  UPDATE_NO_MIRROR: 500,
+  UPDATE_NOT_READY: 500,
 };
 
 const GENERIC_MESSAGE = "内容源暂不可用，请稍后重试";

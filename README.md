@@ -37,12 +37,12 @@
 | 播放 | HLS 多码率切档、当前分辨率徽标、0.5×–2× 倍速、全屏、上一集 / 下一集、常显进度、单击暂停 / 双击全屏、失败诊断、替代源 |
 | 个人数据 | 账号登录、观看历史 / 续播、收藏、追剧提醒、倍速偏好，SQLite 跨设备同步 |
 | 界面 | 深色 / 浅色 / 跟随设备、响应式、手机端菜单抽屉、PWA、深链 |
-| 运维 | /health、/api/metrics、/api/alerts、缓存清理、下一集预热、访问日志、Webhook 告警、播放通道探针 |
-| 质量 | server/selftest.mjs 离线自测（270 断言），CI 构建镜像前先跑 |
+| 运维 | /health、/api/metrics、/api/alerts、缓存清理、下一集预热、访问日志、Webhook 告警、播放通道探针、在线热更新（OTA） |
+| 质量 | server/selftest.mjs 离线自测（330 断言），CI 构建镜像前先跑 |
 
 ## 界面
 
-截图来自 `v0.14.40` 的实际运行页面（1440×900 桌面 / 390×844 手机，深色主题）。
+截图来自 `v0.14.40` / `v0.15.0` 的实际运行页面（1440×900 桌面 / 390×844 手机，深色主题）。
 
 | 首页 | 推荐 |
 | --- | --- |
@@ -55,6 +55,8 @@
 | 手机端 | 手机端菜单 |
 | --- | --- |
 | ![手机端](docs/screenshots/mobile.png) | ![手机端菜单](docs/screenshots/mobile-menu.png) |
+
+![系统设置：轻量热更新](docs/screenshots/settings.png)
 
 ## 快速开始
 
@@ -94,7 +96,7 @@ curl -s http://localhost:8787/health
 正常返回：
 
 ```json
-{"service":"hongguo-web","ok":true,"version":"0.14.41","active":"hongguo","sources":5,"accounts":true,"tokenRequired":false}
+{"service":"hongguo-web","ok":true,"version":"0.15.0","active":"hongguo","sources":5,"accounts":true,"tokenRequired":false,"update":{"available":false,"version":""}}
 ```
 
 也可以跑仓库自带的冒烟脚本（健康、源列表、首页、猜你喜欢、通道探针）：
@@ -184,6 +186,80 @@ docker build -t hongguo-web .
 docker run -d --name hongguo-web -p 8787:8787 -e PORT=8787 -e HOST=0.0.0.0 -e DATA_DIR=/app/data -e SOURCES_DIR=/app/sources/builtin -e TZ=Asia/Shanghai -e TOKEN= -e MAX_STREAMS=8 -e ALLOW_PRIVATE_MEDIA=0 -e ALLOW_PRIVATE_FETCH=0 -v "$PWD/hongguo-data:/app/data" --restart unless-stopped --read-only --tmpfs /tmp --security-opt no-new-privileges --cap-drop ALL hongguo-web
 ```
 
+## 轻量热更新（OTA）
+
+镜像发布之后，网页端和 server 端代码还能继续在线小版本更新，不用等新镜像：设置页检查 GitHub Releases 上的补丁包，校验后写入可写的运行层，重启进程生效。镜像层与出厂基线保持只读，失败自动回滚，也能一键恢复出厂。
+
+### 怎么用
+
+1. 打开「账号 → ⚙ 系统设置」（手机端在 ☰ 菜单 → 账号）；
+2. 「检查在线更新」→ 有新版时「立即更新」；
+3. 更新写入完成后提示需要重启：`docker compose restart`（compose 默认带 `restart: unless-stopped`，容器重启后会自己起来）；
+4. 「恢复为镜像出厂版本」会删除所有补丁并重启，回到镜像自带版本。
+
+设置页同时显示：当前生效版本、镜像出厂版本、本次启动是否加载了补丁、上次检查时间、补丁大小与更新历史；下方是更新线路与自动策略。
+
+### 工作方式
+
+- **运行层**：容器根文件系统是只读的。补丁不写 `/app`，而是写 `DATA_DIR/runtime`；启动时由 `server/start.mjs` 用镜像内 `/app/.factory` 的出厂基线物化运行层，再从运行层加载 `server/index.mjs`。
+- **补丁内容**：`web/` 与 `server/` 下的运行文件（`server/updater.mjs`、`server/start.mjs` 属引导层，永不参与热更）。补丁是全量文件包而非 diff，几十万字节，天然可重复应用。
+- **校验**：manifest 限定 schema / app / 版本格式 / 文件白名单 / 路径穿越；下载包与每个文件都核对 SHA-256 和大小；`.js/.mjs/.cjs` 先 `node --check`，`.json` 先 `JSON.parse`，通过后才原子写入。
+- **回滚**：应用前备份被覆盖文件并写 `pending`；重启后 20 秒观察窗口内进程没崩、端口已监听，才把补丁记为生效；否则下次启动自动恢复备份。也可在设置页手动「回滚到上一版本」。
+- **镜像升级**：`docker compose pull && up -d` 后出厂指纹变化，运行层自动重建，旧补丁丢弃，不会盖住新镜像。
+- **安全闸门**：自动应用只在 0 路播放、0 个转码、0 个 HLS 任务时进行；重启前也会再确认一次，避免打断正在看剧的人。
+
+### 更新线路
+
+| 选项 | 行为 |
+| --- | --- |
+| 自动优选（默认） | 先直连 GitHub API / Release，失败或超时再走 `UPDATE_MIRROR_URL` |
+| 国内直连 | 只走 github.com / api.github.com |
+| 全球加速 | 只走 `UPDATE_MIRROR_URL`（如 ghproxy、Cloudflare R2） |
+
+### 自动策略
+
+| 选项 | 行为 |
+| --- | --- |
+| 关闭 | 不自动检查，也不自动更新（仍可手动操作） |
+| 仅通知（默认） | 每 `UPDATE_CHECK_INTERVAL_MINUTES` 检查一次，有新版只在设置页提示 |
+| 闲时静默 | 只在 03:00–06:00 窗口内、且无播放/转码时检查并应用 |
+| 实时自动 | 检查到新版即应用（仍需重启进程生效；有播放/转码时等待空闲） |
+
+窗口与间隔可在设置页修改，默认 03:00–06:00、360 分钟。
+
+### 发布补丁（维护者）
+
+CI 在 push `v*` 标签时自动完成：构建镜像（注入 `APP_VERSION`、`UPDATE_REPO`）→ 生成 `dist/hongguo-web-patch-<版本>.tar.gz` 与 `update-manifest.json` → 上传到同名 GitHub Release。手动发布：
+
+```bash
+node scripts/make-update-manifest.mjs --version 0.15.1 --out dist
+gh release upload v0.15.1 dist/hongguo-web-patch-0.15.1.tar.gz dist/update-manifest.json --clobber
+```
+
+约束：版本号用纯 `x.y.z`（不要预发布后缀），Release tag 为 `v<版本>`，manifest 内的 SHA-256 必须与实际包一致。
+
+### 环境变量
+
+| 变量 | 默认 | 说明 |
+| --- | --- | --- |
+| UPDATE_REPO | 镜像内写入的 `owner/repo` | 从 GitHub Releases 取最新补丁；置空则只认 `UPDATE_MANIFEST_URL` |
+| UPDATE_MANIFEST_URL | 空 | 直接指定 `update-manifest.json`（自建源 / 内网） |
+| UPDATE_MIRROR_URL | 空 | 加速线路：含 `{url}` 时直接替换，否则按 `base/{tag}/{asset}` 拼 |
+| UPDATE_GITHUB_TOKEN | 空 | 仅私有仓库需要；只发给 api.github.com |
+| UPDATE_AUTO | 1 | `0` 关闭自动检查（手动检查/更新仍可用） |
+| UPDATE_CHECK_INTERVAL_MINUTES | 360 | 自动检查间隔（15–1440） |
+| UPDATE_HEALTHY_DELAY_SECONDS | 20 | 重启后的观察窗口：进程监听成功并存活该时长才算生效，否则下次启动回滚 |
+| UPDATE_RESTART | 1 | `0` 时不主动退出进程，只提示需要重启（交给外部编排） |
+| UPDATE_RUNTIME_DIR | DATA_DIR/runtime | 运行层目录 |
+| UPDATE_FACTORY_DIR | 镜像内 /app/.factory | 出厂基线目录 |
+
+### 边界
+
+- 只热更 `web/` 与 `server/` 运行代码，**不更新镜像、Node、ffmpeg、原生依赖或 `package.json`**；这类变更仍要发新镜像。
+- 引导层（`server/updater.mjs`、`server/start.mjs`）不可热更，保证任何坏补丁都能启动并回滚。
+- 补丁不做代码签名，信任链是 HTTPS + GitHub Release + SHA-256；请只指向你信任的仓库或清单地址。
+- 应用补丁后必须重启进程才会生效；`/health` 的 `update.available` 可用于外部监控。
+
 ## 配置
 
 所有变量都能写在 [compose.yaml](compose.yaml) 的 `environment` 里，也可以用同名环境变量覆盖；改完 `docker compose up -d` 生效。
@@ -201,7 +277,8 @@ docker run -d --name hongguo-web -p 8787:8787 -e PORT=8787 -e HOST=0.0.0.0 -e DA
 | 关闭官方 SDK 取址 | `HONGGUO_SDK_PLAYBACK: "0"` |
 | 允许代理内网媒体 | `ALLOW_PRIVATE_MEDIA: "1"`（默认拒绝，防 SSRF） |
 | 改时区 | `TZ: "Asia/Shanghai"` |
-| 固定版本 | 镜像改成 `:0.14.41` |
+| 固定版本 | 镜像改成 `:0.15.0` |
+| 开启在线热更新 | 设置 → 系统设置；补丁源默认取镜像内 `UPDATE_REPO` 指向的 GitHub Releases |
 
 <details>
 <summary><b>完整环境变量</b>（点击展开）</summary>
@@ -447,6 +524,12 @@ var spider = {
 | POST | /api/sources/check-updates | 立即检查所有可更新的 JS 源 |
 | POST | /api/sources/:id/check-update | 立即检查单个源更新 |
 | POST | /api/sources/:id/auto-update | 开关单个源自动更新：`{ enabled: true }` |
+| GET | /api/update | OTA 状态：生效/出厂版本、线路、策略、进度、安全闸门、更新历史 |
+| POST | /api/update/check | 立即检查更新 |
+| POST | /api/update/apply | 下载并应用补丁，返回 202；重启后生效 |
+| POST | /api/update/settings | 保存线路与策略：`{ line, mode, windowStart, windowEnd, checkIntervalMinutes }` |
+| POST | /api/update/rollback | 回滚最近一次补丁 |
+| POST | /api/update/factory-reset | 恢复出厂：`{ confirm: "FACTORY_RESET" }` |
 
 </details>
 
@@ -468,7 +551,7 @@ var spider = {
 | GET | /api/tc/:epId/:q/index.m3u8 | 内置红果 VVC / HEVC 档的服务端 HLS 转码清单 |
 | GET | /api/tc/:epId/:q/:file | 转码清单里的 init.mp4 / seg_NNNNN.m4s（支持 Range） |
 
-常见错误码：BAD_INPUT / BAD_JSON / BAD_URL（400）、UNAUTHORIZED / TOKEN_REQUIRED（401）、PROTECTED（403）、NOT_FOUND（404）、USER_EXISTS（409）、CODEC_UNSUPPORTED（415）、RATE_LIMITED（429）、BUSY / UPSTREAM_COOLDOWN / UPSTREAM_EMPTY（503）、TIMEOUT（504），其余上游问题 502。凡「过一会儿再来」的码都带 Retry-After。
+常见错误码：BAD_INPUT / BAD_JSON / BAD_URL（400）、UNAUTHORIZED / TOKEN_REQUIRED（401）、PROTECTED（403）、NOT_FOUND（404）、USER_EXISTS（409）、CODEC_UNSUPPORTED（415）、RATE_LIMITED（429）、BUSY / UPSTREAM_COOLDOWN / UPSTREAM_EMPTY（503）、TIMEOUT（504），其余上游问题 502。OTA 相关：UPDATE_NOT_CONFIGURED（503）、UPDATE_BUSY / UPDATE_NO_UPDATE（409）、UPDATE_BAD_MANIFEST / UPDATE_BAD_PATCH / UPDATE_DOWNLOAD（502）。凡「过一会儿再来」的码都带 Retry-After。
 
 访问日志：每个 /api/* 请求与失败的静态请求写一条 `{"event":"access",method,path,status,ms}`；静态资源 200 不记。
 
@@ -481,6 +564,8 @@ hongguo-web/
 ├─ .github/workflows/docker.yml     # main→:edge，tag→:版本+:latest
 ├─ docs/                            # research.md + screenshots/
 ├─ server/
+│  ├─ start.mjs                     # 引导：物化运行层 → 加载 index（OTA 的可写层）
+│  ├─ updater.mjs                   # 轻量热更新：检查 / 校验 / 应用 / 回滚 / 恢复出厂
 │  ├─ index.mjs                     # 入口：装配 provider + 源管理 + HTTP + 监控
 │  ├─ provider.mjs                  # 内置红果取流编排 + 熔断
 │  ├─ official.mjs                  # V5 签名取址、设备身份、档位解析
@@ -493,8 +578,9 @@ hongguo-web/
 │  ├─ recommend.mjs                 # 推荐 / 猜你喜欢排序
 │  ├─ db.mjs / users.mjs            # SQLite 与用户数据
 │  ├─ http.mjs                      # 路由、鉴权、访问日志
-│  ├─ selftest.mjs                  # 离线自测（270 断言）
+│  ├─ selftest.mjs                  # 离线自测（330 断言）
 │  └─ scripts/smoke.mjs             # 发布冒烟
+├─ scripts/                         # make-update-manifest.mjs / make-factory.mjs（补丁包 / 出厂基线）
 ├─ sources/builtin/                 # qimao / xifan / xingya / niuniu
 └─ web/                             # 前端静态页 + hls.js + PWA
 ```
@@ -509,6 +595,7 @@ hongguo-web/
 - **SSRF**：默认禁止代理内网媒体、禁止 JS 源访问内网；确有需要再分别打开 `ALLOW_PRIVATE_MEDIA` / `ALLOW_PRIVATE_FETCH`。
 - **JS 源沙箱**：每源独立 worker_threads，有内存与超时限制，拿不到 Node API；但源代码仍由你导入，请只安装可信来源。
 - **容器加固**：官方 compose 默认 read_only、tmpfs /tmp、cap_drop ALL、no-new-privileges、非 root。
+- **OTA 信任链**：热更新补丁来自 `UPDATE_REPO` / `UPDATE_MANIFEST_URL` 指定的 HTTPS 地址，白名单 + SHA-256 + 语法校验，但不做代码签名；公网部署请只用自己可控的仓库，勿把 `UPDATE_MIRROR_URL` 指向不可信代理。
 
 ## 已知限制
 
@@ -528,11 +615,14 @@ hongguo-web/
 - **聚合搜索耗时**：各源并发、先回先展示；单源上限 12 秒（内置红果 30 秒），超时只丢该源并注明。
 - **JS 源沙箱**：默认 64MB 内存上限；死循环 / 超时 / 内存超限自动终止该源线程，下次调用自动重启。
 - **源自动更新**：只对 HTTPS 上游的用户 JS 源生效；内置源随镜像升级，不参与自动更新。
+- **OTA 不覆盖镜像**：只更新 web/server 运行代码；Node、ffmpeg、Node 原生模块、Dockerfile 变更必须发新镜像。补丁需写入 `DATA_DIR`，数据目录不可写时热更新不可用（设置页会提示）。
+- **OTA 需要重启**：应用补丁后进程必须重启才生效；默认 20 秒内未通过健康确认会在下次启动自动回滚。
 
 ## 版本说明
 
 最新发布见 [Releases](https://github.com/kid941005/hongguo-web/releases)。main 对应 `:edge`；正式版本打 v* 标签并同时推 `:版本号` 与 `:latest`。
 
+- **v0.15.0**：轻量热更新（OTA）。新增「系统设置 → 轻量热更新」页面：在线检查 GitHub Releases 补丁、SHA-256 校验、写入 DATA_DIR 运行层、重启生效，20 秒健康确认失败自动回滚，支持手动回滚与恢复镜像出厂版本；可选更新线路（自动优选 / 国内直连 / 全球加速）与自动策略（仅通知 / 闲时静默 / 实时自动），默认仅通知不自动更新。运行层方案兼容容器只读根文件系统；镜像升级会自动重建运行层。selftest 330 assertions。
 - **v0.14.41**：播放器交互与换集修复。新增「上一集」按钮与 B 快捷键；控制条淡出后右下角常显集数 / 时长 / 播放状态；空格、单击播放、双击全屏统一接管，避免原生控制条重复触发，并隐藏原生全屏按钮。修复换集时沿用上一集续播点导致新集从 40 多秒起播的问题：续播点现在带「源 + 剧 + 线路 + 集」归属，只在同集元数据就绪时生效。
 - **v0.14.40**：4 路 1080P 并发与 QSV 运行时。compose 预置 `MAX_STREAMS=8`、`TRANSCODE_MAX_CONCURRENT=4`，新增 `TRANSCODE_THREADS=1`（仅 x264）；Dockerfile 在 amd64 条件安装 `intel-media-va-driver` + `libmfx-gen1.2`，修复只有 libvpl 调度库导致 QSV/VAAPI 初始化失败回退 x264 的问题。selftest 270 assertions。
 - **v0.14.39**：播放稳定性与上游成本优化。新增「解密后落盘」缓存与下一集预热；新增 `POST /api/prewarm` 与 `metrics.episodeCache`；`/api/media`、`/api/hls` 增加按上游 origin 的 403/429/5xx 熔断；访问日志按 30 秒窗口节流。

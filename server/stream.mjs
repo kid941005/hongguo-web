@@ -230,5 +230,7 @@ export function createStreamHandler({ provider, limit = 6, cache = null, log = c
 
   // 供 /api/metrics 观察去重效果：shared 越多说明并发同集请求被合并得越多。
   serveStream.dedupe = () => ({ ...DEDUPE });
+  // 活跃内置流数量：OTA 安全闸门据此判断能否自动重启（不暴露给前端）。
+  serveStream.active = () => active;
   return serveStream;
 }

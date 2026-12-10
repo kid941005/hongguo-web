@@ -96,7 +96,7 @@ function requireToken(req, token, url) {
 // 例外：POST /api/sources/active 只是「选择当前源」（顶栏下拉框的普通操作），不执行任何
 // 脚本，因此不算管理写——否则未设 TOKEN 的公网反代部署下，前端一切源就被 403 拦掉。
 // 源导入/删除/更新/自检/日志这些会跑代码或改源包的接口仍然只对内网开放。
-const ADMIN_WRITE = [/^\/api\/sources(?!\/active$)(?:\/|$)/, /^\/api\/cache\/clear$/, /^\/api\/alerts\/check$/, /^\/api\/prewarm$/];
+const ADMIN_WRITE = [/^\/api\/sources(?!\/active$)(?:\/|$)/, /^\/api\/cache\/clear$/, /^\/api\/alerts\/check$/, /^\/api\/prewarm$/, /^\/api\/update(?:\/(?:apply|rollback|factory-reset|settings))?$/];
 
 function isAdminWrite(pathname) {
   return ADMIN_WRITE.some((pattern) => pattern.test(pathname));
@@ -147,7 +147,7 @@ function rateLimit(req) {
 const FORCE_COOLDOWN_MS = 60 * 1000;
 const FOLLOW_DUE_MAX = 20;
 
-export function createServer({ provider, sources, catalog, users = null, monitor = null, recommend = null, webDir, token = "", version = "0.0.0", maxStreams = 6 }) {
+export function createServer({ provider, sources, catalog, users = null, monitor = null, recommend = null, webDir, token = "", version = "0.0.0", maxStreams = 6, updater = null }) {
   const forceCheckedAt = new Map();
   const serveStatic = createStaticHandler(webDir);
   const episodeCache = createEpisodeCache({ provider });
@@ -196,6 +196,9 @@ export function createServer({ provider, sources, catalog, users = null, monitor
         },
         // 只暴露「要不要口令」，不暴露口令本身；前端据此在启动时决定是否弹口令框。
         tokenRequired: Boolean(token),
+        // 轻量热更新（OTA）：前端据此在顶栏/设置页显示「有新版本」。
+        // 未配置更新源时 update.configured=false，前端不显示任何更新入口。
+        update: updater ? updater.updateInfo() : { available: false, version: "" },
       })],
 
     ["GET", /^\/api\/metrics$/, ({ json }) =>
@@ -513,6 +516,33 @@ export function createServer({ provider, sources, catalog, users = null, monitor
         logger: (entry) => console.log(JSON.stringify(entry)),
       });
     }],
+    // ---- 轻量热更新（OTA）----
+    // 只有配置了 UPDATE_REPO / UPDATE_MANIFEST_URL 才有意义；未配置时除 status 外一律 503。
+    ["GET", /^\/api\/update$/, ({ json }) => {
+      if (!updater) throw fail("UPDATE_NOT_CONFIGURED", "当前版本不支持在线更新");
+      return json(200, updater.status());
+    }],
+    ["POST", /^\/api\/update\/check$/, async ({ json }) => {
+      if (!updater) throw fail("UPDATE_NOT_CONFIGURED", "当前版本不支持在线更新");
+      return json(200, await updater.check({ force: true }));
+    }],
+    ["POST", /^\/api\/update\/apply$/, ({ json }) => {
+      if (!updater) throw fail("UPDATE_NOT_CONFIGURED", "当前版本不支持在线更新");
+      return json(202, updater.startApply());
+    }],
+    ["POST", /^\/api\/update\/settings$/, async ({ req, json }) => {
+      if (!updater) throw fail("UPDATE_NOT_CONFIGURED", "当前版本不支持在线更新");
+      return json(200, { ok: true, settings: updater.updateSettings(parseJsonBody(await readBody(req))) });
+    }],
+    ["POST", /^\/api\/update\/rollback$/, async ({ json }) => {
+      if (!updater) throw fail("UPDATE_NOT_CONFIGURED", "当前版本不支持在线更新");
+      return json(200, await updater.rollback());
+    }],
+    ["POST", /^\/api\/update\/factory-reset$/, async ({ req, json }) => {
+      if (!updater) throw fail("UPDATE_NOT_CONFIGURED", "当前版本不支持在线更新");
+      const body = parseJsonBody(await readBody(req));
+      return json(200, await updater.restoreFactory(body.confirm));
+    }],
   ];
 
   async function dispatch(req, res) {
@@ -565,7 +595,8 @@ export function createServer({ provider, sources, catalog, users = null, monitor
     return serveStatic(req, res, url.pathname);
   }
 
-  return http.createServer((req, res) => {
+  // 供 OTA 安全闸门判断「现在能不能自动重启」：有活跃解密流就不动。
+  const server = http.createServer((req, res) => {
     const startedAt = Date.now();
     // 访问日志：只记 API 与失败的静态请求。一个页面几十个静态资源，全记会把日志刷爆，
     // 而 4xx/5xx 的静态请求（缺文件、路径拼错）恰恰是最需要看到的。
@@ -605,4 +636,7 @@ export function createServer({ provider, sources, catalog, users = null, monitor
       );
     });
   });
+  // 供 OTA 安全闸门判断「现在能不能自动重启」：有活跃解密流就不动。
+  if (typeof serveStream.active === "function") server.activeStreams = serveStream.active;
+  return server;
 }

@@ -9,13 +9,35 @@ import { createMonitor } from "./monitor.mjs";
 import { createRecommend } from "./recommend.mjs";
 import { openDb } from "./db.mjs";
 import { UserStore } from "./users.mjs";
+import { hlsTranscodeStats } from "./hls-tc.mjs";
+import { getUpdater, initUpdater } from "./updater.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const { version } = JSON.parse(fs.readFileSync(new URL("./package.json", import.meta.url), "utf8"));
+// 运行层（DATA_DIR/runtime）里没有 package.json（它不参与热更），缺失时用环境变量兜底。
+let pkgVersion = "0.0.0";
+try {
+  pkgVersion = String(JSON.parse(fs.readFileSync(new URL("./package.json", import.meta.url), "utf8")).version || "0.0.0");
+} catch { /* runtime overlay 没有 package.json，正常 */ }
+const BASE_VERSION = process.env.APP_VERSION && process.env.APP_VERSION !== "dev"
+  ? String(process.env.APP_VERSION)
+  : pkgVersion;
 
 const PORT = Number(process.env.PORT || 8787);
 const HOST = process.env.HOST || "0.0.0.0";
 const DATA_DIR = process.env.DATA_DIR || path.join(ROOT, "data");
+
+// OTA 启动：start.mjs 会先做 preflight；直接 node server/index.mjs 启动时在这里补一次。
+// 如果 preflight 判定上一個补丁启动失败并已还原文件，直接退出让容器重新拉起旧代码。
+let updater = getUpdater();
+if (!updater) {
+  updater = initUpdater({ appRoot: ROOT, dataDir: DATA_DIR, baseVersion: BASE_VERSION });
+  const boot = await updater.preflight();
+  if (boot.rolledBack) {
+    console.error(JSON.stringify({ event: "ota_rolled_back_restart_required", version: boot.version || "" }));
+    process.exit(0);
+  }
+}
+const version = updater.effectiveVersion();
 const BUILTIN_DIR = process.env.SOURCES_DIR || path.join(ROOT, "sources", "builtin");
 const TOKEN = process.env.TOKEN || "";
 const MAX_STREAMS = Number(process.env.MAX_STREAMS || 6);
@@ -73,7 +95,25 @@ const server = createServer({
   token: TOKEN,
   version,
   maxStreams: Number.isInteger(MAX_STREAMS) && MAX_STREAMS > 0 ? MAX_STREAMS : 6,
+  updater,
 });
+
+// 更新任务的安全闸门：正在播放的内置流、转码任务任一存在时不自动应用补丁。
+updater.setRestartHandler((reason) => shutdown(reason || "update"));
+updater.setSafeHandler(() => {
+  const hls = hlsTranscodeStats();
+  const streams = typeof server.activeStreams === "function" ? server.activeStreams() : 0;
+  const transcodes = Number(hls.active || 0) || 0;
+  const ok = streams === 0 && transcodes === 0;
+  return {
+    ok,
+    streams,
+    transcodes,
+    hls: transcodes,
+    reason: ok ? "" : "有正在播放/转码的任务，暂不自动更新",
+  };
+});
+
 
 server.on("error", (error) => {
   const hint = error.code === "EADDRINUSE" ? "（端口被占用，换个 PORT 或先停掉占用进程）" : "";
@@ -97,6 +137,9 @@ server.listen(PORT, HOST, () => {
   }
   // 首轮探针等预热跑完再开始，避免和推荐池抓取抢上游配额。
   if (monitor) monitor.start({ initialDelayMs: 20000 });
+  // 监听成功后才开始健康计时：20 秒内进程没崩、/health 可用，才把补丁记为生效。
+  updater.ready();
+  updater.startScheduler();
 });
 
 process.on("unhandledRejection", (reason) => {
@@ -119,6 +162,7 @@ function shutdown(signal) {
   if (closing) return;
   closing = true;
   console.log(JSON.stringify({ event: "shutdown", signal }));
+  try { updater.stopScheduler(); } catch {}
   try { if (monitor) monitor.stop(); } catch {}
   try { sources.close(); } catch {}
   server.close(() => {

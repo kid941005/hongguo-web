@@ -34,6 +34,21 @@ services:
       # 前面有反向代理/网关时设为 "1"，登录限流才会按真实客户端 IP 计数（默认不采信 X-Forwarded-For）。
       # TRUST_PROXY: "1"
 
+      # ---------- 轻量热更新（OTA） ----------
+      # 镜像已内置 APP_VERSION 与 UPDATE_REPO，一般无需配置。默认策略是「仅通知」：
+      # 只在「系统设置 → 轻量热更新」检查/应用补丁，不自动更新，也不替换容器镜像。
+      # 补丁只覆盖 /app/web 与 /app/server 的运行文件；server/updater.mjs、server/start.mjs
+      # 是引导层，永不热更。重启后 20 秒健康确认失败会自动还原上一版。
+      # 自定义更新源（fork / 自建发布）：
+      # UPDATE_REPO: "owner/repo"
+      # UPDATE_MANIFEST_URL: "https://example.com/update-manifest.json"
+      # UPDATE_MIRROR_URL: "https://ghproxy.example.com/{url}"
+      # 后台检查开关（默认 1；设为 0 只保留界面手动检查）：
+      # UPDATE_AUTO: "1"
+      # UPDATE_CHECK_INTERVAL_MINUTES: "360"
+      # UPDATE_HEALTHY_DELAY_SECONDS: "20"     # 重启后多久无异常就算健康，超时会自动回滚
+      # UPDATE_RESTART: "1"                    # 0=应用后不自动重启（调试用，界面会提示手动重启）
+
       # ---------- 播放 / 安全 ----------
       MAX_STREAMS: "8"                     # 内置红果解密流的最大并发数（为 4 路转码 + 直连/重试留余量）
 
