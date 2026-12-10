@@ -50,7 +50,7 @@
         </div>
       </div>
       <div class="tbmenu" id="menuAccount">
-        <button id="btnMenuAccount" class="menubtn" type="button" aria-haspopup="true" aria-expanded="false">账号<span class="caret">▾</span></button>
+        <button id="btnMenuAccount" class="menubtn" type="button" aria-haspopup="true" aria-expanded="false">账号<span id="accountDot" class="dot hidden"></span><span class="caret">▾</span></button>
         <div class="menupanel hidden" data-title="账号">
           <button id="btnAccount" class="menuitem" type="button" title="登录（多设备同步）">👤 登录</button>
           <button id="btnRegister" class="menuitem" type="button" title="注册新账号">注册</button>
@@ -80,7 +80,7 @@
         </div>
       </div>
     </div>
-    <button id="btnMobileMenu" class="mobilemenu-btn" type="button" aria-label="打开菜单" aria-controls="tbMenus" aria-expanded="false"><span class="mm-ico">☰</span><span class="mm-txt">菜单</span></button>
+    <button id="btnMobileMenu" class="mobilemenu-btn" type="button" aria-label="打开菜单" aria-controls="tbMenus" aria-expanded="false"><span class="mm-ico">☰</span><span class="mm-txt">菜单</span><span id="mobileMenuDot" class="dot hidden"></span></button>
   </div>
 </header>
 <div id="mobileMenuMask" class="mobile-menu-mask hidden"></div>
@@ -88,6 +88,12 @@
 <main id="main">
   <div id="content">
     <div id="banners" class="banners hidden">
+      <div id="otaBar" class="otabar hidden" role="status">
+        <span class="otabar-ico" aria-hidden="true">⬆</span>
+        <span id="otaBarText" class="otabar-text"></span>
+        <button id="otaBarGo" class="btn ghost mini" type="button">查看</button>
+        <button id="otaBarClose" class="otabar-close" type="button" aria-label="关闭更新提示">✕</button>
+      </div>
       <div id="healthBar" class="healthbar hidden"></div>
       <div id="notice" class="notice hidden"></div>
     </div>

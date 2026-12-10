@@ -118,6 +118,16 @@ input:focus,textarea:focus,.select:focus{border-color:var(--brand)}
 .chip:hover{color:var(--text-strong)}
 .chip.active{background:linear-gradient(90deg,var(--brand),var(--brand2));color:#fff;border-color:transparent}
 .banners{display:flex;flex-direction:column;gap:8px;margin-bottom:14px}
+/* OTA 更新提示：首页顶部细横幅（发现新版本 / 补丁待重启） */
+.otabar{display:flex;align-items:center;gap:10px;padding:7px 12px;border-radius:10px;font-size:13px;line-height:1.4;
+  background:var(--panel);border:1px solid var(--line);color:var(--text)}
+.otabar-ico{color:var(--brand);font-weight:700;flex:none}
+.otabar-text{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.otabar .btn.mini{flex:none;padding:3px 10px;font-size:12px}
+.otabar-close{flex:none;background:transparent;border:0;color:var(--muted);font-size:13px;line-height:1;padding:4px 2px;cursor:pointer}
+.otabar-close:hover{color:var(--text-strong)}
+.mobilemenu-btn .dot{width:7px;height:7px;border-radius:50%;background:var(--brand);display:inline-block;margin-left:2px}
+@media (max-width:680px){.otabar{font-size:12.5px;padding:6px 10px;gap:8px}}
 .notice{background:var(--warn-bg);border:1px solid var(--warn-line);color:var(--warn-text);padding:10px 14px;
   border-radius:10px;font-size:13px}
 /* 播放通道告警横幅：比 notice 更醒目（红果通道失效属于「主源不可用」，要用户立刻看到） */

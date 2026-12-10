@@ -96,7 +96,7 @@ curl -s http://localhost:8787/health
 正常返回：
 
 ```json
-{"service":"hongguo-web","ok":true,"version":"0.15.0","active":"hongguo","sources":5,"accounts":true,"tokenRequired":false,"update":{"available":false,"version":""}}
+{"service":"hongguo-web","ok":true,"version":"0.15.1","active":"hongguo","sources":5,"accounts":true,"tokenRequired":false,"update":{"available":false,"version":""}}
 ```
 
 也可以跑仓库自带的冒烟脚本（健康、源列表、首页、猜你喜欢、通道探针）：
@@ -277,7 +277,7 @@ gh release upload v0.15.1 dist/hongguo-web-patch-0.15.1.tar.gz dist/update-manif
 | 关闭官方 SDK 取址 | `HONGGUO_SDK_PLAYBACK: "0"` |
 | 允许代理内网媒体 | `ALLOW_PRIVATE_MEDIA: "1"`（默认拒绝，防 SSRF） |
 | 改时区 | `TZ: "Asia/Shanghai"` |
-| 固定版本 | 镜像改成 `:0.15.0` |
+| 固定版本 | 镜像改成 `:0.15.1` |
 | 开启在线热更新 | 设置 → 系统设置；补丁源默认取镜像内 `UPDATE_REPO` 指向的 GitHub Releases |
 
 <details>
@@ -622,6 +622,7 @@ hongguo-web/
 
 最新发布见 [Releases](https://github.com/kid941005/hongguo-web/releases)。main 对应 `:edge`；正式版本打 v* 标签并同时推 `:版本号` 与 `:latest`。
 
+- **v0.15.1**：首页更新提醒。启动、每 30 分钟、回到前台时检查 GitHub Releases：有可用新版本或补丁待重启时，首页顶部出现细横幅（可直接进入系统设置），账号菜单按钮显示小红点；手机端红点在 ☰ 菜单按钮。横幅可关闭，关闭只记住当前版本，红点保留。检查失败（未配置更新源、需要口令、离线）不打扰用户。
 - **v0.15.0**：轻量热更新（OTA）。新增「系统设置 → 轻量热更新」页面：在线检查 GitHub Releases 补丁、SHA-256 校验、写入 DATA_DIR 运行层、重启生效，20 秒健康确认失败自动回滚，支持手动回滚与恢复镜像出厂版本；可选更新线路（自动优选 / 国内直连 / 全球加速）与自动策略（仅通知 / 闲时静默 / 实时自动），默认仅通知不自动更新。运行层方案兼容容器只读根文件系统；镜像升级会自动重建运行层。selftest 330 assertions。
 - **v0.14.41**：播放器交互与换集修复。新增「上一集」按钮与 B 快捷键；控制条淡出后右下角常显集数 / 时长 / 播放状态；空格、单击播放、双击全屏统一接管，避免原生控制条重复触发，并隐藏原生全屏按钮。修复换集时沿用上一集续播点导致新集从 40 多秒起播的问题：续播点现在带「源 + 剧 + 线路 + 集」归属，只在同集元数据就绪时生效。
 - **v0.14.40**：4 路 1080P 并发与 QSV 运行时。compose 预置 `MAX_STREAMS=8`、`TRANSCODE_MAX_CONCURRENT=4`，新增 `TRANSCODE_THREADS=1`（仅 x264）；Dockerfile 在 amd64 条件安装 `intel-media-va-driver` + `libmfx-gen1.2`，修复只有 libvpl 调度库导致 QSV/VAAPI 初始化失败回退 x264 的问题。selftest 270 assertions。

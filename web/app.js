@@ -9,7 +9,7 @@
     hls: null, hlsMode: false, hlsLive: false, busyRetries: 0, histKey: null, lastSave: 0, pendingSeek: 0, pendingSeekEp: '', mediaReadyEp: '', srcEpKey: '', buffering: false, epSwitching: false,
     pendingResume: null, pendingPlay: null,
     // 系统设置 / 轻量热更新：只保存当前状态，轮询句柄在打开设置页时创建
-    ota: { status: null, timer: null, busy: false, returnView: 'home' },
+    ota: { status: null, hint: null, hintAt: 0, timer: null, busy: false, returnView: 'home' },
     rate: 1, quality: -1, levels: [], qualityOptions: [], qualityNote: '',
     qualityKey: '', playKind: '', hevcCap: null, hevcFallback: false, silentSeek: false, hevcWarned: false,
     // 高清优先：qUserChose=用户手动选过档（只有此时才写 URL ?quality=）；qParamOwner=?quality= 属于哪部剧；
@@ -774,7 +774,8 @@
   // 顶部两条横幅（公告 + 播放通道告警）共用一个容器，都隐藏时把容器也收起，避免占位。
   function syncBanners() {
     var wrap = $('banners'); if (!wrap) return;
-    var any = !$('healthBar').classList.contains('hidden') || !$('notice').classList.contains('hidden');
+    var any = !$('healthBar').classList.contains('hidden') || !$('notice').classList.contains('hidden')
+      || !$('otaBar').classList.contains('hidden');
     wrap.classList.toggle('hidden', !any);
   }
   function showNotice(text) {
@@ -1091,6 +1092,8 @@
     $('detail').classList.toggle('hidden', view !== 'detail');
     var settingsEl = $('settings');
     if (settingsEl) settingsEl.classList.toggle('hidden', view !== 'settings');
+    // 更新横幅只在首页出现；切到别的视图要立刻收起。
+    renderOtaHint();
   }
 
   // ---- 系统设置 / 轻量热更新 ----
@@ -1273,6 +1276,67 @@
     stopOtaPoll();
     setView(state.ota.returnView === 'detail' ? 'detail' : 'home');
     setNav('home');
+    loadOtaHint();
+  }
+  // ---- 首页/顶栏更新提示（红点 + 细横幅）----
+  // 有可用新版本或补丁待重启时才提示；关闭横幅只记住当前版本，账号红点仍保留。
+  var OTA_DISMISS_KEY = 'hg_ota_dismiss';
+  function otaReadDismiss() {
+    try { return localStorage.getItem(OTA_DISMISS_KEY) || ''; } catch (e) { return ''; }
+  }
+  function otaDismiss(version) {
+    try { localStorage.setItem(OTA_DISMISS_KEY, version || ''); } catch (e) {}
+  }
+  function otaHintInfo(st) {
+    st = st || state.ota.hint;
+    if (!st || !st.configured) return null;
+    var latest = st.latest || null;
+    var version = '';
+    if (st.pending && st.pending.version) version = st.pending.version;
+    else if (latest && latest.available) version = latest.version || '';
+    if (!version && st.restartRequired && st.applied && st.applied.length) {
+      version = st.applied[st.applied.length - 1].version || '';
+    }
+    if (!version) return null;
+    return {
+      version: version,
+      pending: !!(st.pending && st.pending.version),
+      restartRequired: !!st.restartRequired,
+      available: !!(latest && latest.available) && !(st.pending && st.pending.version)
+    };
+  }
+  function renderOtaHint() {
+    var info = otaHintInfo();
+    var bar = $('otaBar');
+    var dot = $('accountDot');
+    var mdot = $('mobileMenuDot');
+    var dismissed = !!info && otaReadDismiss() === info.version;
+    var showBar = !!info && !dismissed && state.mode === 'home';
+    if (bar) {
+      if (showBar) {
+        var text = $('otaBarText');
+        if (text) {
+          text.textContent = info.pending
+            ? ('补丁 v' + info.version + ' 已写入，重启后生效')
+            : (info.restartRequired ? ('补丁 v' + info.version + ' 待重启生效') : ('发现新版本 v' + info.version));
+        }
+        bar.classList.remove('hidden');
+      } else {
+        bar.classList.add('hidden');
+      }
+    }
+    if (dot) dot.classList.toggle('hidden', !info);
+    if (mdot) mdot.classList.toggle('hidden', !info);
+    syncBanners();
+  }
+  function loadOtaHint() {
+    state.ota.hintAt = Date.now();
+    return api('/api/update').then(function (st) {
+      state.ota.hint = st; renderOtaHint(); return st;
+    }).catch(function () {
+      // 未配置更新源 / 需要口令 / 离线时都只当作「没有提示」，不打扰用户。
+      state.ota.hint = null; renderOtaHint(); return null;
+    });
   }
   function otaPost(path, body) {
     if (state.ota.busy) return Promise.resolve(null);
@@ -1281,11 +1345,11 @@
     buttons.forEach(function (id) { var b = $(id); if (b) b.disabled = true; });
     return postJson(path, body || {}).then(function (r) {
       state.ota.busy = false;
-      loadOtaStatus(true);
+      loadOtaStatus(true); loadOtaHint();
       return r;
     }).catch(function (e) {
       state.ota.busy = false;
-      loadOtaStatus(true);
+      loadOtaStatus(true); loadOtaHint();
       otaSetNotice((e && e.message) || '操作失败', 'err');
       return null;
     });
@@ -4447,6 +4511,14 @@
   // ---- 系统设置 / 轻量热更新 ----
   var btnSettings = $('btnSettings');
   if (btnSettings) btnSettings.addEventListener('click', openSettings);
+  var otaBarGo = $('otaBarGo');
+  if (otaBarGo) otaBarGo.addEventListener('click', function () { openSettings(); });
+  var otaBarClose = $('otaBarClose');
+  if (otaBarClose) otaBarClose.addEventListener('click', function () {
+    var info = otaHintInfo();
+    if (info) otaDismiss(info.version);
+    renderOtaHint();
+  });
   var btnSettingsBack = $('btnSettingsBack');
   if (btnSettingsBack) btnSettingsBack.addEventListener('click', closeSettings);
   var btnOtaCheck = $('btnOtaCheck');
@@ -4487,6 +4559,12 @@
   initTheme();
   loadRate(); applyRate(); loadAutoNext(); initDirectMode(); syncFullBtn(); renderAccount(); loadVersion(); loadHealth();
   setInterval(loadHealth, 60 * 1000);
+  // OTA：启动问一次更新状态，之后每 30 分钟、回到前台（节流 5 分钟）再问，只做提示不自动更新。
+  loadOtaHint();
+  setInterval(loadOtaHint, 30 * 60 * 1000);
+  document.addEventListener('visibilitychange', function () {
+    if (document.visibilityState === 'visible' && Date.now() - state.ota.hintAt > 5 * 60 * 1000) loadOtaHint();
+  });
   // PWA：注册 service worker（仅 http(s) 下有效）
   if ('serviceWorker' in navigator && location.protocol.indexOf('http') === 0) {
     var hadSwController = !!navigator.serviceWorker.controller;
