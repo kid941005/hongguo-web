@@ -1189,6 +1189,9 @@ section("OTA 更新清单校验");
   throwsWith(() => validateManifest({ ...good, files: [] }), /文件列表/, "拒绝空文件列表");
 }
 
+section("OTA 直接启动兜底");
+const indexSource = fs.readFileSync(new URL("./index.mjs", import.meta.url), "utf8");
+ok(indexSource.includes('path.join(ROOT, "server", "start.mjs")'), "index.mjs 直接启动时转交 start.mjs");
 section("OTA 运行文件清单");
 
 {

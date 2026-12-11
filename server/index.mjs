@@ -13,6 +13,27 @@ import { hlsTranscodeStats } from "./hls-tc.mjs";
 import { getUpdater, initUpdater } from "./updater.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+
+// 兼容直接用 `node server/index.mjs` 启动：旧 compose 或 NAS 的「执行命令」会覆盖镜像 CMD，
+// 绕过 server/start.mjs 的可写运行层准备。那样 OTA 补丁会被写到只读的 /app，报 EROFS。
+// 检测到「index.mjs 是主模块 + 镜像带出厂基线」时转交 start.mjs；start.mjs 导入的是运行层里的
+// index.mjs（argv[1] 是 start.mjs），因此不会再次进入本分支。
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  const factoryDir = String(process.env.UPDATE_FACTORY_DIR || "").trim() || path.join(ROOT, ".factory");
+  if (fs.existsSync(path.join(factoryDir, "factory-meta.json"))) {
+    process.env.UPDATE_FACTORY_DIR = factoryDir;
+    const { spawn } = await import("node:child_process");
+    const child = spawn(process.execPath, [path.join(ROOT, "server", "start.mjs"), ...process.argv.slice(2)], {
+      stdio: "inherit",
+      env: process.env,
+    });
+    for (const signal of ["SIGTERM", "SIGINT", "SIGHUP"]) {
+      process.on(signal, () => { try { child.kill(signal); } catch { /* 子进程已退出 */ } });
+    }
+    child.on("exit", (code, signal) => process.exit(code === null ? (signal ? 1 : 0) : code));
+    await new Promise(() => {}); // 由子进程退出时结束；本文件后续启动逻辑不再执行
+  }
+}
 // 运行层（DATA_DIR/runtime）里没有 package.json（它不参与热更），缺失时用环境变量兜底。
 let pkgVersion = "0.0.0";
 try {
