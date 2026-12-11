@@ -2729,7 +2729,16 @@
     // 这期间不能用「临近片尾」判断自动连播，否则刚播到当前已产出的末尾就被当成播完而跳集。
     state.hlsLive = true;
     if (window.Hls && window.Hls.isSupported()) {
-      var hls = new window.Hls(hlsBufferConfig(state.rate));
+      var hlsCfg = hlsBufferConfig(state.rate);
+      // 服务端转码清单是 EVENT、分片从 0 开始，但 hls.js 会把「还没有 ENDLIST 的清单」当直播，
+      // 默认从 liveSyncPosition（末尾前 3 个分片）起播。下一集在片尾前已经预热出若干分片，
+      // 切集时就会从中间起播、丢掉开头几秒。对「从 0 起播」的转码流显式指定 startPosition=0。
+      // 续播/切档不覆盖：避免深续播时还要等转码从 0 追到目标位置。
+      if (state.playKind === 'native' && Math.floor(state.pendingSeek || 0) <= 0 &&
+          (state.qualityOptions || []).some(function (o) { return o && o.transcode; })) {
+        hlsCfg.startPosition = 0;
+      }
+      var hls = new window.Hls(hlsCfg);
       state.hls = hls;
       hls.loadSource(url); hls.attachMedia(v);
       hls.on(window.Hls.Events.MANIFEST_PARSED, function () {

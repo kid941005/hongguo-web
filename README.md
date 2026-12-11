@@ -96,7 +96,7 @@ curl -s http://localhost:8787/health
 正常返回：
 
 ```json
-{"service":"hongguo-web","ok":true,"version":"0.15.2","active":"hongguo","sources":5,"accounts":true,"tokenRequired":false,"update":{"available":false,"version":""}}
+{"service":"hongguo-web","ok":true,"version":"0.15.3","active":"hongguo","sources":5,"accounts":true,"tokenRequired":false,"update":{"available":false,"version":""}}
 ```
 
 也可以跑仓库自带的冒烟脚本（健康、源列表、首页、猜你喜欢、通道探针）：
@@ -232,8 +232,8 @@ docker run -d --name hongguo-web -p 8787:8787 -e PORT=8787 -e HOST=0.0.0.0 -e DA
 CI 在 push `v*` 标签时自动完成：构建镜像（注入 `APP_VERSION`、`UPDATE_REPO`）→ 生成 `dist/hongguo-web-patch-<版本>.tar.gz` 与 `update-manifest.json` → 上传到同名 GitHub Release。手动发布：
 
 ```bash
-node scripts/make-update-manifest.mjs --version 0.15.2 --out dist
-gh release upload v0.15.2 dist/hongguo-web-patch-0.15.2.tar.gz dist/update-manifest.json --clobber
+node scripts/make-update-manifest.mjs --version 0.15.3 --out dist
+gh release upload v0.15.3 dist/hongguo-web-patch-0.15.3.tar.gz dist/update-manifest.json --clobber
 ```
 
 约束：版本号用纯 `x.y.z`（不要预发布后缀），Release tag 为 `v<版本>`，manifest 内的 SHA-256 必须与实际包一致。
@@ -282,7 +282,7 @@ gh release upload v0.15.2 dist/hongguo-web-patch-0.15.2.tar.gz dist/update-manif
 | 关闭官方 SDK 取址 | `HONGGUO_SDK_PLAYBACK: "0"` |
 | 允许代理内网媒体 | `ALLOW_PRIVATE_MEDIA: "1"`（默认拒绝，防 SSRF） |
 | 改时区 | `TZ: "Asia/Shanghai"` |
-| 固定版本 | 镜像改成 `:0.15.2` |
+| 固定版本 | 镜像改成 `:0.15.3` |
 | 开启在线热更新 | 设置 → 系统设置；补丁源默认取镜像内 `UPDATE_REPO` 指向的 GitHub Releases |
 
 <details>
@@ -627,6 +627,7 @@ hongguo-web/
 
 最新发布见 [Releases](https://github.com/kid941005/hongguo-web/releases)。main 对应 `:edge`；正式版本打 v* 标签并同时推 `:版本号` 与 `:latest`。
 
+- **v0.15.3**：修复「自动连播下一集时丢掉开头几秒」。服务端转码的 HLS 是 EVENT 清单（转码结束前没有 ENDLIST），hls.js 会把它当直播、从末尾前 3 个分片起播；而下一集在临近片尾时已预取并预热出分片，切集便从中间开始。现在对「从 0 起播」的服务端转码流显式设置 `startPosition=0`；续播与切档维持原逻辑，避免深续播时等转码从 0 追进度。实测：预热 16 秒清单后切集，修复前 0.27 秒时已跳到 10.07 秒，修复后从 0 起播（缓冲 0–16.07 秒）；真实自动连播路径同样从 0 起播。
 - **v0.15.2**：修复「OTA 更新失败：EROFS 只读文件系统」。当容器用 `node server/index.mjs` 直接启动（旧 compose 的 `command:` 覆盖、NAS「执行命令」等）时，会绕过 `start.mjs` 准备可写运行层，补丁写入只读的 `/app` 后失败回滚。现在 `index.mjs` 检测到自身是主模块且镜像带出厂基线时自动转交 `start.mjs`，正常物化 `DATA_DIR/runtime` 后再应用补丁。selftest 331 assertions。
 - **v0.15.1**：首页更新提醒。启动、每 30 分钟、回到前台时检查 GitHub Releases：有可用新版本或补丁待重启时，首页顶部出现细横幅（可直接进入系统设置），账号菜单按钮显示小红点；手机端红点在 ☰ 菜单按钮。横幅可关闭，关闭只记住当前版本，红点保留。检查失败（未配置更新源、需要口令、离线）不打扰用户。
 - **v0.15.0**：轻量热更新（OTA）。新增「系统设置 → 轻量热更新」页面：在线检查 GitHub Releases 补丁、SHA-256 校验、写入 DATA_DIR 运行层、重启生效，20 秒健康确认失败自动回滚，支持手动回滚与恢复镜像出厂版本；可选更新线路（自动优选 / 国内直连 / 全球加速）与自动策略（仅通知 / 闲时静默 / 实时自动），默认仅通知不自动更新。运行层方案兼容容器只读根文件系统；镜像升级会自动重建运行层。selftest 330 assertions。
