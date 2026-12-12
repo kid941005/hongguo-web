@@ -96,7 +96,8 @@ function requireToken(req, token, url) {
 // 例外：POST /api/sources/active 只是「选择当前源」（顶栏下拉框的普通操作），不执行任何
 // 脚本，因此不算管理写——否则未设 TOKEN 的公网反代部署下，前端一切源就被 403 拦掉。
 // 源导入/删除/更新/自检/日志这些会跑代码或改源包的接口仍然只对内网开放。
-const ADMIN_WRITE = [/^\/api\/sources(?!\/active$)(?:\/|$)/, /^\/api\/cache\/clear$/, /^\/api\/alerts\/check$/, /^\/api\/prewarm$/, /^\/api\/update(?:\/(?:apply|rollback|factory-reset|settings))?$/];
+// 下载任务会往数据卷写文件，未设 TOKEN 时同样只允许内网触发。
+const ADMIN_WRITE = [/^\/api\/sources(?!\/active$)(?:\/|$)/, /^\/api\/cache\/clear$/, /^\/api\/alerts\/check$/, /^\/api\/prewarm$/, /^\/api\/update(?:\/(?:apply|rollback|factory-reset|settings))?$/, /^\/api\/downloads(?:\/|$)/];
 
 function isAdminWrite(pathname) {
   return ADMIN_WRITE.some((pattern) => pattern.test(pathname));
@@ -147,7 +148,7 @@ function rateLimit(req) {
 const FORCE_COOLDOWN_MS = 60 * 1000;
 const FOLLOW_DUE_MAX = 20;
 
-export function createServer({ provider, sources, catalog, users = null, monitor = null, recommend = null, webDir, token = "", version = "0.0.0", maxStreams = 6, updater = null }) {
+export function createServer({ provider, sources, catalog, users = null, monitor = null, recommend = null, webDir, token = "", version = "0.0.0", maxStreams = 6, updater = null, downloads = null }) {
   const forceCheckedAt = new Map();
   const serveStatic = createStaticHandler(webDir);
   const episodeCache = createEpisodeCache({ provider });
@@ -464,6 +465,41 @@ export function createServer({ provider, sources, catalog, users = null, monitor
       }));
     }],
 
+    // ---- 下载（保存到 NAS：剧集落盘 / 合并长视频 / 直接播放已下载文件）----
+    ["GET", /^\/api\/downloads$/, async ({ json }) => {
+      if (!downloads) throw fail("NOT_FOUND", "下载功能未启用");
+      return json(200, await downloads.list());
+    }],
+    ["POST", /^\/api\/downloads$/, async ({ req, json }) => {
+      if (!downloads) throw fail("NOT_FOUND", "下载功能未启用");
+      return json(201, await downloads.create(parseJsonBody(await readBody(req))));
+    }],
+    // 文件路由必须排在 /:id 之前（否则 "file"/"episodes" 会被当成任务 id）。
+    ["GET", /^\/api\/downloads\/([A-Za-z0-9_-]{4,40})\/episodes\/(\d+)$/, async ({ req, res, params }) => {
+      if (!downloads) throw fail("NOT_FOUND", "下载功能未启用");
+      return downloads.serveFile(req, res, params[0], params[1]);
+    }],
+    ["GET", /^\/api\/downloads\/([A-Za-z0-9_-]{4,40})\/file$/, async ({ req, res, params }) => {
+      if (!downloads) throw fail("NOT_FOUND", "下载功能未启用");
+      return downloads.serveFile(req, res, params[0], "merged");
+    }],
+    ["GET", /^\/api\/downloads\/([A-Za-z0-9_-]{4,40})$/, async ({ json, params }) => {
+      if (!downloads) throw fail("NOT_FOUND", "下载功能未启用");
+      return json(200, await downloads.get(params[0]));
+    }],
+    ["POST", /^\/api\/downloads\/([A-Za-z0-9_-]{4,40})\/cancel$/, async ({ json, params }) => {
+      if (!downloads) throw fail("NOT_FOUND", "下载功能未启用");
+      return json(200, await downloads.cancel(params[0]));
+    }],
+    ["POST", /^\/api\/downloads\/([A-Za-z0-9_-]{4,40})\/retry$/, async ({ json, params }) => {
+      if (!downloads) throw fail("NOT_FOUND", "下载功能未启用");
+      return json(200, await downloads.retry(params[0]));
+    }],
+    ["DELETE", /^\/api\/downloads\/([A-Za-z0-9_-]{4,40})$/, async ({ json, params }) => {
+      if (!downloads) throw fail("NOT_FOUND", "下载功能未启用");
+      return json(200, await downloads.remove(params[0]));
+    }],
+
     // ---- 媒体 ----
     ["GET", /^\/api\/media$/, async ({ req, res, q }) => {
       const target = q.get("u");
@@ -638,5 +674,7 @@ export function createServer({ provider, sources, catalog, users = null, monitor
   });
   // 供 OTA 安全闸门判断「现在能不能自动重启」：有活跃解密流就不动。
   if (typeof serveStream.active === "function") server.activeStreams = serveStream.active;
+  // 供 OTA 安全闸门统计「有没有下载任务在跑」。
+  if (downloads) server.downloads = downloads;
   return server;
 }

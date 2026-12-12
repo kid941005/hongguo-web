@@ -974,3 +974,26 @@ body{
   .ota-hero-meta{grid-template-columns:1fr 1fr}
   .ota-meta-item:last-child{grid-column:1/-1}
 }
+
+/* ================= 下载：范围选择 / 任务列表 ================= */
+.dlscope{display:flex;gap:8px;margin:2px 0 4px}
+.dlscope .chip{min-width:96px;justify-content:center}
+#dlMerge{margin-right:6px;vertical-align:-1px}
+.dlrow{display:flex;gap:12px;align-items:flex-start;background:var(--panel2);border:1px solid var(--line);border-radius:12px;padding:12px}
+.dlrow .histcover{width:42px;height:58px;margin-top:2px}
+.dlmeta{font-size:12px;color:var(--muted);line-height:1.6;margin-top:5px;word-break:break-all}
+.dlpath{font-size:11px;color:var(--muted);opacity:.75;margin-top:6px;word-break:break-all;font-family:ui-monospace,Menlo,Consolas,monospace}
+.dlfailure{font-size:12px;color:var(--warn-text,#ffb4a2);line-height:1.6;margin-top:6px}
+.dlacts{display:flex;flex-direction:column;gap:6px;align-items:stretch;flex:0 0 auto}
+.dlacts .btn{white-space:nowrap}
+.dlbadge{display:inline-block;font-size:11px;padding:1px 8px;border-radius:999px;margin-left:6px;vertical-align:1px;border:1px solid var(--line);color:var(--muted)}
+.dlbadge.running,.dlbadge.queued{color:var(--accent);border-color:var(--accent)}
+.dlbadge.done{color:#6ee7a8;border-color:rgba(110,231,168,.5)}
+.dlbadge.failed{color:#ff8a80;border-color:rgba(255,138,128,.5)}
+.dlscope-note{font-size:12px;color:var(--muted);margin-top:6px}
+@media (max-width:680px){
+  .dlrow{flex-wrap:wrap}
+  .dlacts{flex-direction:row;flex-wrap:wrap;width:100%}
+  .dlacts .btn{flex:1 1 auto;justify-content:center}
+  .dlscope .chip{flex:1 1 0}
+}

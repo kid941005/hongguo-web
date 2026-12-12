@@ -11,6 +11,7 @@
 import crypto from "node:crypto";
 import axios from "axios";
 import fs from "node:fs";
+import fsp from "node:fs/promises";
 import os from "node:os";
 import zlib from "node:zlib";
 import path from "node:path";
@@ -36,6 +37,7 @@ import { createOfficial, officialFetchPlan } from "./official.mjs";
 import { createLogThrottle } from "./log-throttle.mjs";
 import { createUpstreamGuard, isRejectStatus, upstreamCooldown } from "./upstream-guard.mjs";
 import { createEpisodeCache } from "./episode-cache.mjs";
+import { createDownloads } from "./downloads.mjs";
 import {
   buildTarGz,
   compareVersions,
@@ -1192,6 +1194,66 @@ section("OTA 更新清单校验");
 section("OTA 直接启动兜底");
 const indexSource = fs.readFileSync(new URL("./index.mjs", import.meta.url), "utf8");
 ok(indexSource.includes('path.join(ROOT, "server", "start.mjs")'), "index.mjs 直接启动时转交 start.mjs");
+section("下载模块接线");
+
+{
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "hg-dl-"));
+  const fakeCatalog = {
+    detail: async (source, id) => {
+      if (id === "empty") return { source, id, title: "空", builtin: true, episodes: [] };
+      return {
+        source,
+        id,
+        title: "测试剧",
+        builtin: true,
+        lines: [{ flag: "hg", episodes: [{ id: "1", name: "第 1 集" }] }],
+        episodes: [{ id: "1", name: "第 1 集" }],
+      };
+    },
+  };
+  const manager = createDownloads({
+    catalog: fakeCatalog,
+    provider: {},
+    dataDir: tmpDir,
+    ffmpeg: "ffmpeg",
+    selfBase: "http://127.0.0.1:1",
+    concurrency: 1,
+  });
+  if (manager.ready && manager.ready.catch) await manager.ready.catch(() => {});
+  eq(manager.list().tasks.length, 0, "下载任务初始为空");
+  throwsWith(() => manager.get("dl-nope-000000"), /下载任务不存在/, "未知下载任务抛 NOT_FOUND");
+  const rejects = async (promise, pattern, name) => {
+    try {
+      await promise;
+      ok(false, name, "没有抛错");
+    } catch (error) {
+      ok(pattern.test(String(error && error.message)), name, "message=" + (error && error.message));
+    }
+  };
+  await rejects(manager.create({ source: "hongguo", id: "" }), /缺少剧 id/, "拒绝缺少剧 id 的下载");
+  await rejects(manager.create({ source: "hongguo", id: "empty" }), /没有可下载的分集/, "拒绝没有分集的剧");
+  await rejects(manager.create({ source: "hongguo", id: "x", quality: "4k" }), /清晰度参数无效/, "拒绝非法清晰度");
+  await rejects(manager.create({ source: "hongguo", id: "x", mode: "episodes", episodes: [9] }), /超出范围/, "拒绝越界分集序号");
+  await fsp.rm(tmpDir, { recursive: true, force: true });
+}
+
+{
+  const httpSource = fs.readFileSync(new URL("./http.mjs", import.meta.url), "utf8");
+  ok(/\/api\\\/downloads/.test(httpSource), "HTTP 层注册下载路由");
+  ok(httpSource.includes("server.downloads = downloads"), "HTTP 层暴露 downloads 供安全闸门使用");
+  const indexSource = fs.readFileSync(new URL("./index.mjs", import.meta.url), "utf8");
+  ok(indexSource.includes("createDownloads"), "index.mjs 创建下载管理器");
+  ok(indexSource.includes("downloads.active()"), "OTA 安全闸门计入下载任务");
+  const htmlSource = fs.readFileSync(path.join(HERE, "..", "web", "index.html"), "utf8");
+  ok(htmlSource.includes('id="downloadModal"'), "详情页下载弹窗存在");
+  ok(htmlSource.includes('id="downloadsModal"'), "下载任务面板存在");
+  ok(htmlSource.includes('id="dDownload"'), "详情页下载按钮存在");
+  const appSource = fs.readFileSync(path.join(HERE, "..", "web", "app.js"), "utf8");
+  ok(appSource.includes("function openDownloads"), "前端打开下载面板");
+  ok(appSource.includes("function renderDownloads"), "前端渲染下载任务");
+  ok(appSource.includes("seq !== dlSeq"), "前端下载列表忽略过期轮询响应");
+}
+
 section("OTA 运行文件清单");
 
 {

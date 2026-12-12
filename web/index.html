@@ -65,6 +65,7 @@
           <button id="btnHistory" class="menuitem" type="button" title="在看：观看历史与续播">🕘 在看</button>
           <button id="btnFavs" class="menuitem" type="button" title="我的收藏">☆ 收藏</button>
           <button id="btnFollows" class="menuitem" type="button" title="追剧提醒">🔔 追剧<span id="followBadge" class="badge hidden"></span></button>
+          <button id="btnDownloads" class="menuitem" type="button" title="下载到 NAS：查看进度与管理">⬇ 下载</button>
         </div>
       </div>
       <div class="tbmenu" id="menuSource">
@@ -159,6 +160,7 @@
         <div id="dActions" class="dacts">
           <button id="dFav" class="btn ghost mini">☆ 收藏</button>
           <button id="dFollow" class="btn ghost mini">🔔 追更</button>
+          <button id="dDownload" class="btn ghost mini" type="button" title="下载到服务端 NAS">⬇ 下载</button>
         </div>
       </div>
     </div>
@@ -482,6 +484,48 @@
     <div class="modal-actions">
       <button id="btnFollowCheck" class="btn ghost">立即检查更新</button>
       <button id="btnFollowClose" class="btn ghost">关闭</button>
+    </div>
+  </div>
+</div>
+
+<div id="downloadModal" class="modal hidden">
+  <div class="modal-box">
+    <h3 id="dlTitle">下载</h3>
+    <p class="hint" id="dlHint">下载在服务端后台进行，保存到 NAS 挂载的 data/downloads 目录；关闭页面不影响进度。</p>
+    <div id="dlQualityWrap">
+      <label class="lbl">清晰度</label>
+      <select id="dlQuality" class="input">
+        <option value="auto">自动（推荐）</option>
+        <option value="1080p">1080P</option>
+        <option value="720p">720P</option>
+        <option value="540p">540P</option>
+        <option value="480p">480P</option>
+        <option value="360p">360P</option>
+        <option value="compat">兼容 360P（H.264 明文，避免 VVC）</option>
+      </select>
+    </div>
+    <label class="lbl">下载范围</label>
+    <div class="dlscope">
+      <button id="dlScopeAll" class="chip active" type="button">全集</button>
+      <button id="dlScopeOne" class="chip" type="button">当前集</button>
+    </div>
+    <label class="lbl" for="dlMerge"><input id="dlMerge" type="checkbox" checked /> 合并为一个长视频（分集编码不一致时自动跳过合并）</label>
+    <div class="modal-actions">
+      <button id="btnDlCancel" class="btn ghost" type="button">取消</button>
+      <button id="btnDlOk" class="btn" type="button">开始下载</button>
+    </div>
+    <div id="dlMsg" class="impmsg"></div>
+  </div>
+</div>
+
+<div id="downloadsModal" class="modal hidden">
+  <div class="modal-box wide">
+    <h3>下载任务</h3>
+    <p class="hint" id="dlDirHint">文件保存在服务端 data/downloads 目录（Docker 部署时即挂载的 NAS 目录）。任务在后台进行，可关闭页面。</p>
+    <div id="dlList" class="histlist"></div>
+    <div class="modal-actions">
+      <button id="btnDlRefresh" class="btn ghost" type="button">刷新</button>
+      <button id="btnDlClose" class="btn ghost" type="button">关闭</button>
     </div>
   </div>
 </div>

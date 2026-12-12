@@ -35,10 +35,11 @@
 | JS 源 | 单文件 spider，独立 worker 线程沙箱；网页内导入 / 自检 / 删除 / 自动更新；多源聚合搜索；播放失败自动换源；直连 / 代理线路一键切换 |
 | 发现 | 首页、分类分页、搜索、推荐（多榜单真实评分合并）、猜你喜欢（协同过滤 + 相似题材 + 热门兜底）、无限滚动 |
 | 播放 | HLS 多码率切档、当前分辨率徽标、0.5×–2× 倍速、全屏、上一集 / 下一集、常显进度、单击暂停 / 双击全屏、失败诊断、替代源 |
+| 下载 | 详情页一键下载到 NAS（服务端后台执行，关页面不中断）；完结剧下载全集，可合并为一个长视频；任务列表看进度、取消、重试、删除、直接播放成品 |
 | 个人数据 | 账号登录、观看历史 / 续播、收藏、追剧提醒、倍速偏好，SQLite 跨设备同步 |
 | 界面 | 深色 / 浅色 / 跟随设备、响应式、手机端菜单抽屉、PWA、深链 |
 | 运维 | /health、/api/metrics、/api/alerts、缓存清理、下一集预热、访问日志、Webhook 告警、播放通道探针、在线热更新（OTA） |
-| 质量 | server/selftest.mjs 离线自测（330 断言），CI 构建镜像前先跑 |
+| 质量 | server/selftest.mjs 离线自测（347 断言），CI 构建镜像前先跑 |
 
 ## 界面
 
@@ -96,7 +97,7 @@ curl -s http://localhost:8787/health
 正常返回：
 
 ```json
-{"service":"hongguo-web","ok":true,"version":"0.15.3","active":"hongguo","sources":5,"accounts":true,"tokenRequired":false,"update":{"available":false,"version":""}}
+{"service":"hongguo-web","ok":true,"version":"0.16.0","active":"hongguo","sources":5,"accounts":true,"tokenRequired":false,"update":{"available":false,"version":""}}
 ```
 
 也可以跑仓库自带的冒烟脚本（健康、源列表、首页、猜你喜欢、通道探针）：
@@ -232,8 +233,8 @@ docker run -d --name hongguo-web -p 8787:8787 -e PORT=8787 -e HOST=0.0.0.0 -e DA
 CI 在 push `v*` 标签时自动完成：构建镜像（注入 `APP_VERSION`、`UPDATE_REPO`）→ 生成 `dist/hongguo-web-patch-<版本>.tar.gz` 与 `update-manifest.json` → 上传到同名 GitHub Release。手动发布：
 
 ```bash
-node scripts/make-update-manifest.mjs --version 0.15.3 --out dist
-gh release upload v0.15.3 dist/hongguo-web-patch-0.15.3.tar.gz dist/update-manifest.json --clobber
+node scripts/make-update-manifest.mjs --version 0.16.0 --out dist
+gh release upload v0.16.0 dist/hongguo-web-patch-0.16.0.tar.gz dist/update-manifest.json --clobber
 ```
 
 约束：版本号用纯 `x.y.z`（不要预发布后缀），Release tag 为 `v<版本>`，manifest 内的 SHA-256 必须与实际包一致。
@@ -282,7 +283,7 @@ gh release upload v0.15.3 dist/hongguo-web-patch-0.15.3.tar.gz dist/update-manif
 | 关闭官方 SDK 取址 | `HONGGUO_SDK_PLAYBACK: "0"` |
 | 允许代理内网媒体 | `ALLOW_PRIVATE_MEDIA: "1"`（默认拒绝，防 SSRF） |
 | 改时区 | `TZ: "Asia/Shanghai"` |
-| 固定版本 | 镜像改成 `:0.15.3` |
+| 固定版本 | 镜像改成 `:0.16.0` |
 | 开启在线热更新 | 设置 → 系统设置；补丁源默认取镜像内 `UPDATE_REPO` 指向的 GitHub Releases |
 
 <details>
@@ -351,6 +352,16 @@ gh release upload v0.15.3 dist/hongguo-web-patch-0.15.3.tar.gz dist/update-manif
 | HLS_TC_TTL_MS | 1800000 | 转码产物保留时长（30 分钟） |
 | HLS_TC_IDLE_MS | 60000 | 无人观看自动取消阈值（最小 20000） |
 
+### 下载到 NAS
+
+| 变量 | 默认 | 说明 |
+| --- | --- | --- |
+| DOWNLOAD_CONCURRENCY | 1 | 同时下载的任务数；NAS 性能富余可调大 |
+| DOWNLOAD_MAX_EPISODES | 500 | 单个任务最多下载多少集 |
+| FFMPEG_PATH | ffmpeg | 合并长视频与第三方源取流使用的 ffmpeg |
+| FFPROBE_PATH | 与 ffmpeg 同目录 | 校验分集编码 / 分辨率 / 时长；缺失时跳过合并 |
+| DOWNLOAD_BASE_URL | 空（用 `http://127.0.0.1:<PORT>`） | 下载第三方 JS 源时 ffmpeg 访问本站代理的地址；容器内一般不用改 |
+
 ### JS 源沙箱与监控
 
 | 变量 | 默认 | 说明 |
@@ -389,6 +400,16 @@ gh release upload v0.15.3 dist/hongguo-web-patch-0.15.3.tar.gz dist/update-manif
 - **倍速**：0.5×–2× 首尾循环（点 1.0× 前进，逗号键反向），刷新和换集保持。
 - **连播**：默认开启，可点「连播 开 / 关」；关闭后播完停在当前集并落盘进度。服务端转码是边转边追加分片的 HLS，只有清单出现结束标记才算真的播完。
 - **失败处理**：浮层区分「内容源不可用 / 设备不支持 VVC / 解不了这一档 / 地址可用但播放异常」，给出重试、切 360P 兼容或换源；转码排队时提示并保持原清晰度重试。
+
+### 下载到 NAS
+
+- **入口**：详情页标题下的「⬇ 下载」（完结剧显示「下载全集」，连载剧显示「下载」）；「历史」菜单里有「⬇ 下载」可打开任务列表。
+- **范围**：默认下载当前线路的全部集数；也可只下「仅当前集」。下载在服务端后台进行，关闭页面、关电脑都不影响。
+- **清晰度**：内置红果可选自动 / 1080p / 720p / 540p / 480p / 360p / 兼容（H.264）。同一部剧不同分集可能混 HEVC 与 H.266（VVC），VVC 档会自动改下 360P 兼容版，任务里会写明原因。
+- **合并**：勾选「合并为一个长视频」时，全部集下载完成后用 ffmpeg 无损拼接成 `<剧名>.mp4`；分集编码或分辨率不一致时跳过合并并保留每集文件（不会产出坏文件）。
+- **文件位置**：`DATA_DIR/downloads/<剧名>-<任务号>/`，每集 `NNN-<集名>.mp4`。Docker 部署时 `DATA_DIR` 就是挂载出来的 NAS 目录，所以下载直接落在 NAS 上。
+- **任务面板**：显示进度、体积、失败原因与绝对路径；进行中可取消，失败 / 中断可重试，完成后可删除或点「▶ 长视频」直接在网页里播放。
+- **注意**：下载与转码共用 CPU / 带宽，默认一次跑 1 个任务（`DOWNLOAD_CONCURRENCY`）；下载期间自动更新会等待任务结束。
 
 ### 账号、收藏与追剧
 
@@ -555,6 +576,13 @@ var spider = {
 | GET/HEAD | /api/stream/:epId?q=&at=&vvc= | 内置红果分集流（服务端解密 + Range）；q 支持 auto / 1080p / 720p / 540p / 480p / 360p / compat |
 | GET | /api/tc/:epId/:q/index.m3u8 | 内置红果 VVC / HEVC 档的服务端 HLS 转码清单 |
 | GET | /api/tc/:epId/:q/:file | 转码清单里的 init.mp4 / seg_NNNNN.m4s（支持 Range） |
+| GET/POST | /api/downloads | 下载任务列表 / 新建：`{ source, id, mode: "all" / "episodes", episodes: [0,1], merge, quality }` |
+| GET | /api/downloads/:id | 单个任务详情（进度、分集状态、合并结果、绝对路径） |
+| POST | /api/downloads/:id/cancel | 取消进行中的任务 |
+| POST | /api/downloads/:id/retry | 重试失败 / 中断 / 已取消的任务 |
+| DELETE | /api/downloads/:id | 删除任务及其文件 |
+| GET/HEAD | /api/downloads/:id/file | 合并后的长视频（支持 Range） |
+| GET/HEAD | /api/downloads/:id/episodes/:index | 单集文件（支持 Range，index 为任务内序号） |
 
 常见错误码：BAD_INPUT / BAD_JSON / BAD_URL（400）、UNAUTHORIZED / TOKEN_REQUIRED（401）、PROTECTED（403）、NOT_FOUND（404）、USER_EXISTS（409）、CODEC_UNSUPPORTED（415）、RATE_LIMITED（429）、BUSY / UPSTREAM_COOLDOWN / UPSTREAM_EMPTY（503）、TIMEOUT（504），其余上游问题 502。OTA 相关：UPDATE_NOT_CONFIGURED（503）、UPDATE_BUSY / UPDATE_NO_UPDATE（409）、UPDATE_BAD_MANIFEST / UPDATE_BAD_PATCH / UPDATE_DOWNLOAD（502）。凡「过一会儿再来」的码都带 Retry-After。
 
@@ -627,6 +655,7 @@ hongguo-web/
 
 最新发布见 [Releases](https://github.com/kid941005/hongguo-web/releases)。main 对应 `:edge`；正式版本打 v* 标签并同时推 `:版本号` 与 `:latest`。
 
+- **v0.16.0**：下载到 NAS。详情页新增「⬇ 下载」：服务端后台把整部剧解密 / 取流后落盘到 `DATA_DIR/downloads`（Docker 部署时即 NAS 挂载目录），支持选清晰度、下全集或仅当前集、取消 / 重试 / 删除与直接播放成品；可把多集无损合并为一个长视频。内置红果按档位直解落盘，遇到 H.266(VVC) 分集自动改下 360P 兼容版；第三方 JS 源让 ffmpeg 读本站代理，复用 SSRF 防护与 HLS 重写。合并前用 ffprobe 校验编码 / 分辨率一致，合并后校验时长，异常只保留分集、不产出坏文件。任务状态持久化，重启后未完成任务标为「已中断」可重试；下载期间 OTA 自动更新会等待。selftest 347 assertions。
 - **v0.15.3**：修复「自动连播下一集时丢掉开头几秒」。服务端转码的 HLS 是 EVENT 清单（转码结束前没有 ENDLIST），hls.js 会把它当直播、从末尾前 3 个分片起播；而下一集在临近片尾时已预取并预热出分片，切集便从中间开始。现在对「从 0 起播」的服务端转码流显式设置 `startPosition=0`；续播与切档维持原逻辑，避免深续播时等转码从 0 追进度。实测：预热 16 秒清单后切集，修复前 0.27 秒时已跳到 10.07 秒，修复后从 0 起播（缓冲 0–16.07 秒）；真实自动连播路径同样从 0 起播。
 - **v0.15.2**：修复「OTA 更新失败：EROFS 只读文件系统」。当容器用 `node server/index.mjs` 直接启动（旧 compose 的 `command:` 覆盖、NAS「执行命令」等）时，会绕过 `start.mjs` 准备可写运行层，补丁写入只读的 `/app` 后失败回滚。现在 `index.mjs` 检测到自身是主模块且镜像带出厂基线时自动转交 `start.mjs`，正常物化 `DATA_DIR/runtime` 后再应用补丁。selftest 331 assertions。
 - **v0.15.1**：首页更新提醒。启动、每 30 分钟、回到前台时检查 GitHub Releases：有可用新版本或补丁待重启时，首页顶部出现细横幅（可直接进入系统设置），账号菜单按钮显示小红点；手机端红点在 ☰ 菜单按钮。横幅可关闭，关闭只记住当前版本，红点保留。检查失败（未配置更新源、需要口令、离线）不打扰用户。

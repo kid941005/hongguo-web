@@ -565,6 +565,16 @@ export function createCatalog({ provider, sources }) {
     }
   }
 
+  // 完结判定：红果 badge（「全69集」/「更新至N集」）与 JS 源 remarks 同一套文案习惯。
+  // 返回 null 表示无法判断——前端仍允许逐集下载，只是不把按钮叫「下载全集」。
+  function finishedOf(...texts) {
+    const text = texts.filter(Boolean).join(" ");
+    if (!text) return null;
+    if (/更新至|更新到|连载|未完结|未完|每周/.test(text)) return false;
+    if (/全\s*\d+\s*集|全集|完结|已完/.test(text)) return true;
+    return null;
+  }
+
   async function detail(sourceId, id) {
     const entry = entryOf(sourceId);
     if (entry.type === "builtin") {
@@ -605,6 +615,8 @@ export function createCatalog({ provider, sources }) {
         lines: episodes.length ? [{ flag: "hg", name: "红果（服务端解密）", episodes }] : [],
         episodes,
         seasons,
+        builtin: true,
+        finished: finishedOf(data.badge),
       };
     }
 
@@ -629,6 +641,8 @@ export function createCatalog({ provider, sources }) {
       tags: norm.tags,
       lines,
       episodes: lines.length ? lines[0].episodes : [],
+      builtin: false,
+      finished: finishedOf(norm.remarks, norm.title, norm.desc),
     };
   }
 

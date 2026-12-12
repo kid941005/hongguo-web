@@ -11,6 +11,7 @@ import { openDb } from "./db.mjs";
 import { UserStore } from "./users.mjs";
 import { hlsTranscodeStats } from "./hls-tc.mjs";
 import { getUpdater, initUpdater } from "./updater.mjs";
+import { createDownloads } from "./downloads.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -92,6 +93,16 @@ if (!TOKEN) {
 
 const sources = new SourceManager({ builtinDir: BUILTIN_DIR, dataDir: DATA_DIR });
 const catalog = createCatalog({ provider, sources });
+// 下载落盘目录就在数据卷里（compose 把 NAS 目录挂到 /app/data），因此「保存到 NAS」无需额外配置。
+const downloads = createDownloads({
+  catalog,
+  provider,
+  dataDir: DATA_DIR,
+  ffmpeg: process.env.FFMPEG_PATH || "ffmpeg",
+  selfBase: process.env.DOWNLOAD_BASE_URL || "http://127.0.0.1:" + PORT,
+  token: TOKEN,
+  concurrency: Number(process.env.DOWNLOAD_CONCURRENCY || 1) || 1,
+});
 const monitor = PLAYBACK_MONITOR
   ? createMonitor({
     provider,
@@ -117,21 +128,24 @@ const server = createServer({
   version,
   maxStreams: Number.isInteger(MAX_STREAMS) && MAX_STREAMS > 0 ? MAX_STREAMS : 6,
   updater,
+  downloads,
 });
 
-// 更新任务的安全闸门：正在播放的内置流、转码任务任一存在时不自动应用补丁。
+// 更新任务的安全闸门：正在播放的内置流、转码任务、下载任务任一存在时不自动应用补丁。
 updater.setRestartHandler((reason) => shutdown(reason || "update"));
 updater.setSafeHandler(() => {
   const hls = hlsTranscodeStats();
   const streams = typeof server.activeStreams === "function" ? server.activeStreams() : 0;
   const transcodes = Number(hls.active || 0) || 0;
-  const ok = streams === 0 && transcodes === 0;
+  const downloadsActive = typeof server.downloads === "object" && server.downloads ? server.downloads.active() : 0;
+  const ok = streams === 0 && transcodes === 0 && downloadsActive === 0;
   return {
     ok,
     streams,
     transcodes,
+    downloads: downloadsActive,
     hls: transcodes,
-    reason: ok ? "" : "有正在播放/转码的任务，暂不自动更新",
+    reason: ok ? "" : "有正在播放/转码/下载的任务，暂不自动更新",
   };
 });
 
@@ -142,6 +156,7 @@ server.on("error", (error) => {
   process.exit(1);
 });
 
+await downloads.ready.catch(() => {});
 server.listen(PORT, HOST, () => {
   console.log(
     JSON.stringify({ event: "listening", url: "http://" + HOST + ":" + PORT, version, active: sources.activeId, sources: sources.list().sources.length }),

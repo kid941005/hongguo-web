@@ -713,6 +713,189 @@
   function closeFollows() { $('followModal').classList.add('hidden'); }
   function renderFollows() { renderMediaList('followList', state.follows || [], 'follow'); }
 
+  // ================= 下载（服务端落盘到 NAS） =================
+  // 下载任务由服务端队列推进，前端只负责创建 + 轮询进度。轮询只在弹窗打开时进行，
+  // 避免后台常驻请求；创建完直接切到任务面板，用户能立刻看到进度。
+  var dlPoll = null;
+  var dlSeq = 0;
+  var dlScope = 'all';
+
+  function fmtSize(n) {
+    n = Number(n) || 0;
+    if (n >= 1024 * 1024 * 1024) return (n / (1024 * 1024 * 1024)).toFixed(2) + ' GB';
+    if (n >= 1024 * 1024) return (n / (1024 * 1024)).toFixed(1) + ' MB';
+    if (n >= 1024) return Math.round(n / 1024) + ' KB';
+    return n + ' B';
+  }
+
+  function dlStatusText(t) {
+    var m = { queued: '排队中', running: '下载中', merging: '合并中', done: '已完成', failed: '失败', canceled: '已取消', interrupted: '已中断' };
+    return m[t.status] || t.status || '未知';
+  }
+
+  function currentEpIndex(total) {
+    if (!state.detail || !total) return 0;
+    var h = histGet(state.viewSource, state.detail.id);
+    var idx = h && typeof h.epIdx === 'number' ? h.epIdx : 0;
+    return Math.max(0, Math.min(total - 1, idx));
+  }
+
+  function updateDownloadBtn() {
+    var b = $('dDownload'); if (!b) return;
+    var d = state.detail;
+    if (!d) { b.classList.add('hidden'); return; }
+    var line = (d.lines && d.lines[0]) || {};
+    var n = (line.episodes || []).length;
+    b.classList.toggle('hidden', !n);
+    b.textContent = d.finished ? '⬇ 下载全集' : '⬇ 下载';
+    b.title = d.finished ? '已完结：下载全部 ' + n + ' 集（可合并为长视频）' : '下载当前已更新的 ' + n + ' 集';
+  }
+
+  function setDlScope(scope) {
+    dlScope = scope === 'one' ? 'one' : 'all';
+    var a = $('dlScopeAll'), o = $('dlScopeOne');
+    if (a) a.classList.toggle('active', dlScope === 'all');
+    if (o) o.classList.toggle('active', dlScope === 'one');
+    var m = $('dlMerge'); if (m && dlScope === 'one') m.checked = false;
+    if (m) m.disabled = dlScope === 'one';
+  }
+
+  function openDownloadModal() {
+    var d = state.detail; if (!d) return;
+    var line = (d.lines && d.lines[state.line || 0]) || (d.lines || [])[0] || {};
+    var eps = line.episodes || [];
+    if (!eps.length) { toast('这部剧没有可下载的分集'); return; }
+    closeMenus(); closeMobileMenu();
+    $('dlTitle').textContent = '下载 · ' + (d.title || '');
+    $('dlHint').textContent = '共 ' + eps.length + ' 集，下载在服务端后台进行，保存到 NAS 挂载的 data/downloads 目录；关闭页面不影响进度。';
+    $('dlQualityWrap').style.display = d.builtin === false ? 'none' : '';
+    $('dlQuality').value = 'auto';
+    $('dlMerge').checked = eps.length >= 2;
+    $('dlScopeAll').textContent = (d.finished ? '全集（' : '当前更新（') + eps.length + ' 集）';
+    $('dlScopeOne').textContent = '仅当前集（第 ' + (currentEpIndex(eps.length) + 1) + ' 集）';
+    setDlScope('all');
+    $('dlMsg').textContent = '';
+    $('btnDlOk').disabled = false;
+    $('downloadModal').classList.remove('hidden');
+  }
+
+  function closeDownloadModal() { $('downloadModal').classList.add('hidden'); }
+
+  function submitDownload() {
+    var d = state.detail; if (!d) return;
+    var line = (d.lines && d.lines[state.line || 0]) || (d.lines || [])[0] || {};
+    var eps = line.episodes || [];
+    var body = { source: state.viewSource || d.source, id: d.id, mode: 'all' };
+    if (dlScope === 'one') { body.mode = 'episodes'; body.episodes = [currentEpIndex(eps.length)]; }
+    else body.merge = $('dlMerge').checked && eps.length >= 2;
+    if (d.builtin !== false) body.quality = $('dlQuality').value || 'auto';
+    $('btnDlOk').disabled = true;
+    $('dlMsg').textContent = '正在创建下载任务…';
+    postJson('/api/downloads', body).then(function () {
+      $('btnDlOk').disabled = false;
+      closeDownloadModal();
+      toast(dlScope === 'one' ? '已开始下载当前集' : (body.merge ? '已开始下载全集，完成后合并为长视频' : '已开始下载全集'));
+      openDownloads();
+    }).catch(function (e) {
+      $('btnDlOk').disabled = false;
+      $('dlMsg').textContent = (e && e.message) || '创建下载任务失败';
+    });
+  }
+
+  function openDownloads() {
+    closeMenus(); closeMobileMenu();
+    $('downloadsModal').classList.remove('hidden');
+    refreshDownloads();
+    if (!dlPoll) dlPoll = setInterval(refreshDownloads, 2000);
+  }
+
+  function closeDownloads() {
+    $('downloadsModal').classList.add('hidden');
+    if (dlPoll) { clearInterval(dlPoll); dlPoll = null; }
+  }
+
+  function refreshDownloads() {
+    if ($('downloadsModal').classList.contains('hidden')) return;
+    // 轮询与「操作后立即刷新」会并发，慢响应晚到会把刚删掉的行画回来：只认最后一次请求。
+    var seq = ++dlSeq;
+    api('/api/downloads').then(function (res) {
+      if (seq !== dlSeq) return;
+      var tasks = (res && res.tasks) || [];
+      if (res && res.dir) $('dlDirHint').textContent = '文件保存到：' + res.dir + '（Docker 部署时即挂载的 NAS 目录）。任务在后台进行，可关闭页面。';
+      renderDownloads(tasks);
+    }).catch(function () { /* 轮询失败静默，下一轮再试，避免每 2 秒弹一次 toast */ });
+  }
+
+  function dlAction(text, cls, fn) {
+    var b = document.createElement('button');
+    b.className = 'btn ' + (cls || 'ghost') + ' mini';
+    b.type = 'button';
+    b.textContent = text;
+    b.addEventListener('click', fn);
+    return b;
+  }
+
+  function renderDownloads(tasks) {
+    var box = $('dlList'); if (!box) return;
+    box.textContent = '';
+    if (!tasks.length) {
+      var em = document.createElement('div'); em.className = 'srcloading';
+      em.textContent = '还没有下载任务。打开剧集详情，点「⬇ 下载」选择清晰度与范围。';
+      box.appendChild(em); return;
+    }
+    tasks.forEach(function (t) {
+      var row = document.createElement('div'); row.className = 'dlrow';
+      row.appendChild(makeCover(t.cover));
+      var info = document.createElement('div'); info.className = 'histinfo';
+      var title = document.createElement('div'); title.className = 'histtitle';
+      title.textContent = t.title || t.id;
+      var badge = document.createElement('span'); badge.className = 'dlbadge ' + t.status; badge.textContent = dlStatusText(t);
+      title.appendChild(badge);
+      info.appendChild(title);
+      var p = t.progress || {};
+      var sub = document.createElement('div'); sub.className = 'dlmeta';
+      var parts = [(p.done || 0) + '/' + (p.total || t.episodes.length) + ' 集'];
+      if (p.failed) parts.push('失败 ' + p.failed);
+      if (p.bytes) parts.push(fmtSize(p.bytes));
+      if (t.merged && t.merged.status === 'done') parts.push('长视频 ' + fmtSize(t.merged.bytes) + (t.merged.duration ? ' · ' + Math.round(t.merged.duration) + 's' : ''));
+      else if (t.merged && t.merged.status === 'merging') parts.push('合并中…');
+      else if (t.merged && t.merged.status === 'skipped') parts.push('未合并');
+      sub.textContent = parts.join(' · ');
+      info.appendChild(sub);
+      var track = document.createElement('div'); track.className = 'histtrack';
+      var fill = document.createElement('div'); fill.className = 'histfill';
+      fill.style.width = Math.max(0, Math.min(100, Number(p.percent) || 0)) + '%';
+      track.appendChild(fill); info.appendChild(track);
+      var failedEp = (t.episodes || []).filter(function (e) { return e.status === 'failed' && e.error; })[0];
+      var note = (t.error || '') || (failedEp && failedEp.error) || (t.merged && t.merged.status === 'skipped' ? t.merged.error : '') || ((t.episodes || []).filter(function (e) { return e.fallback; })[0] || {}).fallback || '';
+      if (note) { var nb = document.createElement('div'); nb.className = 'dlfailure'; nb.textContent = note; info.appendChild(nb); }
+      if (t.dir) { var dp = document.createElement('div'); dp.className = 'dlpath'; dp.textContent = t.dir; info.appendChild(dp); }
+      row.appendChild(info);
+      var acts = document.createElement('div'); acts.className = 'dlacts';
+      if (t.merged && t.merged.status === 'done' && t.merged.file) {
+        acts.appendChild(dlAction('▶ 长视频', '', function () { closeDownloads(); openPlayer(t.merged.file, 'mp4', 0, false, null, { title: t.title + '（合并长视频）' }); }));
+      }
+      if (t.status === 'queued' || t.status === 'running' || t.status === 'merging') {
+        acts.appendChild(dlAction('取消', 'ghost danger', function () {
+          if (!window.confirm('取消下载「' + (t.title || '') + '」？已下载的分集文件会保留。')) return;
+          postJson('/api/downloads/' + encodeURIComponent(t.id) + '/cancel', {}).then(function () { toast('已请求取消'); refreshDownloads(); }).catch(function (e) { toast(e.message); });
+        }));
+      } else if (t.status === 'failed' || t.status === 'interrupted' || t.status === 'canceled') {
+        acts.appendChild(dlAction('重试', '', function () {
+          postJson('/api/downloads/' + encodeURIComponent(t.id) + '/retry', {}).then(function () { toast('已重新排队'); refreshDownloads(); }).catch(function (e) { toast(e.message); });
+        }));
+      }
+      if (t.status !== 'running' && t.status !== 'merging') {
+        acts.appendChild(dlAction('删除', 'ghost danger', function () {
+          if (!window.confirm('删除任务「' + (t.title || '') + '」及其已下载文件？')) return;
+          deleteJson('/api/downloads/' + encodeURIComponent(t.id)).then(function () { toast('已删除'); refreshDownloads(); }).catch(function (e) { toast(e.message); });
+        }));
+      }
+      row.appendChild(acts);
+      box.appendChild(row);
+    });
+  }
+
   function renderMediaList(boxId, items, kind) {
     var box = $(boxId); if (!box) return;
     box.textContent = '';
@@ -1871,6 +2054,7 @@
     var seq = nextReq();
     state.viewSource = src || (state.source === '__all' ? '' : cur());
     state.detail = null;
+    updateDownloadBtn();
     setView('detail');
     $('dTitle').textContent = '加载中…'; $('dMeta').textContent = ''; $('dDesc').textContent = ''; $('dTags').textContent = '';
     $('dCover').src = PLACEHOLDER; $('dEps').textContent = ''; $('dLines').textContent = '';
@@ -1904,7 +2088,7 @@
         }
       };
       renderSeasons(d); renderLines(d); renderEps(d, 0);
-      updateResumeBar(d); updateDetailActions();
+      updateResumeBar(d); updateDetailActions(); updateDownloadBtn();
       var pr = state.pendingResume; state.pendingResume = null;
       if (pr && pr.id === d.id) playEpisode(pr.lineIdx || 0, pr.epIdx || 0, pr.pos || 0);
       var pp = state.pendingPlay; state.pendingPlay = null;
@@ -4409,6 +4593,14 @@
   });
   $('btnFavs').addEventListener('click', openFavs);
   $('btnFollows').addEventListener('click', openFollows);
+  $('btnDownloads').addEventListener('click', openDownloads);
+  $('dDownload').addEventListener('click', openDownloadModal);
+  $('dlScopeAll').addEventListener('click', function () { setDlScope('all'); });
+  $('dlScopeOne').addEventListener('click', function () { setDlScope('one'); });
+  $('btnDlOk').addEventListener('click', submitDownload);
+  $('btnDlCancel').addEventListener('click', closeDownloadModal);
+  $('btnDlRefresh').addEventListener('click', refreshDownloads);
+  $('btnDlClose').addEventListener('click', closeDownloads);
   $('btnFavClose').addEventListener('click', closeFavs);
   $('btnFollowClose').addEventListener('click', closeFollows);
   $('btnFollowCheck').addEventListener('click', function () { checkUpdates(true, false).then(renderFollows); });
