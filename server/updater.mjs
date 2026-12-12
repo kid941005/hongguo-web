@@ -493,7 +493,11 @@ export function createUpdater(options = {}) {
     } catch (error) {
       throw err("UPDATE_DOWNLOAD", "下载失败：" + String(error.message || error), error);
     }
-    if (!res || !res.ok) throw err("UPDATE_DOWNLOAD", "下载失败：HTTP " + (res && res.status));
+    if (!res || !res.ok) {
+      const code = res && res.status;
+      const hint = code === 403 || code === 429 ? "（GitHub 接口限流，可稍后重试或配置 UPDATE_GITHUB_TOKEN）" : "";
+      throw err("UPDATE_DOWNLOAD", "下载失败：HTTP " + code + hint);
+    }
     const length = Number(res.headers && res.headers.get && res.headers.get("content-length"));
     if (Number.isFinite(length) && length > maxBytes) throw err("UPDATE_DOWNLOAD", "下载内容超过大小上限");
     const buf = Buffer.from(await res.arrayBuffer());
@@ -523,6 +527,45 @@ export function createUpdater(options = {}) {
     });
   }
 
+  // GitHub Releases 的公开页面重定向不消耗 API 配额：api.github.com 未认证按 IP 限 60 次/小时，
+  // 家用宽带/NAS 常在共享出口 IP 上被别的用户打满，直接返回 403，导致「检查更新失败」。
+  // 因此优先用 https://github.com/<repo>/releases/latest 的 302 Location 取最新 tag，再按约定
+  // 从 /releases/download/<tag>/ 下载清单与补丁；API 仅作为兜底（可取到发布时间与备注）。
+  async function resolveReleaseViaWeb() {
+    const latestUrl = "https://github.com/" + repo + "/releases/latest";
+    const headers = { "user-agent": "hongguo-web-updater/1", accept: "text/html,*/*" };
+    let res;
+    try {
+      res = await fetchImpl(latestUrl, { headers, redirect: "manual", signal: AbortSignal.timeout(20000) });
+    } catch (error) {
+      throw err("UPDATE_DOWNLOAD", "下载失败：" + String(error.message || error), error);
+    }
+    let location = "";
+    if (res && res.status >= 300 && res.status < 400) location = String(res.headers.get("location") || "");
+    // 某些代理会自行跟随重定向（status 200），此时用最终 URL 里解析 tag。
+    if (!location && res && res.url) location = String(res.url);
+    const found = /\/releases\/tag\/([^/?#]+)/.exec(location);
+    if (!found) throw err("UPDATE_DOWNLOAD", "GitHub Release 页面没有返回最新版本（HTTP " + (res && res.status) + "）");
+    const tag = decodeURIComponent(found[1]);
+    if (!/^[0-9A-Za-z][0-9A-Za-z._+-]{0,63}$/.test(tag)) throw err("UPDATE_DOWNLOAD", "最新版本号无效：" + tag);
+    const base = "https://github.com/" + repo + "/releases/download/" + encodeURIComponent(tag) + "/";
+    const manifestUrl = base + MANIFEST_NAME;
+    const raw = await fetchBuffer(manifestUrl);
+    let json;
+    try { json = JSON.parse(raw.toString("utf8")); }
+    catch (error) { throw err("UPDATE_BAD_MANIFEST", "更新清单不是合法 JSON", error); }
+    const manifest = validateManifest(json);
+    const archiveUrl = manifest.archive.url || new URL(encodeURIComponent(manifest.archive.name), base).href;
+    return {
+      manifest,
+      tag,
+      publishedAt: "",
+      htmlUrl: "https://github.com/" + repo + "/releases/tag/" + encodeURIComponent(tag),
+      archiveUrls: archiveCandidates(archiveUrl, tag, manifest),
+      manifestUrl,
+    };
+  }
+
   async function resolveRelease() {
     if (manifestUrl) {
       const raw = await fetchBuffer(manifestUrl);
@@ -538,8 +581,22 @@ export function createUpdater(options = {}) {
       return { manifest, tag, publishedAt: manifest.releasedAt, htmlUrl: manifest.htmlUrl, archiveUrls: archiveCandidates(archiveUrl, tag, manifest), manifestUrl };
     }
     if (!repo) throw err("UPDATE_NOT_CONFIGURED", "未配置更新源：请设置 UPDATE_REPO 或 UPDATE_MANIFEST_URL");
+    let webError = null;
+    try {
+      const viaWeb = await resolveReleaseViaWeb();
+      log("release_resolved", { via: "web", tag: viaWeb.tag });
+      return viaWeb;
+    } catch (error) {
+      webError = error;
+      log("release_web_failed", { message: String(error.message || error).slice(0, 200) });
+    }
     const apiUrl = "https://api.github.com/repos/" + repo + "/releases/latest";
-    const raw = await fetchBuffer(apiUrl, MAX_MANIFEST_BYTES, 25000);
+    let raw;
+    try {
+      raw = await fetchBuffer(apiUrl, MAX_MANIFEST_BYTES, 25000);
+    } catch (error) {
+      throw err("UPDATE_DOWNLOAD", String(error.message || error) + "；网页线路也失败：" + String(webError.message || webError).slice(0, 160), error);
+    }
     let releaseJson;
     try { releaseJson = JSON.parse(raw.toString("utf8")); }
     catch (error) { throw err("UPDATE_DOWNLOAD", "GitHub Release 响应不是合法 JSON", error); }

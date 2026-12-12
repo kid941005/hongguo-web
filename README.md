@@ -97,7 +97,7 @@ curl -s http://localhost:8787/health
 正常返回：
 
 ```json
-{"service":"hongguo-web","ok":true,"version":"0.16.0","active":"hongguo","sources":5,"accounts":true,"tokenRequired":false,"update":{"available":false,"version":""}}
+{"service":"hongguo-web","ok":true,"version":"0.16.2","active":"hongguo","sources":5,"accounts":true,"tokenRequired":false,"update":{"available":false,"version":""}}
 ```
 
 也可以跑仓库自带的冒烟脚本（健康、源列表、首页、猜你喜欢、通道探针）：
@@ -213,7 +213,7 @@ docker run -d --name hongguo-web -p 8787:8787 -e PORT=8787 -e HOST=0.0.0.0 -e DA
 
 | 选项 | 行为 |
 | --- | --- |
-| 自动优选（默认） | 先直连 GitHub API / Release，失败或超时再走 `UPDATE_MIRROR_URL` |
+| 自动优选（默认） | 先访问 github.com 的 Releases 页面取最新版本（不消耗 API 配额），失败或超时再走 api.github.com；补丁下载失败时再尝试 `UPDATE_MIRROR_URL` |
 | 国内直连 | 只走 github.com / api.github.com |
 | 全球加速 | 只走 `UPDATE_MIRROR_URL`（如 ghproxy、Cloudflare R2） |
 
@@ -246,7 +246,7 @@ gh release upload v0.16.0 dist/hongguo-web-patch-0.16.0.tar.gz dist/update-manif
 | UPDATE_REPO | 镜像内写入的 `owner/repo` | 从 GitHub Releases 取最新补丁；置空则只认 `UPDATE_MANIFEST_URL` |
 | UPDATE_MANIFEST_URL | 空 | 直接指定 `update-manifest.json`（自建源 / 内网） |
 | UPDATE_MIRROR_URL | 空 | 加速线路：含 `{url}` 时直接替换，否则按 `base/{tag}/{asset}` 拼 |
-| UPDATE_GITHUB_TOKEN | 空 | 仅私有仓库需要；只发给 api.github.com |
+| UPDATE_GITHUB_TOKEN | 空 | GitHub Token：私有仓库必需；公共仓库遇到 API 限流时也可配置以提高配额。只发给 api.github.com |
 | UPDATE_AUTO | 1 | `0` 关闭自动检查（手动检查/更新仍可用） |
 | UPDATE_CHECK_INTERVAL_MINUTES | 360 | 自动检查间隔（15–1440） |
 | UPDATE_HEALTHY_DELAY_SECONDS | 20 | 重启后的观察窗口：进程监听成功并存活该时长才算生效，否则下次启动回滚 |
@@ -258,6 +258,9 @@ gh release upload v0.16.0 dist/hongguo-web-patch-0.16.0.tar.gz dist/update-manif
 
 **更新时报 `EROFS: read-only file system, copyfile ... -> '/app/server/xxx.ota-*'`**
 容器绕过了镜像默认的启动命令 `node server/start.mjs`（常见于旧 compose 里的 `command:` 或 NAS 的「执行命令」），OTA 拿不到可写运行层，补丁就会写到只读的 `/app` 并失败。v0.15.2 起 `server/index.mjs` 检测到这种直接启动会自动转交 `start.mjs`，拉取新镜像即可；自定义启动命令时请保持镜像默认 `CMD`，不要覆盖。
+
+**检查更新 / 应用更新失败：`下载失败：HTTP 403`**
+GitHub 未认证 API 按出口 IP 限 60 次/小时，家用宽带 / NAS 常在共享出口 IP 上被别的用户打满。v0.16.2 起检查更新优先读 github.com 的 Releases 页面（302 取最新 tag，不消耗 API 配额），一般不会再触发；如果仍失败，说明网页线路也不通，可设置 `UPDATE_GITHUB_TOKEN`（公共仓库也可用，仅用于提高 api.github.com 配额）或配置 `UPDATE_MIRROR_URL` 走镜像线路。0.16.1 及更早版本没有网页线路，需要先 `docker compose pull && up -d` 升级一次。
 
 ### 边界
 
@@ -283,7 +286,7 @@ gh release upload v0.16.0 dist/hongguo-web-patch-0.16.0.tar.gz dist/update-manif
 | 关闭官方 SDK 取址 | `HONGGUO_SDK_PLAYBACK: "0"` |
 | 允许代理内网媒体 | `ALLOW_PRIVATE_MEDIA: "1"`（默认拒绝，防 SSRF） |
 | 改时区 | `TZ: "Asia/Shanghai"` |
-| 固定版本 | 镜像改成 `:0.16.0` |
+| 固定版本 | 镜像改成 `:0.16.2` |
 | 开启在线热更新 | 设置 → 系统设置；补丁源默认取镜像内 `UPDATE_REPO` 指向的 GitHub Releases |
 
 <details>
@@ -657,6 +660,7 @@ hongguo-web/
 
 最新发布见 [Releases](https://github.com/kid941005/hongguo-web/releases)。main 对应 `:edge`；正式版本打 v* 标签并同时推 `:版本号` 与 `:latest`。
 
+- **v0.16.2**：修复「检查更新 / 应用更新」偶发 `下载失败：HTTP 403`。GitHub 未认证 API 按出口 IP 限 60 次/小时，共享出口 IP 很容易被打满，而旧版检查更新只走 api.github.com。现在优先请求 github.com 的 Releases 页面，用 302 Location 取最新 tag 后按约定下载清单与补丁（不消耗 API 配额），API 仅作兜底；两条线路都失败时错误信息会同时给出原因，403/429 会提示配置 Token。实测网页线路解析 1.6 秒、46 个文件补丁下载并校验通过。selftest 365 assertions。
 - **v0.16.1**：下载入口更短 + 自定义 NAS 目录。选集里每集新增「⬇」角标，点一下就把这一集加入下载（不必先开下载弹窗），沿用上次选择的清晰度；下载任务面板新增「保存目录」，可填 `DATA_DIR` 下的相对子路径（支持多级如 `短剧/红果`），实际绝对路径实时显示并持久化到 `DATA_DIR/downloads/settings.json`，也可用 `DOWNLOAD_DIR` 设默认值；改目录只影响新任务，历史任务照旧可播放。目录名拒绝 `..` 越界与空值。selftest 357 assertions。
 - **v0.16.0**：下载到 NAS。详情页新增「⬇ 下载」：服务端后台把整部剧解密 / 取流后落盘到 `DATA_DIR/downloads`（Docker 部署时即 NAS 挂载目录），支持选清晰度、下全集或仅当前集、取消 / 重试 / 删除与直接播放成品；可把多集无损合并为一个长视频。内置红果按档位直解落盘，遇到 H.266(VVC) 分集自动改下 360P 兼容版；第三方 JS 源让 ffmpeg 读本站代理，复用 SSRF 防护与 HLS 重写。合并前用 ffprobe 校验编码 / 分辨率一致，合并后校验时长，异常只保留分集、不产出坏文件。任务状态持久化，重启后未完成任务标为「已中断」可重试；下载期间 OTA 自动更新会等待。selftest 347 assertions。
 - **v0.15.3**：修复「自动连播下一集时丢掉开头几秒」。服务端转码的 HLS 是 EVENT 清单（转码结束前没有 ENDLIST），hls.js 会把它当直播、从末尾前 3 个分片起播；而下一集在临近片尾时已预取并预热出分片，切集便从中间开始。现在对「从 0 起播」的服务端转码流显式设置 `startPosition=0`；续播与切档维持原逻辑，避免深续播时等转码从 0 追进度。实测：预热 16 秒清单后切集，修复前 0.27 秒时已跳到 10.07 秒，修复后从 0 起播（缓冲 0–16.07 秒）；真实自动连播路径同样从 0 起播。

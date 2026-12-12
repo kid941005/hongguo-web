@@ -41,6 +41,7 @@ import { createDownloads } from "./downloads.mjs";
 import {
   buildTarGz,
   compareVersions,
+  createUpdater,
   extractTarGz,
   isAllowedPath,
   isNewer,
@@ -1189,6 +1190,89 @@ section("OTA 更新清单校验");
   throwsWith(() => validateManifest({ ...good, files: [{ path: "server/updater.mjs", sha256: "b".repeat(64), size: 1 }] }), /不允许的路径/, "拒绝 bootstrap 文件");
   throwsWith(() => validateManifest({ ...good, files: [{ path: "web/../server/http.mjs", sha256: "b".repeat(64), size: 1 }] }), /不允许的路径/, "拒绝穿越路径");
   throwsWith(() => validateManifest({ ...good, files: [] }), /文件列表/, "拒绝空文件列表");
+}
+
+section("OTA GitHub 网页线路（API 403 限流兜底）");
+
+{
+  const tmp = await fsp.mkdtemp(path.join(os.tmpdir(), "hg-ota-web-"));
+  const appRoot = path.join(tmp, "app");
+  fs.mkdirSync(path.join(appRoot, "web"), { recursive: true });
+  fs.writeFileSync(path.join(appRoot, "web", "app.js"), "console.log('old');");
+  const nextSource = "console.log('new');";
+  const nextBuf = Buffer.from(nextSource);
+  const gz = buildTarGz([{ path: "web/app.js", data: nextBuf }], { mtime: 1700000000 });
+  const manifest = {
+    schema: 1,
+    app: "hongguo-web",
+    version: "0.15.0",
+    releasedAt: "2026-12-01T00:00:00Z",
+    archive: { name: "patch.tar.gz", sha256: crypto.createHash("sha256").update(gz).digest("hex"), size: gz.length },
+    files: [{ path: "web/app.js", sha256: crypto.createHash("sha256").update(nextBuf).digest("hex"), size: nextBuf.length }],
+  };
+  const manifestBuf = Buffer.from(JSON.stringify(manifest));
+  const repo = "kid941005/hongguo-web";
+  const host = "https://github.com/" + repo;
+  let apiCalls = 0;
+  const logs = [];
+  const fetchImpl = async (url) => {
+    const u = String(url);
+    if (u === host + "/releases/latest") return new Response(null, { status: 302, headers: { location: host + "/releases/tag/v0.15.0" } });
+    if (u === host + "/releases/download/v0.15.0/update-manifest.json") return new Response(manifestBuf, { status: 200 });
+    if (u === host + "/releases/download/v0.15.0/patch.tar.gz") return new Response(gz, { status: 200 });
+    if (u.startsWith("https://api.github.com/")) {
+      apiCalls += 1;
+      return new Response("{\"message\":\"API rate limit exceeded\"}", { status: 403 });
+    }
+    throw new Error("unexpected url " + u);
+  };
+  const updater = createUpdater({
+    appRoot,
+    dataDir: path.join(appRoot, "data"),
+    baseVersion: "0.14.0",
+    logger: (line) => logs.push(line),
+    env: { UPDATE_REPO: repo },
+    restart: () => {},
+    fetchImpl,
+  });
+  const checked = await updater.check({ force: true });
+  eq(checked.latest && checked.latest.version, "0.15.0", "网页线路解析到最新版本");
+  ok(checked.available, "网页线路判定有新版本");
+  eq(apiCalls, 0, "网页线路成功时不消耗 GitHub API 配额");
+  ok(logs.some((line) => line.includes('"event":"ota_release_resolved"') && line.includes('"via":"web"')), "日志记录网页线路解析成功");
+  updater.startApply();
+  let state = updater.status();
+  const deadline = Date.now() + 30000;
+  while (Date.now() < deadline && !["restart_required", "restarting", "error", "idle"].includes(state.job.phase)) {
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    state = updater.status();
+  }
+  if (state.job.phase !== "error") state = updater.status();
+  eq(state.job.error, "", "网页线路应用补丁无错误");
+  eq(fs.readFileSync(path.join(appRoot, "web", "app.js"), "utf8"), nextSource, "网页线路下载并应用补丁");
+
+  let bothError = null;
+  const badFetch = async (url) => {
+    const u = String(url);
+    if (u === host + "/releases/latest") throw new Error("Connect Timeout Error");
+    if (u.startsWith("https://api.github.com/")) return new Response("{}", { status: 403 });
+    throw new Error("unexpected url " + u);
+  };
+  const appRoot2 = path.join(tmp, "app2");
+  fs.mkdirSync(path.join(appRoot2, "web"), { recursive: true });
+  const updater2 = createUpdater({
+    appRoot: appRoot2,
+    dataDir: path.join(appRoot2, "data"),
+    baseVersion: "0.14.0",
+    logger: () => {},
+    env: { UPDATE_REPO: repo },
+    restart: () => {},
+    fetchImpl: badFetch,
+  });
+  try { await updater2.check({ force: true }); } catch (error) { bothError = error; }
+  ok(bothError && /网页线路也失败/.test(bothError.message), "两条线路都失败时错误包含网页线路原因");
+  ok(bothError && /限流/.test(bothError.message), "GitHub API 403 错误提示限流与 Token");
+  await fsp.rm(tmp, { recursive: true, force: true });
 }
 
 section("OTA 直接启动兜底");
