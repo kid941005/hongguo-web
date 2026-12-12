@@ -223,3 +223,57 @@ POST /api/alerts/check                       → status "ok", channel "official"
 ### 仍未根治的部分
 
 会话复用（修复第 1 层）在 macOS/Linux 上仍缺实现：需要给非 Windows 平台一个等价于 DPAPI 的会话存储（0600 权限的本地文件即可，与既有的明文 `device.json` 同级）。在那之前，SDK 通道仍是「每次解析一次会话交换」，高频连续看新集时依然可能触发上游限流——重试与短失败缓存只是让这种限流**变得透明**（最多多等一次），而不是消除它。
+
+## 八、旧签名链失败会把唯一可用的 SDK 通道一起封死（2026-12-12）
+
+现象：某些集反复出现「该清晰度无法解码，已切换到『480P』」，紧接着又是
+「HLS 流播放失败：manifestLoadError」「转码线路播放失败：manifestLoadError」——完全看不了。
+
+### 证据链
+
+1. 服务端访问日志里同一个集的三条请求：
+   `GET /api/tc/<vid>/480p/index.m3u8 → 502`，**每次都只花 ~122ms**（不是超时，是立即失败）。
+2. 同一时间段的熔断日志：
+   `{"breaker":"official","state":"open","error":"player(v5) 空响应（上游限流）"}`
+   —— 注意错误来自**旧签名链**（`video_tab(v5)` / `player(v5)`），不是 SDK。
+3. `/api/metrics` 里 `official.skipped` 累积到 35、`breakers.official.suppressed=28`，
+   `compat` 熔断器同时 `open: true`。
+4. 复现：该 vid 的转码清单在熔断窗口外请求是 **200 + 正常 m3u8**，窗口内才是 502。
+
+### 根因
+
+```
+SDK 瞬态失败（会话交换被限流）
+  → 回退旧签名链（v5TabFetch / v5Fetch / signedFetch）
+    → 旧链自 2026-11-20 起被上游关闭，一律 200 空正文
+      → 抛「video_tab(v5) 空响应（上游限流）」
+        → provider 判为「上游拒绝」→ reportReject(official) → 熔断拉闸
+          → 熔断期 provider.stream 整个跳过官方通道（连 SDK 都不试）
+            → 转码取流失败 → /api/tc 502 → manifestLoadError
+              → 前端把它当成「解码失败」→ 白降一档到 480P → 仍然失败
+```
+
+最后一环是「越降越错」的放大器：**每一档都要从同一上游取流**，上游挂了的时候降清晰度毫无帮助。
+
+### 已实施的修复
+
+| 位置 | 改动 |
+| --- | --- |
+| `server/official.mjs` | SDK 通道失败后**不再回退旧链**：旧链必然空正文，回退只是白等 5×12s，还会让人误判「官方通道不可用」。SDK 失败直接抛出（带 `sdkChannel` 标记） |
+| `server/official.mjs` | `info()` / `stream()` 接受 `skipLegacy` 选项：只有「SDK 通道不可用（未装 Python）」且调用方告知旧链已熔断时才跳过旧链 |
+| `server/provider.mjs` | 熔断器**不再短路官方通道**：旧签名链才是熔断该管的（每次白等 12s），SDK 是唯一可用路径，熔断它等于让用户几十秒看不了。熔断状态改为只统计旧链失败（`error.sdkChannel` 为真时不进熔断统计） |
+| `web/app.js` | HLS 致命错误按类型分流：**解码类**（`MEDIA_ERROR` / `decode` / `buffer`）才降清晰度；**清单/网络类**（`manifestLoadError`）判为「上游暂时不可用，请稍后重试」，不再误报「该清晰度无法解码」并白降一档 |
+
+### 修复后实测
+
+```
+连测 8 个不同集（冷路径）：8/8 拿到 auto+1080p/720p/540p/480p/360p，耗时 0.9–7.5s
+熔断器：official state=closed fails=0；compat state=closed fails=0
+official：ok=13 failed=0 sdkFailed=None
+《退婚当日我天家的身份被曝光了》（series_id 7694580722647960600，全125集）第 50 集
+  → /api/play 全档位；/api/tc/<vid>/1080p/index.m3u8 → 200
+  → 浏览器实播 1920×1080、readyState 4、无错误浮层、选集 125 集
+```
+
+> 顺带一提：排查时一度以为「本地搜索坏了」，其实是自己把参数名写成了 `keyword`；
+> 正确的是 `q`（`GET /api/search?q=…`）。

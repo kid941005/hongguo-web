@@ -701,44 +701,47 @@ export const provider = {
       api.videoInfoCache.delete(id);
     }
     if (wanted !== "compat") {
-      const waitOfficial = acquire(BREAKERS.official);
-      if (waitOfficial) {
-        // 冷却期不再打官方通道：以前每次播放都要先等满 12s 模型超时才回落 360P。
-        METRICS.officialSkipped += 1;
-      } else {
-        try {
-          const picked = await official.stream(id, wanted);
-          const prepared = await api.prepareHeader(picked.stream);
-          reportOk(BREAKERS.official);
-          return {
-            total: prepared.total,
-            channel: "official",
-            quality: picked.tier.key,
-            codec: picked.tier.codec,
-            chunk: async (start, end) =>
-              api.decryptPartial(
-                (await api.remoteRange(picked.stream, start, end)).data,
-                start,
-                picked.stream.key,
-                prepared
-              ),
-          };
-        } catch (error) {
-          // 加密方案不支持是“确定的格式结论”，不是上游抖动：直接透出 CENC_UNSUPPORTED（502），
-          // 不要静默回落成 360P / 花屏，让用户看到明确文案。
-          if (error && error.code === "CENC_UNSUPPORTED") {
-            releaseProbe(BREAKERS.official); // 确定结论也要释放半开探测，别让熔断卡在 probe 状态
-            throw error;
-          }
-          // 高清通道失败只降级（360P 兜底通常仍可用），但要按同一套判据喂官方通道熔断：
-          // 被风控时连续失败到阈值就拉闸，之后一段时间直接走 360P，不再白等模型超时。
-          const message = String((error && error.message) || error).slice(0, 300);
-          METRICS.officialFails += 1;
-          METRICS.lastOfficialError = message;
-          METRICS.lastOfficialErrorAt = Date.now();
-          if (isUpstreamRejection(message)) reportReject(BREAKERS.official, message);
-          else releaseProbe(BREAKERS.official);
+      // 熔断器在这里只约束「旧签名链」（每次白等 12s 模型超时），**不再**挡住 SDK 通道：
+      // 官方通道唯一还能用的路径就是 SDK（上游 2026-11-20 起已关闭旧链），
+      // SDK 的失败是随机的（会话交换被限流），熔断期直接失败等于让用户几十秒看不了。
+      const legacySkip = acquire(BREAKERS.official) > 0;
+      if (legacySkip) METRICS.officialSkipped += 1;
+      try {
+        const picked = await official.stream(id, wanted, { skipLegacy: legacySkip });
+        const prepared = await api.prepareHeader(picked.stream);
+        reportOk(BREAKERS.official);
+        return {
+          total: prepared.total,
+          channel: "official",
+          quality: picked.tier.key,
+          codec: picked.tier.codec,
+          chunk: async (start, end) =>
+            api.decryptPartial(
+              (await api.remoteRange(picked.stream, start, end)).data,
+              start,
+              picked.stream.key,
+              prepared
+            ),
+        };
+      } catch (error) {
+        // 加密方案不支持是“确定的格式结论”，不是上游抖动：直接透出 CENC_UNSUPPORTED（502），
+        // 不要静默回落成 360P / 花屏，让用户看到明确文案。
+        if (error && error.code === "CENC_UNSUPPORTED") {
+          releaseProbe(BREAKERS.official); // 确定结论也要释放半开探测，别让熔断卡在 probe 状态
+          throw error;
         }
+        // 高清通道失败只降级（360P 兜底通常仍可用），但要按同一套判据喂官方通道熔断：
+        // 被风控时连续失败到阈值就拉闸，之后一段时间直接走 360P，不再白等模型超时。
+        const message = String((error && error.message) || error).slice(0, 300);
+        METRICS.officialFails += 1;
+        METRICS.lastOfficialError = message;
+        METRICS.lastOfficialErrorAt = Date.now();
+        // 只有旧签名链的失败才熔断：旧链被上游关闭是常态，用它拉闸会把唯一可用的
+        // SDK 通道一起封死（实测熔断期间 /api/tc 转码线路全线 502 → manifestLoadError）。
+        // SDK 失败带 sdkChannel 标记，属瞬态，靠重试与短失败缓存恢复，不进熔断统计。
+        if (isUpstreamRejection(message) && !(error && error.sdkChannel))
+          reportReject(BREAKERS.official, message);
+        else releaseProbe(BREAKERS.official);
       }
     }
     const waitCompat = acquire(BREAKERS.compat);
@@ -817,8 +820,9 @@ export const provider = {
   // 预算从 6s 提到 10s：官方 SDK 通道是子进程冷启动（实测 1.5–3.6s/次），
   // 且遇到上游会话限流会自己重试一次 —— 6s 窗口会把那次重试直接掐断。
   async quality(id, timeoutMs = 10000) {
-    const wait = acquire(BREAKERS.official);
-    if (wait) return { tiers: [], expire: 0, error: `上游限流，${wait} 秒后重试` };
+    // 熔断只约束旧签名链：官方通道唯一还能用的路径是 SDK，不能被熔断挡住。
+    // 这里照常 acquire 拿到「旧链是否该跳过」，但不因它直接返回空档位。
+    const legacySkip = acquire(BREAKERS.official) > 0;
     const deadline = Date.now() + 15000;
     let lastError = null;
     try {
@@ -829,7 +833,11 @@ export const provider = {
             ? Math.max(1000, Math.min(timeoutMs, left))
             : Math.max(1000, Math.min(3000, left));
         try {
-          const info = await withTimeout(official.info(String(id)), budget, "清晰度查询超时");
+          const info = await withTimeout(
+            official.info(String(id), { skipLegacy: legacySkip }),
+            budget,
+            "清晰度查询超时"
+          );
           reportOk(BREAKERS.official);
           return {
             tiers: info.tiers.map((tier) => ({
@@ -854,8 +862,10 @@ export const provider = {
       throw lastError || new Error("清晰度查询失败");
     } catch (error) {
       const message = String((error && error.message) || error);
-      // 与 stream() 同一套判据：被拒绝才熔断，超时/网络抖动只放掉探测。
-      if (isUpstreamRejection(message)) reportReject(BREAKERS.official, message);
+      // 与 stream() 同一套判据：旧签名链被拒绝才熔断；SDK 通道的瞬态失败不熔断
+      // （熔断它等于让唯一可用的通道也停摆）。
+      if (isUpstreamRejection(message) && !(error && error.sdkChannel))
+        reportReject(BREAKERS.official, message);
       else releaseProbe(BREAKERS.official);
       return { tiers: [], expire: 0, error: message };
     }
@@ -937,9 +947,15 @@ export const provider = {
 // 与「200 空正文」这类身份/风控问题区分开，前者可以立刻重试，后者重试也没用。
 const TRANSIENT_NETWORK = /EAI_AGAIN|ENOTFOUND|ECONNRESET|ECONNABORTED|ETIMEDOUT|EPIPE|socket hang up|TLS|Client network socket|getaddrinfo|网络|超时/i;
 
+// 上游限流窗口里，SDK 取址会回「playback model unavailable」：
+// 会话交换成功但上游不吐 video_model，隔几百毫秒再取一次通常就恢复。
+// 它不是网络故障，但同样属于「值得立刻重试」的瞬态（official 层已重试过一次，
+// 这里再给一次机会：quality 的预算是 10s + 3s，够跑完一次 SDK 冷启动）。
+const TRANSIENT_UPSTREAM_MODEL = /playback model unavailable/i;
+
 function isTransientNetworkError(error) {
   const text = String((error && (error.code ? error.code + " " : "") + ((error && error.message) || error)));
-  return TRANSIENT_NETWORK.test(text);
+  return TRANSIENT_NETWORK.test(text) || TRANSIENT_UPSTREAM_MODEL.test(text);
 }
 
 // ---- 上游熔断（B2）：连续被拒后短时不再打上游（实现在 server/breaker.mjs）----

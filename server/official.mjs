@@ -124,8 +124,13 @@ const MODEL_TIMEOUT = 12000;
 
 // 上游「瞬态」失败的共同特征：SDK 会话交换被限流/风控、空正文、网络抖动。
 // 这类失败隔几百毫秒重试通常就恢复，必须与「确定性失败」分开处理。
+//
+// 「playback model unavailable」是 SDK 通道最常见的瞬态形态：会话交换本身成功，
+// 但上游在限流窗口里不吐 video_model（实测连续解析不同集时约 1/3 概率）。
+// 它的报文里既没有「空响应」也没有「限流」字样，早先漏在这里 → 一次失败就
+// 直接降级成 360P 兼容档，用户看到的是「没有高清档、也播不了」。
 const TRANSIENT_UPSTREAM =
-  /sdk-response-empty|sdk-exchange-refused|sdk-session-status|空响应|限流|风控|冷却中|timeout|ETIMEDOUT|ECONN|EAI_AGAIN|socket hang up/i;
+  /sdk-response-empty|sdk-exchange-refused|sdk-session-status|playback model unavailable|空响应|限流|风控|冷却中|timeout|ETIMEDOUT|ECONN|EAI_AGAIN|socket hang up/i;
 export function isTransientUpstreamError(error) {
   const text = String(
     (error && (error.code ? error.code + " " : "") + ((error && error.message) || error)) || ""
@@ -656,8 +661,28 @@ export function createOfficial({ register, deriveContentKey, devices } = {}) {
           break;
         }
       }
+      // SDK 通道失败后**不再回退旧链**。
+      // 理由：旧链（v5TabFetch / v5Fetch / signedFetch）自 2026-11-20 起被上游关闭，
+      // 一律回 200 空正文 —— 回退只是白等 5×12s，还会让 provider 把「旧链失败」
+      // 当成「官方通道不可用」去拉闸熔断器，把唯一还能用的 SDK 通道一起封死
+      // （实测熔断期间 /api/tc 转码线路全线 502，页面上表现为 manifestLoadError）。
+      // 这里直接抛出 SDK 错误：上层按短失败缓存重试即可（SDK 失败是随机的）。
+      if (lastError) {
+        lastError.sdkChannel = true;
+        remember(key, { time: Date.now(), error: lastError });
+        markError(lastError);
+        throw lastError;
+      }
     }
     if (Date.now() < quietUntil) throw new Error("官方通道冷却中（上次空正文，稍后自动恢复）");
+    // 走到这里说明 SDK 通道不可用（未安装 Python / 被禁用），旧签名链是最后兜底。
+    // 调用方告知旧链已熔断时就不再白等 12s —— 这正是旧链熔断存在的唯一意义。
+    if (options.skipLegacy) {
+      const error = new Error("旧签名链路处于冷却中（官方 SDK 通道不可用），请稍后重试");
+      remember(key, { time: Date.now(), error });
+      markError(error);
+      throw error;
+    }
     // 可重试判据：空正文 / 业务错误码 / 缺条目。网络错误、403/429 直接放弃，别白打上游。
     const retriable = /空响应|错误码|缺少条目|没有 video_model|video_list/;
     if (unsigned) {
@@ -805,14 +830,14 @@ export function createOfficial({ register, deriveContentKey, devices } = {}) {
       cache.clear();
       return size;
     },
-    async info(epId) {
-      const model = await fetchModel(epId);
+    async info(epId, options = {}) {
+      const model = await fetchModel(epId, options);
       const tiers = tiersOf(model);
       return { tiers, expire: Number(model.url_expire) || 0, duration: Number(model.video_duration) || 0 };
     },
     // 返回可直接交给 vendor 的 prepareHeader/remoteRange/decryptPartial 的 stream 对象。
-    async stream(epId, quality = "auto") {
-      const model = await fetchModel(epId);
+    async stream(epId, quality = "auto", options = {}) {
+      const model = await fetchModel(epId, options);
       const tiers = tiersOf(model);
       const tier = pickTier(tiers, quality);
       if (!tier) throw new Error("官方接口没有可用清晰度");

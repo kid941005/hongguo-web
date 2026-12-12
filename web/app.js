@@ -2288,9 +2288,20 @@
             setTimeout(function () { try { hls.startLoad(); } catch (e) {} }, 2000);
             return;
           }
-          if (!state.hevcFallback && autoFallbackOnce()) return;
-          showPlayerError('HLS 流播放失败：' + (data.details || '流错误'));
-          toast('转码线路播放失败：' + (data.details || '流错误'));
+          // 清单加载失败（manifestLoadError）/ 网络错误 = 上游取流或转码任务出问题，
+          // 每一档都要从同一上游取流，降清晰度解决不了 —— 不要再误报「无法解码」，
+          // 更不要白降一档后仍然失败（旧行为：先说「已切换到 480P」，再报清单失败）。
+          var details = String((data && data.details) || '');
+          var decodeIssue = /decode|buffer|media/i.test(details)
+            || (window.Hls && window.Hls.ErrorTypes && data.type === window.Hls.ErrorTypes.MEDIA_ERROR);
+          if (decodeIssue && !state.hevcFallback && autoFallbackOnce()) return;
+          if (!decodeIssue) {
+            showPlayerError('上游暂时不可用（播放清单加载失败），请稍后重试或换数据源');
+            toast('上游暂时不可用，请稍后重试');
+            return;
+          }
+          showPlayerError('HLS 流播放失败：' + (details || '流错误'));
+          toast('转码线路播放失败：' + (details || '流错误'));
           return;
         }
         if (!recovered) {
