@@ -24,6 +24,15 @@ function safeName(value, fallback = "download") {
   return text || fallback;
 }
 
+// 保存目录：相对 DATA_DIR 的子路径（NAS 上的挂载目录），不允许 ../ 逃逸。
+function normalizeSubdir(value) {
+  const raw = String(value == null ? "" : value).replace(/\\/g, "/").trim();
+  if (!raw) return "downloads";
+  const parts = raw.split("/").filter((part) => part && part !== ".");
+  if (!parts.length || parts.some((part) => part === ".." || /[\u0000-\u001f\u007f]/.test(part))) return null;
+  return parts.join("/").slice(0, 120);
+}
+
 function canceledError() {
   const error = new Error("已取消下载");
   error.canceled = true;
@@ -58,8 +67,14 @@ export function createDownloads({
   concurrency = Number(process.env.DOWNLOAD_CONCURRENCY || 1) || 1,
   log = (line) => console.log(line),
 }) {
-  const rootDir = path.join(dataDir, "downloads");
-  const stateFile = path.join(rootDir, "tasks.json");
+  const dataRoot = path.resolve(dataDir);
+  // 任务状态固定放 DATA_DIR/downloads，避免改保存目录后历史任务丢失；实际文件放可配置子目录。
+  const stateDir = path.join(dataRoot, "downloads");
+  const stateFile = path.join(stateDir, "tasks.json");
+  const settingsFile = path.join(stateDir, "settings.json");
+  const defaultSubdir = normalizeSubdir(process.env.DOWNLOAD_DIR || "downloads") || "downloads";
+  let subdir = defaultSubdir;
+  let rootDir = path.join(dataRoot, subdir);
   const tasks = new Map();
   const queue = [];
   let running = 0;
@@ -68,7 +83,37 @@ export function createDownloads({
   let lastSaveAt = 0;
 
   async function ensureRoot() {
+    await fsp.mkdir(stateDir, { recursive: true });
     await fsp.mkdir(rootDir, { recursive: true });
+  }
+
+  function readSettings() {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(settingsFile, "utf8"));
+      const saved = normalizeSubdir(parsed && parsed.subdir);
+      if (saved) subdir = saved;
+    } catch { /* 没有设置文件就用默认目录 */ }
+    rootDir = path.join(dataRoot, subdir);
+  }
+
+  function getSettings() {
+    return { subdir, dir: rootDir, base: dataRoot, defaultSubdir };
+  }
+
+  async function setSettings(body) {
+    await load();
+    const next = normalizeSubdir(body && (body.subdir !== undefined ? body.subdir : body.dir));
+    if (!next) throw fail("BAD_INPUT", "目录名无效：只能是 DATA_DIR 下的相对路径，不能包含 ..");
+    const target = path.join(dataRoot, next);
+    if (target !== dataRoot && !target.startsWith(dataRoot + path.sep)) {
+      throw fail("BAD_INPUT", "目录必须位于数据目录内");
+    }
+    await fsp.mkdir(target, { recursive: true });
+    await fsp.writeFile(settingsFile, JSON.stringify({ subdir: next }, null, 2));
+    subdir = next;
+    rootDir = target;
+    // 新目录立即生效；已有任务仍指向各自的原目录，避免历史文件“消失”。
+    return getSettings();
   }
 
   async function save() {
@@ -168,6 +213,7 @@ export function createDownloads({
   async function load() {
     if (loaded) return;
     loaded = true;
+    readSettings();
     await ensureRoot();
     let raw = "";
     try {
@@ -778,6 +824,8 @@ export function createDownloads({
     remove,
     serveFile,
     active: runningCount,
-    rootDir,
+    getSettings,
+    setSettings,
+    get rootDir() { return rootDir; },
   };
 }

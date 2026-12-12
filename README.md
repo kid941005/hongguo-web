@@ -35,7 +35,7 @@
 | JS 源 | 单文件 spider，独立 worker 线程沙箱；网页内导入 / 自检 / 删除 / 自动更新；多源聚合搜索；播放失败自动换源；直连 / 代理线路一键切换 |
 | 发现 | 首页、分类分页、搜索、推荐（多榜单真实评分合并）、猜你喜欢（协同过滤 + 相似题材 + 热门兜底）、无限滚动 |
 | 播放 | HLS 多码率切档、当前分辨率徽标、0.5×–2× 倍速、全屏、上一集 / 下一集、常显进度、单击暂停 / 双击全屏、失败诊断、替代源 |
-| 下载 | 详情页一键下载到 NAS（服务端后台执行，关页面不中断）；完结剧下载全集，可合并为一个长视频；任务列表看进度、取消、重试、删除、直接播放成品 |
+| 下载 | 详情页一键下载到 NAS（服务端后台执行，关页面不中断）；选集里每集带 ⬇ 角标可单集直下；完结剧下载全集，可合并为一个长视频；保存目录可自定义；任务列表看进度、取消、重试、删除、直接播放成品 |
 | 个人数据 | 账号登录、观看历史 / 续播、收藏、追剧提醒、倍速偏好，SQLite 跨设备同步 |
 | 界面 | 深色 / 浅色 / 跟随设备、响应式、手机端菜单抽屉、PWA、深链 |
 | 运维 | /health、/api/metrics、/api/alerts、缓存清理、下一集预热、访问日志、Webhook 告警、播放通道探针、在线热更新（OTA） |
@@ -356,6 +356,7 @@ gh release upload v0.16.0 dist/hongguo-web-patch-0.16.0.tar.gz dist/update-manif
 
 | 变量 | 默认 | 说明 |
 | --- | --- | --- |
+| DOWNLOAD_DIR | downloads | 默认保存子目录（相对 DATA_DIR）；也可在下载面板里随时改，支持多级如 `短剧/红果` |
 | DOWNLOAD_CONCURRENCY | 1 | 同时下载的任务数；NAS 性能富余可调大 |
 | DOWNLOAD_MAX_EPISODES | 500 | 单个任务最多下载多少集 |
 | FFMPEG_PATH | ffmpeg | 合并长视频与第三方源取流使用的 ffmpeg |
@@ -403,11 +404,11 @@ gh release upload v0.16.0 dist/hongguo-web-patch-0.16.0.tar.gz dist/update-manif
 
 ### 下载到 NAS
 
-- **入口**：详情页标题下的「⬇ 下载」（完结剧显示「下载全集」，连载剧显示「下载」）；「历史」菜单里有「⬇ 下载」可打开任务列表。
+- **入口**：详情页标题下的「⬇ 下载」（完结剧显示「下载全集」，连载剧显示「下载」）；选集里每一集右上角的「⬇」角标可直接下载这一集（沿用上次在弹窗里选的清晰度，默认自动）；「历史」菜单里有「⬇ 下载」可打开任务列表。
 - **范围**：默认下载当前线路的全部集数；也可只下「仅当前集」。下载在服务端后台进行，关闭页面、关电脑都不影响。
 - **清晰度**：内置红果可选自动 / 1080p / 720p / 540p / 480p / 360p / 兼容（H.264）。同一部剧不同分集可能混 HEVC 与 H.266（VVC），VVC 档会自动改下 360P 兼容版，任务里会写明原因。
 - **合并**：勾选「合并为一个长视频」时，全部集下载完成后用 ffmpeg 无损拼接成 `<剧名>.mp4`；分集编码或分辨率不一致时跳过合并并保留每集文件（不会产出坏文件）。
-- **文件位置**：`DATA_DIR/downloads/<剧名>-<任务号>/`，每集 `NNN-<集名>.mp4`。Docker 部署时 `DATA_DIR` 就是挂载出来的 NAS 目录，所以下载直接落在 NAS 上。
+- **文件位置**：`DATA_DIR/<保存目录>/<剧名>-<任务号>/`，每集 `NNN-<集名>.mp4`。默认保存目录是 `downloads`，可在下载任务面板的「保存目录」里改成任意相对子路径（如 `短剧/红果`），实际绝对路径会实时显示；改目录只影响新任务，已有任务仍指向各自原目录。Docker 部署时 `DATA_DIR` 就是挂载出来的 NAS 目录，所以下载直接落在 NAS 上。
 - **任务面板**：显示进度、体积、失败原因与绝对路径；进行中可取消，失败 / 中断可重试，完成后可删除或点「▶ 长视频」直接在网页里播放。
 - **注意**：下载与转码共用 CPU / 带宽，默认一次跑 1 个任务（`DOWNLOAD_CONCURRENCY`）；下载期间自动更新会等待任务结束。
 
@@ -583,6 +584,7 @@ var spider = {
 | DELETE | /api/downloads/:id | 删除任务及其文件 |
 | GET/HEAD | /api/downloads/:id/file | 合并后的长视频（支持 Range） |
 | GET/HEAD | /api/downloads/:id/episodes/:index | 单集文件（支持 Range，index 为任务内序号） |
+| GET/POST | /api/downloads/settings | 读取 / 保存下载目录：`{ subdir: "短剧/红果" }`（相对 DATA_DIR，禁止 `..` 逃逸） |
 
 常见错误码：BAD_INPUT / BAD_JSON / BAD_URL（400）、UNAUTHORIZED / TOKEN_REQUIRED（401）、PROTECTED（403）、NOT_FOUND（404）、USER_EXISTS（409）、CODEC_UNSUPPORTED（415）、RATE_LIMITED（429）、BUSY / UPSTREAM_COOLDOWN / UPSTREAM_EMPTY（503）、TIMEOUT（504），其余上游问题 502。OTA 相关：UPDATE_NOT_CONFIGURED（503）、UPDATE_BUSY / UPDATE_NO_UPDATE（409）、UPDATE_BAD_MANIFEST / UPDATE_BAD_PATCH / UPDATE_DOWNLOAD（502）。凡「过一会儿再来」的码都带 Retry-After。
 
@@ -655,6 +657,7 @@ hongguo-web/
 
 最新发布见 [Releases](https://github.com/kid941005/hongguo-web/releases)。main 对应 `:edge`；正式版本打 v* 标签并同时推 `:版本号` 与 `:latest`。
 
+- **v0.16.1**：下载入口更短 + 自定义 NAS 目录。选集里每集新增「⬇」角标，点一下就把这一集加入下载（不必先开下载弹窗），沿用上次选择的清晰度；下载任务面板新增「保存目录」，可填 `DATA_DIR` 下的相对子路径（支持多级如 `短剧/红果`），实际绝对路径实时显示并持久化到 `DATA_DIR/downloads/settings.json`，也可用 `DOWNLOAD_DIR` 设默认值；改目录只影响新任务，历史任务照旧可播放。目录名拒绝 `..` 越界与空值。selftest 357 assertions。
 - **v0.16.0**：下载到 NAS。详情页新增「⬇ 下载」：服务端后台把整部剧解密 / 取流后落盘到 `DATA_DIR/downloads`（Docker 部署时即 NAS 挂载目录），支持选清晰度、下全集或仅当前集、取消 / 重试 / 删除与直接播放成品；可把多集无损合并为一个长视频。内置红果按档位直解落盘，遇到 H.266(VVC) 分集自动改下 360P 兼容版；第三方 JS 源让 ffmpeg 读本站代理，复用 SSRF 防护与 HLS 重写。合并前用 ffprobe 校验编码 / 分辨率一致，合并后校验时长，异常只保留分集、不产出坏文件。任务状态持久化，重启后未完成任务标为「已中断」可重试；下载期间 OTA 自动更新会等待。selftest 347 assertions。
 - **v0.15.3**：修复「自动连播下一集时丢掉开头几秒」。服务端转码的 HLS 是 EVENT 清单（转码结束前没有 ENDLIST），hls.js 会把它当直播、从末尾前 3 个分片起播；而下一集在临近片尾时已预取并预热出分片，切集便从中间开始。现在对「从 0 起播」的服务端转码流显式设置 `startPosition=0`；续播与切档维持原逻辑，避免深续播时等转码从 0 追进度。实测：预热 16 秒清单后切集，修复前 0.27 秒时已跳到 10.07 秒，修复后从 0 起播（缓冲 0–16.07 秒）；真实自动连播路径同样从 0 起播。
 - **v0.15.2**：修复「OTA 更新失败：EROFS 只读文件系统」。当容器用 `node server/index.mjs` 直接启动（旧 compose 的 `command:` 覆盖、NAS「执行命令」等）时，会绕过 `start.mjs` 准备可写运行层，补丁写入只读的 `/app` 后失败回滚。现在 `index.mjs` 检测到自身是主模块且镜像带出厂基线时自动转交 `start.mjs`，正常物化 `DATA_DIR/runtime` 后再应用补丁。selftest 331 assertions。

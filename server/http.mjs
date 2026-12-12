@@ -474,6 +474,15 @@ export function createServer({ provider, sources, catalog, users = null, monitor
       if (!downloads) throw fail("NOT_FOUND", "下载功能未启用");
       return json(201, await downloads.create(parseJsonBody(await readBody(req))));
     }],
+    // 保存目录设置必须排在 /:id 之前，否则 "settings" 会被当成任务 id。
+    ["GET", /^\/api\/downloads\/settings$/, async ({ json }) => {
+      if (!downloads) throw fail("NOT_FOUND", "下载功能未启用");
+      return json(200, downloads.getSettings());
+    }],
+    ["POST", /^\/api\/downloads\/settings$/, async ({ req, json }) => {
+      if (!downloads) throw fail("NOT_FOUND", "下载功能未启用");
+      return json(200, await downloads.setSettings(parseJsonBody(await readBody(req))));
+    }],
     // 文件路由必须排在 /:id 之前（否则 "file"/"episodes" 会被当成任务 id）。
     ["GET", /^\/api\/downloads\/([A-Za-z0-9_-]{4,40})\/episodes\/(\d+)$/, async ({ req, res, params }) => {
       if (!downloads) throw fail("NOT_FOUND", "下载功能未启用");

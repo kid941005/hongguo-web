@@ -522,6 +522,14 @@
   <div class="modal-box wide">
     <h3>下载任务</h3>
     <p class="hint" id="dlDirHint">文件保存在服务端 data/downloads 目录（Docker 部署时即挂载的 NAS 目录）。任务在后台进行，可关闭页面。</p>
+    <div class="dlsetting">
+      <label class="lbl" for="dlSubdir">保存目录（相对数据目录，可多级，如 短剧/红果）</label>
+      <div class="dlsetting-row">
+        <input id="dlSubdir" class="input" type="text" maxlength="120" placeholder="downloads" autocomplete="off" />
+        <button id="btnDlSaveDir" class="btn ghost mini" type="button">保存</button>
+      </div>
+      <p class="hint" id="dlDirResolved">实际保存到：—</p>
+    </div>
     <div id="dlList" class="histlist"></div>
     <div class="modal-actions">
       <button id="btnDlRefresh" class="btn ghost" type="button">刷新</button>

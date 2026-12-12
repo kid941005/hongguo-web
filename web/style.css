@@ -997,3 +997,21 @@ body{
   .dlacts .btn{flex:1 1 auto;justify-content:center}
   .dlscope .chip{flex:1 1 0}
 }
+
+/* 选集角标：单集下载入口（桌面悬停显现，手机常显淡色） */
+.ep{position:relative}
+.epdl{position:absolute;top:2px;right:3px;font-size:10px;line-height:1;padding:2px 3px;border-radius:5px;
+  color:var(--muted);opacity:0;transition:opacity .15s ease,color .15s ease,background .15s ease;cursor:pointer}
+.ep:hover .epdl{opacity:.9}
+.epdl:hover{color:#fff;background:rgba(255,77,109,.9)}
+.epdl.busy{opacity:1;color:var(--brand)}
+.epdl.done{opacity:.9;color:#66d19e}
+@media(max-width:680px){ .epdl{opacity:.55;font-size:12px;padding:4px 5px;top:0;right:0;border-radius:0 8px 0 8px} }
+
+/* 下载任务面板：保存目录设置 */
+.dlsetting{margin:0 0 14px;padding:12px 14px;border:1px solid var(--line);border-radius:12px;background:var(--panel)}
+.dlsetting .lbl{margin-top:0}
+.dlsetting-row{display:flex;gap:8px;align-items:center;margin:6px 0 4px}
+.dlsetting-row .input{flex:1;min-width:0}
+.dlsetting-row .btn{white-space:nowrap}
+#dlDirResolved{font-variant-numeric:tabular-nums;word-break:break-all}

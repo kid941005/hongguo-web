@@ -767,9 +767,10 @@
     if (!eps.length) { toast('这部剧没有可下载的分集'); return; }
     closeMenus(); closeMobileMenu();
     $('dlTitle').textContent = '下载 · ' + (d.title || '');
-    $('dlHint').textContent = '共 ' + eps.length + ' 集，下载在服务端后台进行，保存到 NAS 挂载的 data/downloads 目录；关闭页面不影响进度。';
+    $('dlHint').textContent = '共 ' + eps.length + ' 集，下载在服务端后台进行，保存到 ' + (dlSettings && dlSettings.dir ? dlSettings.dir : 'NAS 挂载的数据目录') + '；关闭页面不影响进度。';
+    loadDlSettings();
     $('dlQualityWrap').style.display = d.builtin === false ? 'none' : '';
-    $('dlQuality').value = 'auto';
+    $('dlQuality').value = d.builtin === false ? 'auto' : dlQualityChoice();
     $('dlMerge').checked = eps.length >= 2;
     $('dlScopeAll').textContent = (d.finished ? '全集（' : '当前更新（') + eps.length + ' 集）';
     $('dlScopeOne').textContent = '仅当前集（第 ' + (currentEpIndex(eps.length) + 1) + ' 集）';
@@ -788,7 +789,10 @@
     var body = { source: state.viewSource || d.source, id: d.id, mode: 'all' };
     if (dlScope === 'one') { body.mode = 'episodes'; body.episodes = [currentEpIndex(eps.length)]; }
     else body.merge = $('dlMerge').checked && eps.length >= 2;
-    if (d.builtin !== false) body.quality = $('dlQuality').value || 'auto';
+    if (d.builtin !== false) {
+      body.quality = $('dlQuality').value || 'auto';
+      try { localStorage.setItem('hg_dl_quality', body.quality); } catch (e) { /* 忽略隐私模式写入失败 */ }
+    }
     $('btnDlOk').disabled = true;
     $('dlMsg').textContent = '正在创建下载任务…';
     postJson('/api/downloads', body).then(function () {
@@ -802,8 +806,59 @@
     });
   }
 
+  var dlSettings = null;
+
+  function dlQualityChoice() {
+    try { return localStorage.getItem('hg_dl_quality') || 'auto'; } catch (e) { return 'auto'; }
+  }
+
+  function loadDlSettings() {
+    return api('/api/downloads/settings').then(function (st) {
+      if (!st || !st.dir) return st;
+      dlSettings = st;
+      var input = $('dlSubdir');
+      if (input && document.activeElement !== input) input.value = st.subdir || 'downloads';
+      if ($('dlDirResolved')) $('dlDirResolved').textContent = '实际保存到：' + st.dir;
+      if ($('dlDirHint')) $('dlDirHint').textContent = '文件保存在：' + st.dir + '（Docker 部署时即挂载的 NAS 目录）。任务在后台进行，可关闭页面。';
+      return st;
+    }).catch(function () { /* 旧版本没有设置接口时保持静态提示 */ });
+  }
+
+  function saveDlSettings() {
+    var input = $('dlSubdir'); if (!input) return;
+    var subdir = String(input.value || '').trim().replace(/\\/g, '/');
+    if (!subdir) { toast('目录名不能为空'); return; }
+    postJson('/api/downloads/settings', { subdir: subdir }).then(function (st) {
+      toast('保存目录已改为 ' + st.subdir);
+      loadDlSettings();
+      refreshDownloads();
+    }).catch(function (e) {
+      toast('保存失败：' + ((e && e.message) || '目录无效'));
+    });
+  }
+
+  // 选集角标直接下这一集：用上次在弹窗里选过的清晰度，默认自动。
+  function quickDownloadEp(epIdx, node) {
+    if (node && node.classList.contains('busy')) return;
+    var d = state.detail; if (!d) return;
+    var line = (d.lines && d.lines[state.line || 0]) || (d.lines || [])[0];
+    var ep = line && line.episodes && line.episodes[epIdx];
+    if (!ep) return;
+    var body = { source: state.viewSource || d.source, id: d.id, mode: 'episodes', episodes: [epIdx], merge: false };
+    if (d.builtin !== false) body.quality = dlQualityChoice();
+    if (node) node.classList.add('busy');
+    postJson('/api/downloads', body).then(function () {
+      if (node) { node.classList.remove('busy'); node.classList.add('done'); }
+      toast('已加入下载：' + (ep.name || ('第 ' + (epIdx + 1) + ' 集')) + '（可在「⬇ 下载」面板看进度）');
+    }).catch(function (e) {
+      if (node) node.classList.remove('busy');
+      toast('下载失败：' + ((e && e.message) || '请稍后重试'));
+    });
+  }
+
   function openDownloads() {
     closeMenus(); closeMobileMenu();
+    loadDlSettings();
     $('downloadsModal').classList.remove('hidden');
     refreshDownloads();
     if (!dlPoll) dlPoll = setInterval(refreshDownloads, 2000);
@@ -2166,6 +2221,18 @@
       var b = document.createElement('button'); b.className = cls; b.textContent = ep.name || ('第 ' + (i + 1) + ' 集');
       b.title = ep.name || '';
       b.addEventListener('click', function () { playEpisode(lineIdx, i); });
+      // 单集下载入口：少一步（不必先开「下载」弹窗），点角标直接加入下载任务。
+      var dl = document.createElement('span');
+      dl.className = 'epdl';
+      dl.textContent = '⬇';
+      dl.title = '下载本集';
+      dl.setAttribute('role', 'button');
+      dl.addEventListener('click', function (ev) {
+        ev.stopPropagation();
+        ev.preventDefault();
+        quickDownloadEp(i, dl);
+      });
+      b.appendChild(dl);
       box.appendChild(b);
     });
   }
@@ -4600,6 +4667,8 @@
   $('btnDlOk').addEventListener('click', submitDownload);
   $('btnDlCancel').addEventListener('click', closeDownloadModal);
   $('btnDlRefresh').addEventListener('click', refreshDownloads);
+  $('btnDlSaveDir').addEventListener('click', saveDlSettings);
+  $('dlSubdir').addEventListener('keydown', function (ev) { if (ev.key === 'Enter') saveDlSettings(); });
   $('btnDlClose').addEventListener('click', closeDownloads);
   $('btnFavClose').addEventListener('click', closeFavs);
   $('btnFollowClose').addEventListener('click', closeFollows);

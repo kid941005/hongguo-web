@@ -1234,6 +1234,13 @@ section("下载模块接线");
   await rejects(manager.create({ source: "hongguo", id: "empty" }), /没有可下载的分集/, "拒绝没有分集的剧");
   await rejects(manager.create({ source: "hongguo", id: "x", quality: "4k" }), /清晰度参数无效/, "拒绝非法清晰度");
   await rejects(manager.create({ source: "hongguo", id: "x", mode: "episodes", episodes: [9] }), /超出范围/, "拒绝越界分集序号");
+  eq(typeof manager.getSettings, "function", "下载管理器提供目录设置读取");
+  eq(typeof manager.setSettings, "function", "下载管理器提供目录设置保存");
+  eq(manager.getSettings().subdir, "downloads", "默认保存目录为 downloads");
+  await rejects(manager.setSettings({ subdir: "../逃逸" }), /目录名无效/, "拒绝 ../ 逃逸的保存目录");
+  const moved = await manager.setSettings({ subdir: "短剧/红果" });
+  ok(moved.dir.endsWith("短剧") || moved.dir.endsWith("红果"), "自定义多级保存目录生效", moved.dir);
+  eq(manager.getSettings().subdir, "短剧/红果", "保存目录按子路径记录");
   await fsp.rm(tmpDir, { recursive: true, force: true });
 }
 
@@ -1252,6 +1259,10 @@ section("下载模块接线");
   ok(appSource.includes("function openDownloads"), "前端打开下载面板");
   ok(appSource.includes("function renderDownloads"), "前端渲染下载任务");
   ok(appSource.includes("seq !== dlSeq"), "前端下载列表忽略过期轮询响应");
+  ok(appSource.includes("function quickDownloadEp"), "选集聚列表提供单集下载入口");
+  ok(appSource.includes("function saveDlSettings"), "下载面板可保存自定义目录");
+  ok(htmlSource.includes('id="dlSubdir"'), "下载面板包含保存目录输入框");
+  ok(httpSource.includes("api\\/downloads\\/settings"), "HTTP 层提供下载目录设置接口");
 }
 
 section("OTA 运行文件清单");
