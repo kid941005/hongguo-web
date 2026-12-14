@@ -74,19 +74,51 @@ function pageOf(q) {
   return page;
 }
 
-function requireToken(req, token, url) {
+function tokenMatches(req, token, url) {
   const expected = Buffer.from("Bearer " + token);
   const candidates = [req.headers.authorization || ""];
   // 查询参数鉴权只为「浏览器媒体请求带不了自定义头」这条路径存在：
   // at 是前端自己的参数名，token 仅作老链接兼容（两者都不再被当作上游 token 转发）。
   const queryToken = url && (url.searchParams.get("at") || url.searchParams.get("token"));
   if (queryToken) candidates.push("Bearer " + queryToken);
-  const ok = candidates.some((value) => {
+  // 定长比较，避免按响应时间猜口令。
+  return candidates.some((value) => {
     const actual = Buffer.from(value);
     return actual.length === expected.length && timingSafeEqual(actual, expected);
   });
-  // 用独立业务码：前端据此弹「访问口令」输入框（PWA 无地址栏，只能靠界面填）。
-  if (!ok) throw fail("TOKEN_REQUIRED", "服务访问口令不正确");
+}
+
+// 设了 TOKEN 时，未带口令的浏览器请求连页面本身都不给：否则陌生人能拿到界面外壳，
+// 只是数据接口报 401。这里直接回一张极简登录页（不加载 app.js，不暴露任何影剧数据），
+// 提交后以 ?at=<口令> 回到首页，前端读入口令并写进 localStorage。
+function sendLoginPage(req, res, url) {
+  const wrong = url && (url.searchParams.get("at") || url.searchParams.get("token"));
+  const body =
+    '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">' +
+    '<meta name="viewport" content="width=device-width,initial-scale=1">' +
+    '<title>需要访问口令</title><style>' +
+    'html,body{height:100%;margin:0}body{display:flex;align-items:center;justify-content:center;' +
+    'background:#0f1115;color:#e8eaed;font:15px/1.6 system-ui,-apple-system,"Segoe UI",sans-serif}' +
+    'main{width:min(92vw,340px);background:#1a1d23;border:1px solid #2c313a;border-radius:14px;padding:22px}' +
+    'h1{margin:0 0 6px;font-size:17px}p{margin:0 0 16px;color:#9aa0a6;font-size:13px}' +
+    'input{width:100%;box-sizing:border-box;padding:10px 12px;border-radius:9px;border:1px solid #3a4049;' +
+    'background:#12151a;color:#e8eaed;font-size:15px}button{margin-top:12px;width:100%;padding:10px;border:0;' +
+    'border-radius:9px;background:#4f8cff;color:#fff;font-size:15px;cursor:pointer}' +
+    '.err{color:#ff8a80;font-size:13px;margin:10px 0 0}</style></head><body><main>' +
+    '<h1>需要访问口令</h1><p>这个站点启用了访问口令，输入后即可进入。</p>' +
+    '<form method="get" action="/"><input name="at" type="password" autocomplete="current-password" ' +
+    'autofocus placeholder="访问口令" aria-label="访问口令"><button type="submit">进入</button></form>' +
+    (wrong ? '<p class="err">口令不正确，请重试。</p>' : "") +
+    '</main></body></html>';
+  const buf = Buffer.from(body);
+  res.writeHead(401, {
+    "Content-Type": "text/html; charset=utf-8",
+    "Content-Length": buf.length,
+    "Cache-Control": "no-store",
+  });
+  if (req.method === "HEAD") { res.end(); return undefined; }
+  res.end(buf);
+  return undefined;
 }
 
 // 未设 TOKEN 的部署（本机自用最常见）不能让管理接口裸奔到公网：
@@ -595,7 +627,17 @@ export function createServer({ provider, sources, catalog, users = null, monitor
     const json = (status, value) => sendJson(res, status, value);
     const ctx = { req, res, url, q: url.searchParams, json, params: [] };
 
-    if (token && url.pathname.startsWith("/api/")) requireToken(req, token, url);
+    // 口令保护整站：数据接口与页面/静态资源一视同仁，只有 /health（容器健康检查）放行。
+    // 未带口令的 GET 给一张登录页，而不是让陌生人拿到界面外壳再一路 401。
+    // TOKEN_REQUIRED 是独立业务码：前端据此弹「访问口令」输入框（PWA 无地址栏，只能靠界面填）。
+    if (token && url.pathname !== "/health" && !tokenMatches(req, token, url)) {
+      // 已经出示口令但不对：按 IP 限流，避免登录页被拿来暴力猜口令；没出示过的正常放行去拿登录页。
+      if (url.searchParams.get("at") || url.searchParams.get("token") || req.headers.authorization) rateLimit(req);
+      if (url.pathname.startsWith("/api/") || !["GET", "HEAD"].includes(req.method)) {
+        throw fail("TOKEN_REQUIRED", "服务访问口令不正确");
+      }
+      return sendLoginPage(req, res, url);
+    }
 
     // 没有口令时，管理写接口与 /api/metrics 只对内网开放（见 ADMIN_WRITE 注释）。
     // 反代部署下 remoteAddress 恒为代理私网地址，不能据此判内网：未声明信任代理却带

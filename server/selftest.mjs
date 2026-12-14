@@ -38,6 +38,7 @@ import { createLogThrottle } from "./log-throttle.mjs";
 import { createUpstreamGuard, isRejectStatus, upstreamCooldown } from "./upstream-guard.mjs";
 import { createEpisodeCache } from "./episode-cache.mjs";
 import { createDownloads } from "./downloads.mjs";
+import { createServer } from "./http.mjs";
 import {
   buildTarGz,
   compareVersions,
@@ -1347,6 +1348,176 @@ section("下载模块接线");
   ok(appSource.includes("function saveDlSettings"), "下载面板可保存自定义目录");
   ok(htmlSource.includes('id="dlSubdir"'), "下载面板包含保存目录输入框");
   ok(httpSource.includes("api\\/downloads\\/settings"), "HTTP 层提供下载目录设置接口");
+}
+
+section("下载目录与追加分集（issue #20）");
+
+{
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "hg-dl20-"));
+  const eps = [0, 1, 2].map((i) => ({ id: String(i + 1), name: "第 " + (i + 1) + " 集" }));
+  const fakeCatalog = {
+    detail: async (source, id) => ({ source, id, title: "测试剧", builtin: true, lines: [{ flag: "hg", episodes: eps }], episodes: eps }),
+  };
+  // 取流先挂住（模拟「正在下载」），测试里再统一失败，避免未处置的 Promise 打断进程。
+  const pendingStreams = [];
+  const failing = { on: false };
+  const fakeProvider = {
+    stream: () => (failing.on ? Promise.reject(new Error("测试主动失败")) : new Promise((_, reject) => { pendingStreams.push(reject); })),
+  };
+  const failAll = () => {
+    failing.on = true;
+    while (pendingStreams.length) pendingStreams.shift()(new Error("测试主动失败"));
+  };
+  const manager = createDownloads({
+    catalog: fakeCatalog,
+    provider: fakeProvider,
+    dataDir: tmpDir,
+    ffmpeg: "ffmpeg",
+    selfBase: "http://127.0.0.1:1",
+    concurrency: 2,
+  });
+  if (manager.ready && manager.ready.catch) await manager.ready.catch(() => {});
+  const settled = async (ms) => {
+    const end = Date.now() + ms;
+    while (Date.now() < end) {
+      const busy = manager.list().tasks.some((task) => task.status === "running" || task.status === "queued" || task.status === "merging");
+      if (!busy) return true;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    return false;
+  };
+  const first = await manager.create({ source: "hongguo", id: "a", mode: "episodes", episodes: [1] });
+  ok(!/-[0-9a-f]{6}$/.test(path.basename(first.dir)), "下载目录默认不带随机后缀", first.dir);
+  const appended = await manager.create({ source: "hongguo", id: "a", mode: "episodes", episodes: [2] });
+  eq(appended.id, first.id, "同剧下载中追加分集复用同一个任务");
+  eq(appended.episodes.length, 2, "追加后任务包含两集");
+  eq(appended.episodes.map((ep) => ep.name).join(","), "第 2 集,第 3 集", "追加的分集按序号排列");
+  failAll();
+  ok(await settled(3000), "取流失败后任务结束");
+  const again = await manager.create({ source: "hongguo", id: "a", mode: "episodes", episodes: [0] });
+  eq(again.dir, first.dir, "同剧后续任务写回同一目录（不再出现多个后缀目录）");
+  ok(again.id !== first.id, "上一任务结束后新建的任务是独立任务");
+  const other = await manager.create({ source: "hongguo", id: "b", mode: "episodes", episodes: [0] });
+  ok(other.dir !== first.dir, "同名不同剧不共用目录", other.dir);
+  ok(/-2$/.test(path.basename(other.dir)), "同名不同剧目录追加 -2", other.dir);
+  ok(await settled(3000), "第二批任务结束");
+  const keep = path.join(first.dir, "keep.txt");
+  await fsp.writeFile(keep, "x").catch(() => {});
+  await manager.remove(first.id).catch(() => {});
+  ok(fs.existsSync(keep), "删除旧任务不删除同目录下新任务的文件");
+  await manager.remove(again.id).catch(() => {});
+  ok(!fs.existsSync(first.dir), "目录无其它任务引用时才真正删除");
+  await manager.remove(other.id).catch(() => {});
+  await fsp.rm(tmpDir, { recursive: true, force: true });
+}
+
+{
+  const dlSource = fs.readFileSync(new URL("./downloads.mjs", import.meta.url), "utf8");
+  ok(dlSource.includes("DOWNLOAD_FOLDER_SUFFIX"), "目录后缀可由 DOWNLOAD_FOLDER_SUFFIX 关闭");
+}
+
+section("访问口令保护整站（issue #19）");
+
+{
+  // 设了 TOKEN 的部署：陌生人连界面外壳都不该拿到，只回一张登录页；/health 例外供容器健康检查。
+  const gateServer = createServer({
+    provider: { metrics: () => ({}) },
+    sources: { activeId: "builtin", list: () => ({ sources: [{ id: "builtin" }] }) },
+    catalog: {},
+    webDir: path.join(HERE, "..", "web"),
+    token: "s3cret",
+    version: "0.0.0",
+  });
+  await new Promise((resolve) => gateServer.listen(0, "127.0.0.1", resolve));
+  const base = "http://127.0.0.1:" + gateServer.address().port;
+  try {
+    const page = await fetch(base + "/");
+    const pageHtml = await page.text();
+    eq(page.status, 401, "未带口令打开首页返回 401");
+    ok(pageHtml.includes("需要访问口令") && !pageHtml.includes("app.js"), "未带口令只给登录页，不加载应用外壳");
+    const okPage = await fetch(base + "/?at=s3cret");
+    await okPage.text();
+    eq(okPage.status, 200, "带正确口令（?at=）可打开首页");
+    const badPage = await fetch(base + "/?at=wrong");
+    const badHtml = await badPage.text();
+    eq(badPage.status, 401, "口令错误时仍是 401");
+    ok(badHtml.includes("口令不正确"), "口令错误时登录页给出提示");
+    const asset = await fetch(base + "/style.css");
+    await asset.text();
+    eq(asset.status, 401, "静态资源同样受口令保护");
+    const apiRes = await fetch(base + "/api/metrics");
+    const apiBody = await apiRes.json();
+    eq(apiRes.status, 401, "数据接口未带口令返回 401");
+    eq(apiBody.code, "TOKEN_REQUIRED", "数据接口回 TOKEN_REQUIRED 让前端弹口令框");
+    const health = await fetch(base + "/health");
+    await health.text();
+    eq(health.status, 200, "/health 不受口令限制，容器健康检查仍可用");
+    const headerPage = await fetch(base + "/", { headers: { authorization: "Bearer s3cret" } });
+    await headerPage.text();
+    eq(headerPage.status, 200, "带 Authorization 头同样通过整站口令");
+  } finally {
+    await new Promise((resolve) => gateServer.close(resolve));
+  }
+}
+
+section("手机倍速与起播档位（issue #21）");
+
+{
+  const appSource = fs.readFileSync(path.join(HERE, "..", "web", "app.js"), "utf8");
+  // 只截取「档位判定 + 起播选择」这段纯函数，用桩环境跑，验证没有 MSE 时不会默认起播转码清单。
+  const from = appSource.indexOf("  function hlsJsUsable() {");
+  const to = appSource.indexOf("  // 当前剧的键（源|剧 id）", from);
+  ok(from > 0 && to > from, "app.js 能找到档位判定与起播选择代码段");
+  const slice = appSource.slice(from, to);
+  ok(slice.includes("function startPlayableOption"), "代码段包含 startPlayableOption");
+  ok(slice.includes("function directPlayableOption"), "代码段包含 directPlayableOption");
+  const build = (win) => {
+    const state = { qualityOptions: [], hevcCap: false, hlsMode: false, hlsLive: false, qualityKey: "auto", rate: 1 };
+    const optionByKey = (key) => state.qualityOptions.find((o) => o.key === key) || null;
+    const factory = new Function("state", "window", "hevcSupported", "optionByKey", slice + "\n return { qualityGate, defaultPlayableOption, directPlayableOption, startPlayableOption, hlsJsUsable, liveRateLimited };");
+    return Object.assign({ state, optionByKey }, factory(state, win, () => false, optionByKey));
+  };
+  const tier = (key, height, extra) => Object.assign({ key, label: key, height, codec: "h264", url: "/u/" + key, transcode: false, hls: false }, extra || {});
+
+  // iPhone Safari：没有 MSE，官方档位全是服务端转码清单，只有 360P 兼容是直连。
+  const ios = build({});
+  ios.state.qualityOptions = [
+    tier("auto", 1080, { hls: true, transcode: true, codec: "hevc" }),
+    tier("1080", 1080, { hls: true, transcode: true, codec: "hevc" }),
+    tier("720", 720, { hls: true, transcode: true, codec: "vvc" }),
+    tier("compat", 360),
+  ];
+  eq(ios.hlsJsUsable(), false, "没有 MSE 时判定 hls.js 不可用");
+  eq(ios.defaultPlayableOption().key, "auto", "默认档位仍是「自动（最高）」");
+  eq(ios.startPlayableOption().key, "auto", "没有非兼容直连高清档时仍按原逻辑起播，不主动降到 360P");
+  ios.state.hlsMode = true;
+  ios.state.hlsLive = true;
+  ios.state.qualityKey = "compat";
+  eq(ios.liveRateLimited(), false, "当前档为直连时不提示倍速失效");
+  ios.state.qualityKey = "auto";
+  eq(ios.liveRateLimited(), true, "原生播转码清单时提示倍速可能不生效");
+
+  // 有直连高清档时取最高直连档，而不是一律退到 360P。
+  const iosHd = build({});
+  iosHd.state.qualityOptions = [
+    tier("auto", 1080, { hls: true, transcode: true, codec: "vvc" }),
+    tier("1080", 1080),
+    tier("720", 720),
+  ];
+  eq(iosHd.startPlayableOption().key, "1080", "有直连高清档时取分辨率最高的直连档");
+
+  // 桌面端 hls.js 可用：维持原逻辑，仍起播「自动（最高）」。
+  const desk = build({ Hls: { isSupported: () => true } });
+  desk.state.qualityOptions = [
+    tier("auto", 1080, { hls: true, transcode: true, codec: "hevc" }),
+    tier("1080", 1080, { hls: true, transcode: true, codec: "hevc" }),
+    tier("compat", 360),
+  ];
+  eq(desk.hlsJsUsable(), true, "桌面端 hls.js 可用");
+  eq(desk.startPlayableOption().key, "auto", "hls.js 可用时仍起播「自动（最高）」");
+  desk.state.hlsMode = true;
+  desk.state.hlsLive = true;
+  eq(desk.liveRateLimited(), false, "hls.js 播转码清单不算倍速失效");
 }
 
 section("OTA 运行文件清单");

@@ -27,9 +27,10 @@ services:
       TZ: "Asia/Shanghai"                  # 时区，日志时间用
 
       # ---------- 访问控制 ----------
-      # 填了口令则所有 /api/* 需带 Authorization: Bearer <TOKEN> 或 ?at=<TOKEN>（?token= 兼容旧链接）；
-      # 浏览器首次打开 http://<host>:8787/?at=<TOKEN> 一次，前端会记住，并自动给媒体/流地址追加 at=。
-      # 留空=不校验，但此时源导入/清缓存等管理接口只接受内网来源。
+      # 口令保护整站：页面与 /api/* 都要口令，未带口令时只返回一张登录页（连界面外壳都拿不到）；
+      # 浏览器首次打开 http://<host>:8787/ 输入一次，或用 ?at=<TOKEN>（?token= 兼容旧链接）打开，前端会记住口令，
+      # 并自动给媒体/流地址追加 at=。公网 / NAS 部署务必设置，例如 TOKEN: "换成你自己的长口令"。
+      # 留空=不校验，任何人打开就能看；此时源导入/清缓存等管理接口仅接受内网来源。
       TOKEN: ""
       # 前面有反向代理/网关时设为 "1"，登录限流才会按真实客户端 IP 计数（默认不采信 X-Forwarded-For）。
       # TRUST_PROXY: "1"
@@ -72,6 +73,13 @@ services:
       HONGGUO_SDK_TIMEOUT_MS: "45000"        # 单集 SDK 取址超时（毫秒）；首次需下载约 5.4MB 官方 SDK 素材到 DATA_DIR/sdk-cache
       # HONGGUO_SDK_CONCURRENCY: "2"         # 同时运行多少个 Python 取址子进程（默认 2，Unicorn 模拟吃 CPU）
       # HONGGUO_CURRENT_APP: "1"           # 1=preload 失败后单集 video_model 兜底（通常 720P）；first=优先单集；0=关闭
+
+      # ---------- 下载 ----------
+      # 下载目录默认「剧名」，同一部剧的所有任务共用一个目录（不再带随机后缀）。
+      # 需要旧版行为（每个任务一个「剧名-随机后缀」目录）时取消下面一行的注释。
+      # DOWNLOAD_FOLDER_SUFFIX: "1"
+      # DOWNLOAD_CONCURRENCY: "1"            # 同时下载的任务数
+      # DOWNLOAD_DIR: "downloads"            # 下载子目录（相对 DATA_DIR），也可在下载面板里改
 
       # ---------- 播放通道监控 ----------
       PLAYBACK_MONITOR: "1"                     # 1=定时探针检测内置红果播放通道（0=关闭，前端不显示通道横幅）

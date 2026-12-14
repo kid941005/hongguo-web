@@ -2303,6 +2303,7 @@
   // ---- 倍速（记住选择；登录后随账号跨设备同步到服务端） ----
   var RATES = [0.5, 0.75, 1, 1.25, 1.5, 2];
   var RATE_KEY = 'hg_rate_v1';
+  var rateSetAt = 0;
   // 未登录用同一 key；登录后按账号隔离成 <key>:u<id>，避免同一浏览器不同账号串味。
   function rateKey() { return state.user ? (RATE_KEY + ':u' + state.user.id) : RATE_KEY; }
   function readLocalRate() {
@@ -2321,6 +2322,7 @@
   function rateLabel(r) { return (r === 1 ? '1.0' : String(r)) + '×'; }
   function applyRate() {
     var v = $('video');
+    rateSetAt = Date.now();
     try { v.playbackRate = state.rate; } catch (e) {}
     syncHlsBuffer();
     var btn = $('btnRate');
@@ -2343,8 +2345,12 @@
   function setRate(r) {
     state.rate = r;
     writeLocalRate(r);
+    // 原生播转码清单时倍速会被播放器忽略（issue #21）：先切到直连兼容线路，倍速才真的生效。
+    var compatSwitched = (r !== 1 && liveRateLimited()) ? switchToCompatForRate() : false;
     applyRate();
-    toast('倍速 ' + rateLabel(r));
+    var note = compatSwitched ? '（已切到 360P 兼容线路以启用倍速）'
+      : (liveRateLimited() ? '（当前清晰度是实时转码流，倍速可能不生效）' : '');
+    toast('倍速 ' + rateLabel(r) + note);
     pushRate(r);
   }
   function cycleRate(dir) {
@@ -2394,6 +2400,35 @@
     state.hevcCap = ok;
     return ok;
   }
+  // hls.js 是否真的可用：iOS Safari 没有 MSE，Hls.isSupported() 恒为 false，
+  // 此时转码清单交给原生 <video> 播——AVPlayer 会把没有 ENDLIST 的清单当直播流，
+  // playbackRate 被直接忽略（表现为手机倍速失效，见 issue #21）。
+  function hlsJsUsable() {
+    try { return !!(window.Hls && window.Hls.isSupported()); } catch (e) { return false; }
+  }
+  // 当前档位是不是「原生播转码清单」：能播但倍速/拖动都不生效，只在提示里说明，不阻断播放。
+  function liveRateLimited() {
+    if (!state.hlsMode || !state.hlsLive) return false;
+    if (hlsJsUsable()) return false;
+    var o = optionByKey(state.qualityKey);
+    return !!(o && o.hls);
+  }
+  // 原生播转码清单时用户改倍速：切到直连兼容线路（H.264 直链），倍速与拖动才生效。
+  function switchToCompatForRate() {
+    var compat = optionByKey('compat');
+    return !!(compat && compat.url && switchNativeQuality(compat));
+  }
+  // iOS 原生播放器起播、全屏进出、seek 之后会把 playbackRate 重置回 1，
+  // 这里在关键事件上补写一次；300ms 内刚写过就跳过，避免和用户正在设的倍速打架。
+  function reassertRate() {
+    var v = $('video');
+    if (!v) return;
+    var want = Number(state.rate) || 1;
+    if (Math.abs((Number(v.playbackRate) || 1) - want) < 0.01) return;
+    if (Date.now() - rateSetAt < 300) return;
+    try { v.playbackRate = want; } catch (e) { return; }
+    syncHlsBuffer();
+  }
 
   // 档位可播性判定：codec 为 vvc/hevc 时可能本机解不了，但服务端 transcode:true 表示
   // 该档位会被转码成 H.264（浏览器能播），此时仍可点。
@@ -2440,6 +2475,25 @@
     var ranked = opts.filter(function (o) { return o.key !== 'compat'; }).sort(cmp);
     if (ranked.length) return ranked[0];
     return opts.filter(function (o) { return o.key === 'compat'; })[0] || opts[0];
+  }
+  // 本机可直连播放的最高档（非 auto/compat、不依赖 hls.js）：手机 Safari 没有 MSE，
+  // 转码清单只能交给原生播放器，倍速与拖动都会失效，所以优先选这类直连档。
+  function directPlayableOption() {
+    var opts = (state.qualityOptions || []).filter(function (o) {
+      return o.url && o.key !== 'auto' && o.key !== 'compat' && !o.hls && o.transcode !== true && !qualityGate(o).dead;
+    });
+    opts.sort(function (a, b) { return (Number(b.height) || 0) - (Number(a.height) || 0); });
+    return opts[0] || null;
+  }
+  // 实际起播档位：默认仍取「自动（最高）」，但浏览器没有 hls.js 时优先直连档，
+  // 避免一开机就是原生播的转码清单（倍速失效）。找不到直连档才回落到 auto。
+  function startPlayableOption() {
+    var best = defaultPlayableOption();
+    if (best && best.hls && !hlsJsUsable()) {
+      var direct = directPlayableOption();
+      if (direct) return direct;
+    }
+    return best;
   }
   // 当前剧的键（源|剧 id）：地址栏 ?quality= 只在同一部剧内沿用，换剧即失效。
   function dramaKey() {
@@ -2516,7 +2570,7 @@
       // 只在「低清兜底档」或「起播时还没有真实档位的自动档」上升级，避免在已能播的高档之间来回切。
       if (state.qualityKey && state.qualityKey !== 'compat' && (state.qualityKey !== 'auto' || hadTiers)) return;
       // 目标档：默认就是最高档（1080P），后台补档也只往上补，不按设备降分辨率。
-      var best = defaultPlayableOption();
+      var best = startPlayableOption();
       if (!best || !best.url || best.key === 'compat') return;
       if (state.failedKeys[best.key]) return;
       // 只在当前是具体档位时才比较高度；auto/compat 兜底态的高度没有参考意义（新档位表已覆盖旧值）。
@@ -3112,7 +3166,7 @@
         // 最高档本机解不出来（HEVC/VVC 且未转码）时，直接起播「本机可播的最高分辨率」；
         // 首选是高清（含服务端转码档），360P 兼容只做最后兜底。默认不因设备降低档位。
         var top = state.qualityOptions[0];
-        var playable = defaultPlayableOption();
+        var playable = startPlayableOption();
         // 目标档不是「自动」那一路流时要换地址：既包括降到较低的高清档，
         // 也包括最高档本身是 VVC——这时「自动」给的是服务端转码清单，必须用它的地址。
         if (playable && playable.url && (playable.key !== 'auto' || playable.hls)) {
@@ -3128,7 +3182,7 @@
     }
     if (state.playKind === 'native' && !state.qualityKey) {
       // 默认就是「自动（最高）」，不按设备降分辨率。
-      var p0 = defaultPlayableOption();
+      var p0 = startPlayableOption();
       if (p0) { state.qualityKey = p0.key; if (p0.url) url = p0.url; state.hevcFallback = p0.key === 'compat'; }
     }
     state.playToken = (state.playToken || 0) + 1;
@@ -3830,6 +3884,14 @@
     // iOS 原生视频全屏没有 fullscreenchange，只能靠这组 webkit 事件同步按钮与 state
     v.addEventListener('webkitbeginfullscreen', function () { state.iosFs = true; syncFullBtn(); });
     v.addEventListener('webkitendfullscreen', function () { state.iosFs = false; syncFullBtn(); });
+    // 手机端倍速（issue #21）：原生播放器在起播、进出全屏、seek 之后会把 playbackRate 重置回 1，
+    // 这几个时机各补写一次；ratechange 也走同一处理，覆盖系统控件改倍速的情况。
+    ['loadedmetadata', 'loadeddata', 'canplay', 'playing', 'seeked'].forEach(function (ev) {
+      v.addEventListener(ev, reassertRate);
+    });
+    v.addEventListener('ratechange', reassertRate);
+    v.addEventListener('webkitbeginfullscreen', reassertRate);
+    document.addEventListener('fullscreenchange', reassertRate);
     v.addEventListener('timeupdate', syncPlayerTimeline);
     v.addEventListener('durationchange', syncPlayerTimeline);
     v.addEventListener('progress', syncPlayerTimeline);

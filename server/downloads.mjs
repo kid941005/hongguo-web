@@ -13,6 +13,9 @@ import { fail } from "./errors.mjs";
 // 第三方 JS 源：让 ffmpeg 读本站代理地址（/api/media 或 /api/hls），复用 SSRF 防护/防盗链/HLS 重写。
 const CHUNK = 4 * 1024 * 1024;
 const MAX_EPISODES = Number(process.env.DOWNLOAD_MAX_EPISODES || 500) || 500;
+// 目录命名：默认一剧一目录、后续任务复用（issue #20）；同名不同剧才追加 -2。
+// 想回到旧版「每个任务一个 剧名-随机后缀 目录」时设 DOWNLOAD_FOLDER_SUFFIX=1。
+const FOLDER_SUFFIX = /^(1|true|yes|on|id|random)$/i.test(String(process.env.DOWNLOAD_FOLDER_SUFFIX || "").trim());
 
 function safeName(value, fallback = "download") {
   const raw = String(value == null ? "" : value)
@@ -81,6 +84,51 @@ export function createDownloads({
   let loaded = false;
   let saveTimer = null;
   let lastSaveAt = 0;
+
+  function seriesKeyOf(source, seriesId) {
+    return String(source) + "|" + String(seriesId);
+  }
+
+  function dirIsTakenByOther(dir, key) {
+    for (const task of tasks.values()) {
+      if (task.dir === dir && seriesKeyOf(task.source, task.seriesId || task.id) !== key) return true;
+    }
+    // 任务状态丢了但文件还在（重装/换容器）时也要避开，别把另一部剧的目录混进来。
+    try {
+      return fs.existsSync(dir) && fs.readdirSync(dir).length > 0;
+    } catch {
+      return false;
+    }
+  }
+
+  // 一部剧固定一个目录：后续单集/全集任务都写回同一目录，不再出现「剧名-abc123」和「剧名-def456」两份。
+  function dirForSeries(source, seriesId, title, id) {
+    const key = seriesKeyOf(source, seriesId);
+    for (const task of tasks.values()) {
+      if (task.dir && seriesKeyOf(task.source, task.seriesId || task.id) === key) return task.dir;
+    }
+    const base = safeName(title, "download");
+    if (FOLDER_SUFFIX) return path.join(rootDir, base + "-" + String(id).slice(-6));
+    let dir = path.join(rootDir, base);
+    let n = 2;
+    while (dirIsTakenByOther(dir, key)) dir = path.join(rootDir, base + "-" + n++);
+    return dir;
+  }
+
+  function episodeEntry(detail, index) {
+    const ep = detail.episodes[index] || {};
+    const label = ep.name || "第 " + (index + 1) + " 集";
+    return {
+      index,
+      epId: String(ep.id),
+      name: label,
+      file: String(index + 1).padStart(3, "0") + "-" + safeName(label, "ep" + (index + 1)) + ".mp4",
+      status: "pending",
+      bytes: 0,
+      total: 0,
+      error: "",
+    };
+  }
 
   async function ensureRoot() {
     await fsp.mkdir(stateDir, { recursive: true });
@@ -469,7 +517,10 @@ export function createDownloads({
   }
 
   async function merge(task) {
-    const done = task.episodes.filter((ep) => ep.status === "done" && ep.file);
+    // 合并顺序必须按分集序号，不能按追加顺序（issue #20 引入追加后可能乱序）。
+    const done = task.episodes
+      .filter((ep) => ep.status === "done" && ep.file)
+      .sort((a, b) => a.index - b.index);
     if (done.length < 2) return;
     // 编码/分辨率不一致绝对不能 concat：ffmpeg 可能返回 0，产出一个只有第一集能播的坏文件。
     if (done.every((ep) => ep.meta && ep.meta.codec)) {
@@ -549,9 +600,11 @@ export function createDownloads({
     task.updatedAt = Date.now();
     await save().catch(() => {});
     try {
-      for (const episode of task.episodes) {
+      // 用「取下一个 pending」而不是 for..of：追加分集时数组会变长并重排，迭代器会漏项。
+      for (;;) {
         if (task.canceled) throw canceledError();
-        if (episode.status === "done") continue;
+        const episode = task.episodes.find((item) => item.status === "pending");
+        if (!episode) break;
         episode.status = "running";
         episode.error = "";
         task.updatedAt = Date.now();
@@ -648,16 +701,33 @@ export function createDownloads({
     } else {
       indexes = detail.episodes.map((_, index) => index);
     }
-    const key = source + "|" + seriesId;
+    const key = seriesKeyOf(source, seriesId);
+    let active = null;
     for (const task of tasks.values()) {
-      if (task.source + "|" + (task.seriesId || task.id) === key && (task.status === "queued" || task.status === "running" || task.status === "merging")) {
-        throw fail("BUSY", "这部剧已有下载任务正在进行");
+      if (seriesKeyOf(task.source, task.seriesId || task.id) !== key) continue;
+      if (task.status === "queued" || task.status === "running") {
+        active = task;
+        break;
       }
+      if (task.status === "merging") throw fail("BUSY", "这部剧正在合并长视频，等合并完成后再说");
+    }
+    // 同一部剧已经在下载时不再拒绝，把新选的分集追加进正在跑的任务（issue #20 第 2 点）。
+    if (active) {
+      const have = new Set(active.episodes.map((ep) => ep.index));
+      const added = indexes.filter((index) => !have.has(index));
+      if (!added.length) return publicTask(active);
+      for (const index of added) active.episodes.push(episodeEntry(detail, index));
+      active.episodes.sort((a, b) => a.index - b.index);
+      active.mode = active.episodes.length >= detail.episodes.length ? "all" : "episodes";
+      active.updatedAt = Date.now();
+      await save().catch(() => {});
+      log(JSON.stringify({ event: "download_append", taskId: active.id, episodes: added.length, title: active.title }));
+      return publicTask(active);
     }
     const merged = body && body.merge !== undefined ? !!body.merge : indexes.length >= 2;
     const now = Date.now();
     const id = "dl-" + now.toString(36) + "-" + crypto.randomBytes(3).toString("hex");
-    const dir = path.join(rootDir, safeName(detail.title, "download") + "-" + id.slice(-6));
+    const dir = dirForSeries(detail.source || source, seriesId, detail.title, id);
     await fsp.mkdir(dir, { recursive: true });
     const line = (detail.lines || [])[0] || {};
     const task = {
@@ -675,20 +745,7 @@ export function createDownloads({
       status: "queued",
       error: "",
       dir,
-      episodes: indexes.map((index) => {
-        const ep = detail.episodes[index];
-        const label = ep.name || "第 " + (index + 1) + " 集";
-        return {
-          index,
-          epId: String(ep.id),
-          name: label,
-          file: String(index + 1).padStart(3, "0") + "-" + safeName(label, "ep" + (index + 1)) + ".mp4",
-          status: "pending",
-          bytes: 0,
-          total: 0,
-          error: "",
-        };
-      }),
+      episodes: indexes.map((index) => episodeEntry(detail, index)),
       merged: { status: "none", file: "", bytes: 0, error: "" },
       createdAt: now,
       updatedAt: now,
@@ -753,7 +810,9 @@ export function createDownloads({
       throw fail("BUSY", "请先取消任务再删除");
     }
     tasks.delete(task.id);
-    await fsp.rm(task.dir, { recursive: true, force: true }).catch(() => {});
+    // 一剧一目录后，还有别的任务指向同一目录时不能删，否则会把它们已下载的文件一起删掉。
+    const shared = Array.from(tasks.values()).some((item) => item.dir === task.dir);
+    if (!shared) await fsp.rm(task.dir, { recursive: true, force: true }).catch(() => {});
     await save().catch(() => {});
     return { ok: true, id: task.id };
   }
