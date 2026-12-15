@@ -74,6 +74,20 @@ function pageOf(q) {
   return page;
 }
 
+// 口令只保护「数据与页面外壳」，界面必需的静态资源要能匿名取到：
+// 浏览器拿 index.html 之后，/style.css、/app.js 这些子请求不带 ?at=（表单提交只给文档加参数），
+// 一旦一律 401，页面就是「无样式 + 卡在加载中」（issue #23）。
+// 只按扩展名放行、且不碰 /api/：index.html 本身仍要口令，外人不带口令照样看不到外壳与数据。
+const PUBLIC_ASSET_EXT = new Set([
+  ".css", ".js", ".mjs", ".map", ".png", ".jpg", ".jpeg", ".webp", ".svg", ".ico", ".woff2", ".webmanifest",
+]);
+
+function isPublicAsset(pathname) {
+  if (pathname.startsWith("/api/")) return false;
+  const ext = /\.([a-z0-9]+)$/i.exec(pathname);
+  return !!ext && PUBLIC_ASSET_EXT.has("." + ext[1].toLowerCase());
+}
+
 function tokenMatches(req, token, url) {
   const expected = Buffer.from("Bearer " + token);
   const candidates = [req.headers.authorization || ""];
@@ -627,10 +641,11 @@ export function createServer({ provider, sources, catalog, users = null, monitor
     const json = (status, value) => sendJson(res, status, value);
     const ctx = { req, res, url, q: url.searchParams, json, params: [] };
 
-    // 口令保护整站：数据接口与页面/静态资源一视同仁，只有 /health（容器健康检查）放行。
+    // 口令保护整站：数据接口与页面外壳都要口令，只有 /health（容器健康检查）和界面必需的
+    // 静态资源（isPublicAsset：css/js/图标/字体/webmanifest）放行。
     // 未带口令的 GET 给一张登录页，而不是让陌生人拿到界面外壳再一路 401。
     // TOKEN_REQUIRED 是独立业务码：前端据此弹「访问口令」输入框（PWA 无地址栏，只能靠界面填）。
-    if (token && url.pathname !== "/health" && !tokenMatches(req, token, url)) {
+    if (token && url.pathname !== "/health" && !isPublicAsset(url.pathname) && !tokenMatches(req, token, url)) {
       // 已经出示口令但不对：按 IP 限流，避免登录页被拿来暴力猜口令；没出示过的正常放行去拿登录页。
       if (url.searchParams.get("at") || url.searchParams.get("token") || req.headers.authorization) rateLimit(req);
       if (url.pathname.startsWith("/api/") || !["GET", "HEAD"].includes(req.method)) {

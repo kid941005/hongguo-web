@@ -97,7 +97,7 @@ curl -s http://localhost:8787/health
 正常返回：
 
 ```json
-{"service":"hongguo-web","ok":true,"version":"0.17.0","active":"hongguo","sources":5,"accounts":true,"tokenRequired":false,"update":{"available":false,"version":""}}
+{"service":"hongguo-web","ok":true,"version":"0.17.1","active":"hongguo","sources":5,"accounts":true,"tokenRequired":false,"update":{"available":false,"version":""}}
 ```
 
 也可以跑仓库自带的冒烟脚本（健康、源列表、首页、猜你喜欢、通道探针）：
@@ -286,7 +286,7 @@ GitHub 未认证 API 按出口 IP 限 60 次/小时，家用宽带 / NAS 常在�
 | 关闭官方 SDK 取址 | `HONGGUO_SDK_PLAYBACK: "0"` |
 | 允许代理内网媒体 | `ALLOW_PRIVATE_MEDIA: "1"`（默认拒绝，防 SSRF） |
 | 改时区 | `TZ: "Asia/Shanghai"` |
-| 固定版本 | 镜像改成 `:0.17.0` |
+| 固定版本 | 镜像改成 `:0.17.1` |
 | 开启在线热更新 | 设置 → 系统设置；补丁源默认取镜像内 `UPDATE_REPO` 指向的 GitHub Releases |
 
 <details>
@@ -629,7 +629,7 @@ hongguo-web/
 
 ## 安全说明
 
-- **公网 / NAS 部署务必设置 TOKEN。** 设置后整站都要口令：未带口令的浏览器只会拿到一张登录页（不加载 app.js，连界面外壳和数据都不给），输入一次口令后写进 localStorage；也可用 `?at=<口令>` 打开一次。口令改错了入口在「账号 → 🔑 口令」，可改可清。
+- **公网 / NAS 部署务必设置 TOKEN。** 设置后整站都要口令：未带口令的浏览器只会拿到一张登录页（不加载 app.js，连界面外壳和数据都不给），输入一次口令后写进 localStorage；也可用 `?at=<口令>` 打开一次。口令改错了入口在「账号 → 🔑 口令」，可改可清。界面必需的静态资源（`style.css`、`app.js`、`vendor/hls.light.min.js`、图标、`manifest.webmanifest`）不受口令限制，只放行这些公开文件，`index.html` 与数据接口仍然要口令。
 - **未设 TOKEN 时**：源导入 / 删除 / 更新 / 自检 / 日志、清缓存、告警检查、/api/metrics 只接受内网来源；「切换当前源」是普通操作，不受此限制。
 - **反代**：只有确认前面是可信代理时才设 `TRUST_PROXY=1`，否则 X-Forwarded-For 可被伪造。
 - **SSRF**：默认禁止代理内网媒体、禁止 JS 源访问内网；确有需要再分别打开 `ALLOW_PRIVATE_MEDIA` / `ALLOW_PRIVATE_FETCH`。
@@ -662,6 +662,7 @@ hongguo-web/
 
 最新发布见 [Releases](https://github.com/kid941005/hongguo-web/releases)。main 对应 `:edge`；正式版本打 v* 标签并同时推 `:版本号` 与 `:latest`。
 
+- **v0.17.1**：修复 v0.17.0 整站口令的回归——升级后页面无样式、一直卡在「加载中」（#23）。登录页提交口令只给文档带上 `?at=`，`style.css` / `app.js` 这些子请求并不带，旧实现一律 401，于是浏览器拿到一张没有样式、脚本也没加载的裸 HTML。现在公开静态资源（`.css`、`.js`、`.mjs`、`.map`、图标、字体、`.webmanifest`）不设口令，且不匹配 `/api/`，`index.html` 与数据接口仍要口令，口令错误提示与 IP 限流不变。selftest 408 assertions。
 - **v0.17.0**：下载目录、手机倍速与访问口令三处修复。#20 同一部剧的下载任务共用目录（按「剧名-剧 id 后缀」命名，重名才加 `-2/-3`），目录不再随任务变动；同剧已有任务在下载时再点其它集会**追加**进该任务（不再提示「该剧集已有视频下载中」），合并仍按集号顺序；需要恢复旧的随机后缀目录可设 `DOWNLOAD_FOLDER_SUFFIX=1`。#21 修复手机端（iOS Safari 无 MSE）倍速失效：服务端转码的 HLS 是 EVENT 清单，原生播放器按直播处理、忽略 `playbackRate`；现在识别这种情形，改倍速时自动切到 360P 兼容直链并提示，起播、全屏、拖动后都会自动补写倍速；能直连高清档时起播优先直连，桌面 hls.js 逻辑不变。#19 `TOKEN` 升级为整站口令：未带口令的页面请求只返回一张极简登录页（不加载前端脚本、不泄露数据），输入一次后以 `?at=` 记住；猜错口令按 IP 限流（10 次/60 秒），`/health` 仍对健康检查放行；未设置 `TOKEN` 时行为不变。selftest 400 assertions。
 - **v0.16.2**：修复「检查更新 / 应用更新」偶发 `下载失败：HTTP 403`。GitHub 未认证 API 按出口 IP 限 60 次/小时，共享出口 IP 很容易被打满，而旧版检查更新只走 api.github.com。现在优先请求 github.com 的 Releases 页面，用 302 Location 取最新 tag 后按约定下载清单与补丁（不消耗 API 配额），API 仅作兜底；两条线路都失败时错误信息会同时给出原因，403/429 会提示配置 Token。实测网页线路解析 1.6 秒、46 个文件补丁下载并校验通过。selftest 365 assertions。
 - **v0.16.1**：下载入口更短 + 自定义 NAS 目录。选集里每集新增「⬇」角标，点一下就把这一集加入下载（不必先开下载弹窗），沿用上次选择的清晰度；下载任务面板新增「保存目录」，可填 `DATA_DIR` 下的相对子路径（支持多级如 `短剧/红果`），实际绝对路径实时显示并持久化到 `DATA_DIR/downloads/settings.json`，也可用 `DOWNLOAD_DIR` 设默认值；改目录只影响新任务，历史任务照旧可播放。目录名拒绝 `..` 越界与空值。selftest 357 assertions。
