@@ -390,6 +390,18 @@ export function createOfficial({ register, deriveContentKey, devices } = {}) {
     return identity;
   }
 
+  // 丢掉当前播放身份：上游对「设备身份」是一次性的 —— 同一份身份再取一次址
+  // 会回 200 空正文。空正文的含义是「这份身份废了」，不是「整个上游限流」，
+  // 所以正确的处置是换一份新身份重试，而不是把整条官方通道冻住。
+  //
+  // 2026-12-17 实测踩过的坑：第 11 集取址遇到一次空正文 → 旧逻辑置 90 秒全局
+  // 冷却 → 这一集和别的集全部 502，用户看到的是「这集卡住/剧坏了」。
+  function invalidatePlayIdentity() {
+    playIdentity = null;
+    playIdentityAt = 0;
+    stats.identityInvalidated = (stats.identityInvalidated || 0) + 1;
+  }
+
   // 非签名兜底路径统一走持久化身份仓库（旧行为，只在 HONGGUO_OFFICIAL_UNSIGNED=1 时用）。
   async function getPlainIdentity(fresh = false) {
     const identity = fresh
@@ -505,8 +517,10 @@ export function createOfficial({ register, deriveContentKey, devices } = {}) {
     if (resp.status !== 200) throw new Error(label + " HTTP " + resp.status);
     if (!text.trim()) {
       stats.empty += 1;
-      quietUntil = Date.now() + EMPTY_COOLDOWN;
-      throw new Error(label + " 空响应（上游限流）");
+      // 空正文 = 这份设备身份废了（上游对身份一次性），不是全局限流。
+      // 换一份新身份重试，不要把整条官方通道冻住 90 秒。
+      invalidatePlayIdentity();
+      throw new Error(label + " 空响应（身份失效，换身份重试）");
     }
     return parsePlayerModel(text, epId);
   }
@@ -558,8 +572,10 @@ export function createOfficial({ register, deriveContentKey, devices } = {}) {
     if (resp.status !== 200) throw new Error("video_tab(v5) HTTP " + resp.status);
     if (!text.trim()) {
       stats.empty += 1;
-      quietUntil = Date.now() + EMPTY_COOLDOWN;
-      throw new Error("video_tab(v5) 空响应（上游限流）");
+      // 空正文 = 这份设备身份废了（上游对身份一次性），不是全局限流。
+      // 换一份新身份重试，不要把整条官方通道冻住 90 秒。
+      invalidatePlayIdentity();
+      throw new Error("video_tab(v5) 空响应（身份失效，换身份重试）");
     }
     return parseTabModel(text, epId);
   }
@@ -797,15 +813,19 @@ export function createOfficial({ register, deriveContentKey, devices } = {}) {
         }
       }
     } else {
-      // 主链路：V5 无正文 GET video_tab → V5 POST 主/备 host → 旧 video_tab → 旧 POST。
+      // 主链路：V5 无正文 GET video_tab → 换身份再来一次 GET → V5 POST 主/备 host → 旧 video_tab → 旧 POST。
       // 2026-11-20 起上游对 V5 POST 与旧 x-argus 链路一律回 200 空正文，GET video_tab 才是可用通道。
       const chain = [
         () => v5TabFetch({ epId: key, options }),
+        // 上游对设备身份是一次性的：同一份身份被拒时，换一份新身份再打一次 GET 能救回。
+        () => v5TabFetch({ epId: key, options: { ...options, freshIdentity: true } }),
         () => v5Fetch({ epId: key, options }),
         () => v5Fetch({ epId: key, alternate: true, options }),
         () => signedFetch({ epId: key, legacy: false, options: { ...options, freshIdentity: true } }),
         () => signedFetch({ epId: key, legacy: true, options: { ...options, freshIdentity: true } }),
       ];
+      // 空正文最多试两发（当前身份 + 一份新身份）：再多打就是自己制造风控。
+      let emptyTries = 0;
       for (let idx = 0; idx < chain.length; idx += 1) {
         try {
           const model = await chain[idx]();
@@ -817,6 +837,13 @@ export function createOfficial({ register, deriveContentKey, devices } = {}) {
           lastError = error;
           const message = String((error && error.message) || error);
           if (/风控|HTTP 403|HTTP 429/.test(message)) break;
+          if (/空响应/.test(message)) {
+            // 空正文 = 这份身份废了，已在 v5TabFetch 里把身份丢掉；
+            // 链子里下一发会用新身份。只再试一次，别连打上游。
+            emptyTries += 1;
+            if (emptyTries >= 2) break;
+            continue;
+          }
           if (!retriable.test(message)) break;
           if (Date.now() < quietUntil) break; // 一进入冷却就停，别继续换身份/接口把惩罚窗拖长
         }
