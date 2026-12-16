@@ -277,3 +277,55 @@ official：ok=13 failed=0 sdkFailed=None
 
 > 顺带一提：排查时一度以为「本地搜索坏了」，其实是自己把参数名写成了 `keyword`；
 > 正确的是 `q`（`GET /api/search?q=…`）。
+
+---
+
+## 八、2026-12-17：上游闸住 SDK 播放 POST，高清档改由旧签名链提供
+
+### 现象
+
+- 官方 SDK 通道取址稳定失败：会话交换（`mssdk.zijieapi.com/sdi/get_token`）**成功**，
+  但随后的播放 POST（`api5-normal-sinfonlineb.fqnovel.com/novel/player/multi_video_model/player/v1`）
+  回 **HTTP 200 + 0 字节**（`sdk-response-empty`）。
+- 排查结论：**不是本地实现问题，也不是协议被封锁** ——
+  - 本地 `phone_sdk_session_v5` / `phone_playback_request_v5` / `phone_account_device` /
+    `phone_sdk_bootstrap_v5` / `phone_sdk_exchange_v5` / `phone_playback_medusa_v5`
+    与上游 `jackotom/hongguo-drama` HEAD **逐字节一致**（`diff --strip-trailing-cr` 差异行数 0）；
+  - 直接跑**上游自己的** `scripts/sdk-playback/resolve_cli.py`（9.9.3）同样回
+    `sdk-response-empty`（阶段 `playback-send`）。
+- 旧签名链 `GET /reading/bookapi/video_tab/multi_video_model/v1/`（`api5-normal-sinfonlineb.fqnovel.com`）
+  **仍然可用**，一次返回 5 档：360p/480p/540p/720p（`bytevc2` = H.266/VVC）+ 1080p（`bytevc1` = HEVC）。
+
+### 结论与落地
+
+1. **取址顺序改为「SDK 试一次 → 立刻回落旧链 → 两条都失败再回头重试 SDK」。**
+   原先 SDK 固定退避 1+3+8s（共 12s），会把 `/api/play` 的 10s 预算整个吃掉，
+   旧链根本没机会跑 → 菜单只剩「360P 兼容」。改后 `/api/play` 延迟 13s → **0.9s**。
+2. **SDK 限流拉 60s 冷却**（`SDK_QUIET_MS`），冷却期内直接走旧链。
+3. **`resolve_cli.py` 改用参考实现的会话模型**：设备身份落盘复用、会话（token+ladon）落盘复用、
+   播放请求支持一次取多集（`mixed_video_id_map`，上限 8 集）。
+   原先「每解析一集就换新设备 + 重新交换一次会话」= 每集一次 `get_token`，正好踩在限流上。
+   **只有会话被上游明确拒绝时才换身份；IP 限流一律不换**（一次限流被放大成持续撞限流是最贵的错误）。
+4. **空正文 = 身份废了，不 = 全局限流。** 上游对设备身份是一次性的：同一份身份再取址回 0 字节。
+   旧逻辑把空正文当成「上游限流」→ 置 90 秒全局冷却 + 熔断 30s → 一次抖动让**所有集** 502
+   （2026-12-17《躲开男女主，专心苟住保平安》第 11 集卡死就是这个）。
+   现在：空正文 → 丢弃当前身份 → 链子里换新身份再打一次 GET video_tab（实测能救回）→ 最多试两发。
+   90 秒全局冷却只保留给真正的风控（403/429）。
+
+### 实测（2026-12-17）
+
+```
+/api/play?id=7708320015652506648（第 11 集）
+  → auto/1080p/720p/540p/480p/360p 全档，0.9s
+/api/stream/<同一集>?q=auto → 200 video/mp4
+/api/tc/<同一集>/1080p/index.m3u8 → 200，init+seg ffprobe = h264 1080x1920 + aac
+浏览器实测：1080×1920、readyState=4、播放中（时长 155s）
+selftest：PASS 241 assertions
+```
+
+### 顺带确认的事实
+
+- 旧链给的模型**没有 `spade_a`**（无 CENC），但编码是 HEVC/VVC → 必须服务端转码成 H.264 才能播
+  （`/api/tc/.../index.m3u8`，ffmpeg 7.1+）。
+- SDK 播放 POST 的目标主机被 `sign_prepared_v5` 限死为 `sinfonlineb`（`sinfonlinea/c` 会抛
+  `unsupported-v5-experiment-route`），所以「换 CDN 节点绕限流」这条路在 SDK 通道上不存在。
