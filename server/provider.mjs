@@ -8,6 +8,7 @@ import { fail } from "./errors.mjs";
 import { createOfficial, dataDir } from "./official.mjs";
 import { createDeviceStore } from "./device.mjs";
 import { withTimeout, isEpisodeId, isTokenEpisodeId } from "./util.mjs";
+import { fetchSeriesWebTokens } from "./webtokens.mjs";
 import {
   acquire,
   breakerSeconds,
@@ -632,6 +633,47 @@ export const provider = {
     return Boolean(webTokenFor(key));
   },
 
+  // 诊断：旧签名链取址（纯 HTTP，不消耗官方 SDK 的会话配额）。
+  // 官方 SDK 通道被上游按 IP 限流时，用它确认是否还有别的出路。
+  async debugLegacyFetch(epId, options) {
+    if (typeof official.debugLegacyFetch !== "function") {
+      throw fail("NOT_IMPLEMENTED", "旧签名链诊断入口不可用");
+    }
+    return official.debugLegacyFetch(epId, options || {});
+  },
+
+  // 官网分集 token 同步：官方 SDK 通道被上游限流时，这是唯一还能播的退路。
+  //
+  // 官网详情页已经 jsvm 加壳，服务端 curl 拿不到路由数据；只有渲染好的页面里
+  // 才有 window._ROUTER_DATA。所以这里借一个开着调试端口的浏览器打开官网详情页
+  // 把 vid_list 读出来，再与 App 通道的数字分集列表按序对齐（官网 SSR 与 App
+  // 分集同序，都是第 1 集起）。对齐后这些集就能走官网 360P 明文线路。
+  async syncWebTokens(seriesId, knownEpisodes) {
+    const id = String(seriesId || "").trim();
+    if (!/^\d{1,30}$/.test(id)) throw fail("BAD_INPUT", "剧 id 无效");
+    const grabbed = await fetchSeriesWebTokens(id);
+    // 分集列表用 App 通道（数字 vid）；官网 SSR 现在拿不到，只能走 App。
+    const episodes = Array.isArray(knownEpisodes) && knownEpisodes.length
+      ? knownEpisodes
+      : await seriesEpisodes(id);
+    if (!Array.isArray(episodes) || !episodes.length) {
+      throw fail("EMPTY", "该剧没有分集列表，无法对齐官网 token");
+    }
+    rememberWebTokens(grabbed.tokens, episodes);
+    const usable = grabbed.tokens.filter((token) => {
+      const index = grabbed.tokens.indexOf(token);
+      const vid = String((episodes[index] || {}).id || "");
+      return Boolean(vid && webTokenFor(vid));
+    });
+    return {
+      seriesId: id,
+      name: grabbed.name || "",
+      tokens: grabbed.tokens.length,
+      aligned: usable.length,
+      episodes: episodes.length,
+    };
+  },
+
   // 详情：官网 SSR 给标题/封面/简介/标签，App 通道给全量分集。
   // 官网 SSR 只暴露 accessible_episode_cnt 集（2026-11 实测 3 集，且分集 id 是
   // v1_ token，官方播放接口不认）；App 通道才有 150 集的数字 vid。两条通道并行取。
@@ -696,6 +738,10 @@ export const provider = {
   // 官方 App 通道优先（真实多档、HEVC + CENC）；失败或显式 compat 时回落官网明文 360P（H.264）。
   async stream(id, { fresh = false, quality = "auto", track = true } = {}) {
     const wanted = String(quality || "auto").toLowerCase();
+    // 官方通道失败的原因要在块外用到（回落线路不存在时给出可诊断的报错），
+    // 所以声明必须在这个 if 块之外 —— 放块内会在块外访问时抛
+    // ReferenceError: officialFailure is not defined，把真实原因盖掉。
+    let officialFailure = null;
     if (fresh) {
       api.streamCache.delete(`${id}|auto`);
       api.videoInfoCache.delete(id);
@@ -708,7 +754,30 @@ export const provider = {
       if (legacySkip) METRICS.officialSkipped += 1;
       try {
         const picked = await official.stream(id, wanted, { skipLegacy: legacySkip });
-        const prepared = await api.prepareHeader(picked.stream);
+        // CDN 节点降级：上游给同一集分配的 CDN 节点是随机的，其中约 1/6 的节点
+        // 签名失效（实测 v5-bd-daily-reading-video 恒回 403，其余节点正常 206）。
+        // 主节点 403 时换备用节点重试一次即可救回 —— 比重新解析模型快一个数量级
+        // （重新解析要 1.5–3.6s 子进程，且上游对该接口有频率限制）。
+        const attempts = [picked.stream];
+        if (picked.stream.backupUrl && picked.stream.backupUrl !== picked.stream.url) {
+          attempts.push({ ...picked.stream, url: picked.stream.backupUrl });
+        }
+        let stream = null;
+        let prepared = null;
+        let lastError = null;
+        for (const candidate of attempts) {
+          try {
+            prepared = await api.prepareHeader(candidate);
+            stream = candidate;
+            break;
+          } catch (error) {
+            lastError = error;
+            // 只有 CDN 取流被拒才降级；CENC 格式不支持是确定结论，换节点也一样。
+            if (error && error.code === "CENC_UNSUPPORTED") break;
+            if (!isCdnRejected(error)) break;
+          }
+        }
+        if (!stream) throw lastError || new Error("官方通道取流失败");
         reportOk(BREAKERS.official);
         return {
           total: prepared.total,
@@ -717,9 +786,9 @@ export const provider = {
           codec: picked.tier.codec,
           chunk: async (start, end) =>
             api.decryptPartial(
-              (await api.remoteRange(picked.stream, start, end)).data,
+              (await api.remoteRange(stream, start, end)).data,
               start,
-              picked.stream.key,
+              stream.key,
               prepared
             ),
         };
@@ -736,6 +805,7 @@ export const provider = {
         METRICS.officialFails += 1;
         METRICS.lastOfficialError = message;
         METRICS.lastOfficialErrorAt = Date.now();
+        officialFailure = error;
         // 只有旧签名链的失败才熔断：旧链被上游关闭是常态，用它拉闸会把唯一可用的
         // SDK 通道一起封死（实测熔断期间 /api/tc 转码线路全线 502 → manifestLoadError）。
         // SDK 失败带 sdkChannel 标记，属瞬态，靠重试与短失败缓存恢复，不进熔断统计。
@@ -755,9 +825,15 @@ export const provider = {
     // 不去试它 —— 这些「必然失败」会把 compat 熔断器拉闸，连有 token 的集也一起受害。
     const webEpisodeId = webTokenFor(id) || (isTokenEpisodeId(id) ? String(id) : "");
     if (!webEpisodeId) {
+      // 没有官网回落线路时，错误必须说清楚「官方高清通道为什么失败」——
+      // 之前一律回「该集没有兼容线路」，把真实原因（CDN 403 / SDK 限流 / 熔断）
+      // 藏了起来，用户只会看到一句与实际无关的提示，排查成本极高。
+      const reason = officialFailure
+        ? String((officialFailure && officialFailure.message) || officialFailure).slice(0, 160)
+        : "官方高清通道暂时不可用";
       throw fail(
         "UPSTREAM_ERROR",
-        "该集没有兼容线路（官网未开放该集），官方通道恢复后即可播放；也可换数据源"
+        "官方高清通道不可用：" + reason + "；请稍后重试，或改用其他数据源"
       );
     }
     // 上游 CDN 偶发 DNS/TLS 抖动（getaddrinfo EAI_AGAIN、socket hang up 等），
@@ -956,6 +1032,17 @@ const TRANSIENT_UPSTREAM_MODEL = /playback model unavailable/i;
 function isTransientNetworkError(error) {
   const text = String((error && (error.code ? error.code + " " : "") + ((error && error.message) || error)));
   return TRANSIENT_NETWORK.test(text) || TRANSIENT_UPSTREAM_MODEL.test(text);
+}
+
+// CDN 明确拒绝取流（签名失效 / 节点不可用）：换备用节点重试有意义。
+// 判据只认「上游回了一个 HTTP 状态码」这一类硬拒绝，不含网络抖动
+// （网络抖动是另一个问题，重试同一节点更有意义）。
+function isCdnRejected(error) {
+  if (!error) return false;
+  const status = Number(error.response && error.response.status) || 0;
+  if (status === 403 || status === 404 || status === 410) return true;
+  const text = String((error && error.message) || error);
+  return /status code (403|404|410)|HTTP (403|404|410)|Forbidden/i.test(text);
 }
 
 // ---- 上游熔断（B2）：连续被拒后短时不再打上游（实现在 server/breaker.mjs）----

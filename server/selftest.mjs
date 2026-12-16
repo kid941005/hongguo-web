@@ -10,6 +10,7 @@
 
 import crypto from "node:crypto";
 import fs from "node:fs";
+import { spawnSync } from "node:child_process";
 import zlib from "node:zlib";
 import path from "node:path";
 import { createRequire } from "node:module";
@@ -17,7 +18,7 @@ import { fileURLToPath } from "node:url";
 
 import { provider, vendor, assertCencSupported, buildEpisodes, toEpisodeList } from "./provider.mjs";
 import { isEpisodeId, isTokenEpisodeId, EPISODE_ID_SOURCE } from "./util.mjs";
-import { isTransientUpstreamError } from "./official.mjs";
+import { isTransientUpstreamError, tiersOfModel } from "./official.mjs";
 import { splitPlayUrl, classifyUrl } from "./catalog.mjs";
 import { probeMp4Head } from "./mp4.mjs";
 import {
@@ -267,6 +268,70 @@ ok(
   toEpisodeList([{ vid: "7709153182684826686", index: 7 }])[0].title === "第 7 集",
   "分集名沿用上游 vid_index"
 );
+
+// ------------------------------------ CDN 节点降级（主 URL 403 → 备用 URL）
+
+section("CDN 节点降级（tiersOfModel 保留备用 URL）");
+
+// 上游给同一集分配的 CDN 节点是随机的，实测约 1/6 的节点签名失效（恒 403）。
+// 因此每档必须同时保留 main_url 与 backup_url：主节点 403 时换备用节点重试，
+// 比重新解析模型快一个数量级（重新解析要 1.5–3.6s 子进程且上游有限流）。
+const cdnModel = {
+  video_list: [
+    {
+      main_url: "https://v5-bd-daily-reading-video.qznovelvod.com/main/1080.mp4",
+      backup_url: "https://v95-aw-reading-video-a.qznovelvod.com/backup/1080.mp4",
+      video_meta: { definition: "1080p", vheight: 1080, vwidth: 1920, codec_type: "bytevc1", bitrate: 663988 },
+    },
+    {
+      main_url: "https://v5-ex-reading-video-a.qznovelvod.com/main/720.mp4",
+      backup_url: "https://v95-hzyy-thr-daily-reading-videocdn.qznovelvod.com/backup/720.mp4",
+      video_meta: { definition: "720p", vheight: 720, vwidth: 1280, codec_type: "bytevc1", bitrate: 377725 },
+    },
+  ],
+};
+const cdnTiers = tiersOfModel(cdnModel, () => Buffer.alloc(16));
+eq(cdnTiers.length, 2, "两档都被解析");
+eq(cdnTiers[0].key, "1080p", "档位按高度降序");
+eq(cdnTiers[0].url, "https://v5-bd-daily-reading-video.qznovelvod.com/main/1080.mp4", "主 URL 优先用于取流");
+eq(
+  cdnTiers[0].backupUrl,
+  "https://v95-aw-reading-video-a.qznovelvod.com/backup/1080.mp4",
+  "备用 URL 被保留（主节点 403 时降级用）"
+);
+eq(cdnTiers[0].codec, "hevc", "bytevc1 识别为 hevc");
+eq(cdnTiers[1].backupUrl, "https://v95-hzyy-thr-daily-reading-videocdn.qznovelvod.com/backup/720.mp4", "720P 备用 URL 同样保留");
+
+// 只有 main_url 时，备用位必须为空字符串（不能是 undefined）：
+// provider 侧用 `backupUrl && backupUrl !== url` 判断能否降级，undefined 会让判断失真。
+const cdnMainOnly = tiersOfModel(
+  {
+    video_list: [
+      {
+        main_url: "https://v5-ex-reading-video-a.qznovelvod.com/main/360.mp4",
+        video_meta: { definition: "360p", vheight: 360, vwidth: 640, codec_type: "bytevc1" },
+      },
+    ],
+  },
+  () => Buffer.alloc(16)
+);
+eq(cdnMainOnly[0].backupUrl, "", "无备用地址时 backupUrl 是空字符串");
+eq(cdnMainOnly[0].url, "https://v5-ex-reading-video-a.qznovelvod.com/main/360.mp4", "无备用地址时主 URL 照常使用");
+
+// 只有 backup_url 时（上游偶尔不给 main），也能取到流且不再声称有备用。
+const cdnBackupOnly = tiersOfModel(
+  {
+    video_list: [
+      {
+        backup_url: "https://v95-aw-reading-video-a.qznovelvod.com/backup/540.mp4",
+        video_meta: { definition: "540p", vheight: 540, vwidth: 960, codec_type: "bytevc1" },
+      },
+    ],
+  },
+  () => Buffer.alloc(16)
+);
+eq(cdnBackupOnly[0].url, "https://v95-aw-reading-video-a.qznovelvod.com/backup/540.mp4", "只有备用地址时用备用地址取流");
+eq(cdnBackupOnly[0].backupUrl, "", "只有备用地址时不再重复声明备用");
 
 // -------------------------------------------- CENC 能力守卫（快速失败，防花屏）
 
@@ -674,6 +739,70 @@ reportReject(quiet.breaker, "c");
 eq(quiet.logs.length, 1, "节流窗口内只打一条日志");
 reportReject(quiet.breaker, "d");
 eq(quiet.logs.length, 1, "节流窗口内后续失败不再打印");
+
+// ------------------------------------- SDK 会话持久化（跨平台复用交换会话）
+
+section("SDK 会话持久化（playback_session_store）");
+
+// 上游对 get_token 有频率限制：每次解析都重新 exchange 会撞限（空正文 / -11），
+// 实测约 1/3 概率失败。复用一次交换来的会话后，实测 8/8 全成功且单次从
+// 1.5–3.6s 降到 0.3s。这组断言锁住「会话能存能取、且被设备绑定保护」。
+const pyBin = path.join(HERE, ".venv", "bin", "python");
+const sessionStorePy = path.join(HERE, "sdk-playback", "phone_account", "playback_session_store.py");
+if (fs.existsSync(pyBin) && fs.existsSync(sessionStorePy)) {
+  const sessionScript = `
+import json, os, sys, tempfile
+sys.path.insert(0, ${JSON.stringify(path.join(HERE, "sdk-playback", "phone_account"))})
+import playback_session_store as store
+
+ctx = {'params': {'aid': '8662', 'device_id': '49891485692268', 'iid': '49891485942124', 'cdid': '12345'}}
+other = {'params': {'aid': '8662', 'device_id': '1', 'iid': '2', 'cdid': '3'}}
+out = {}
+with tempfile.TemporaryDirectory() as tmp:
+    out['empty'] = store.load(tmp, ctx) is None
+    store.save(tmp, ctx, 'tok-123', 42)
+    s = store.load(tmp, ctx)
+    out['token'] = s['token']
+    out['ladon'] = s['ladon']
+    # 设备绑定：别的设备不能复用这个会话
+    out['mismatch'] = store.load(tmp, other) is None
+    # 文件权限必须是 0600（会话是凭据级数据）
+    p = os.path.join(tmp, store.SESSION_FILE)
+    out['mode'] = oct(os.stat(p).st_mode & 0o777)
+    # 损坏文件不能被当成有效会话
+    with open(p, 'w') as f:
+        f.write('{not json')
+    out['corrupt'] = store.load(tmp, ctx) is None
+    # 损坏文件被丢弃后，再存一次并显式清除
+    store.save(tmp, ctx, 'tok-456', 7)
+    out['cleared'] = store.clear(tmp)
+    out['gone'] = store.load(tmp, ctx) is None
+print(json.dumps(out))
+`;
+  const sessionOut = await new Promise((resolve) => {
+    const child = spawnSync(pyBin, ["-c", sessionScript], { encoding: "utf8" });
+    resolve(child.stdout ? child.stdout.trim() : "");
+  });
+  let sessionData = null;
+  try {
+    sessionData = JSON.parse(sessionOut);
+  } catch {
+    sessionData = null;
+  }
+  ok(sessionData !== null, "SDK 会话存储单测可运行", sessionOut.slice(0, 200));
+  if (sessionData) {
+    eq(sessionData.empty, true, "没有会话时返回 None（触发一次 exchange）");
+    eq(sessionData.token, "tok-123", "会话 token 可原样取回");
+    eq(sessionData.ladon, 42, "会话 ladon 可原样取回");
+    eq(sessionData.mismatch, true, "会话被设备绑定保护：别的设备取不到");
+    eq(sessionData.mode, "0o600", "会话文件权限是 0600（仅属主可读写）");
+    eq(sessionData.corrupt, true, "损坏的会话文件被丢弃而不是被使用");
+    eq(sessionData.cleared, true, "会话可显式清除");
+    eq(sessionData.gone, true, "清除后确实取不到会话");
+  }
+} else {
+  ok(false, "SDK 会话存储单测可运行", "缺少 venv python 或会话存储模块");
+}
 
 // -------------------------------------------------------------- 错误码映射
 

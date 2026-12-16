@@ -417,6 +417,13 @@ export function createServer({ provider, sources, catalog, users = null, monitor
       if (!id) throw fail("BAD_INPUT", "缺少 id");
       return json(200, await catalog.detail(q.get("source") || undefined, id));
     }],
+    // 官网分集 token 同步：官方 SDK 通道被上游限流时，借本机浏览器读官网页面的
+    // vid_list，把 360P 兼容线路的分集 id 对上（见 provider.syncWebTokens）。
+    ["GET", /^\/api\/web-tokens$/, async ({ json, q }) => {
+      const id = (q.get("seriesId") || "").trim();
+      if (!id) throw fail("BAD_INPUT", "缺少 seriesId");
+      return json(200, await provider.syncWebTokens(id));
+    }],
     ["GET", /^\/api\/play$/, async ({ json, q }) => {
       const id = (q.get("id") || "").trim();
       if (!id) throw fail("BAD_INPUT", "缺少剧集 id");

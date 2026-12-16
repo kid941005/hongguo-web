@@ -14,7 +14,15 @@ import { QUALITIES } from "./stream.mjs";
 import { transcodeAvailable, stageVvcInput, stageHevcInput, stageHevcStream, pumpHevcStream, hevcTranscodeEnabled, dropStage, h264Args } from "./transcode.mjs";
 
 const FFMPEG = process.env.FFMPEG_PATH || "ffmpeg";
-const MAX_CONCURRENT = Math.max(1, Number(process.env.TRANSCODE_MAX_CONCURRENT || 2) || 2);
+// 并发上限按 CPU 核数自适应：官方 5 档全是 HEVC/VVC，浏览器都解不了，
+// **每一档都必须服务端转码**，没有免转码的兜底档位 —— 槽位就是硬瓶颈。
+// 原来固定 2 路（8 核机器只跑 2 路），用户连续切集/降档时槽位立刻打满，
+// 结果是 /api/tc 回 503(BUSY) → 浏览器 manifestLoadError。
+// 每个 ffmpeg 默认吃满多核，这里按「核数的一半、最多 6 路」给并发，
+// 既吃满 CPU 又留出余量给上游取流与 node 本身。
+const CPU_CORES = Math.max(1, Number(process.env.TRANSCODE_CPU_CORES || os.cpus().length) || 1);
+const AUTO_CONCURRENT = Math.max(2, Math.min(6, Math.floor(CPU_CORES / 2)));
+const MAX_CONCURRENT = Math.max(1, Number(process.env.TRANSCODE_MAX_CONCURRENT || AUTO_CONCURRENT) || AUTO_CONCURRENT);
 // 槽位满时先排队等一会儿（默认 8s），而不是立刻 503——同一个人连看/多端同看时
 // 1080P 才不会因为「刚好有 2 个转码在跑」被前端降成 540P。
 const QUEUE_WAIT_MS = Math.max(0, Number(process.env.TRANSCODE_QUEUE_WAIT_MS == null ? 8000 : process.env.TRANSCODE_QUEUE_WAIT_MS) || 0);
@@ -41,6 +49,37 @@ function jobKey(epId, quality) {
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+// 同一集换清晰度时，旧档位的转码还在跑 —— 它占着槽位，但用户已经不看那一档了。
+// 取消它既能立刻腾出槽位，又能省掉一路白烧 CPU 的 ffmpeg。
+// 只取消「还在转」的同集任务：已完成的任务留着，它的分片还能直接复用。
+function cancelSiblingJobs(epId, keepKey) {
+  const target = String(epId);
+  for (const [key, job] of jobs) {
+    if (key === keepKey) continue;
+    if (job.epId !== target) continue;
+    if (job.state !== "preparing" && job.state !== "running") continue;
+    job.cancelled = true;
+    job.error = "已切换到其他清晰度，转码自动取消";
+    try { if (job.child) job.child.kill("SIGKILL"); } catch { /* 进程可能已退出 */ }
+  }
+}
+
+// 槽位满时，驱逐「最久没被访问」的转码中任务，而不是直接回 503。
+// 判据是 lastAccess（最近一次取清单/分片的时间）：用户早就切走的那一路
+// 继续占着槽位毫无价值，腾给它比让新请求失败好得多。
+function evictStaleRunning() {
+  let victim = null;
+  for (const job of jobs.values()) {
+    if (job.state !== "preparing" && job.state !== "running") continue;
+    if (!victim || (job.lastAccess || 0) < (victim.lastAccess || 0)) victim = job;
+  }
+  if (!victim) return false;
+  victim.cancelled = true;
+  victim.error = "长时间无人观看，已让出转码槽位";
+  try { if (victim.child) victim.child.kill("SIGKILL"); } catch { /* 进程可能已退出 */ }
+  return true;
+}
+
 async function createJob({ provider, epId, quality, logger }) {
   const key = jobKey(epId, quality);
   const existing = jobs.get(key);
@@ -52,6 +91,7 @@ async function createJob({ provider, epId, quality, logger }) {
     } else {
       existing.touched = Date.now();
       existing.lastAccess = Date.now();
+      cancelSiblingJobs(epId, key);
       return existing;
     }
   }
@@ -60,15 +100,19 @@ async function createJob({ provider, epId, quality, logger }) {
     while (running >= MAX_CONCURRENT) {
       // 排队期间别的请求可能已经把同一个任务建好了，直接复用，别重复转。
       const again = jobs.get(key);
-      if (again && again.state !== "failed") { again.touched = Date.now(); again.lastAccess = Date.now(); return again; }
+      if (again && again.state !== "failed") { again.touched = Date.now(); again.lastAccess = Date.now(); cancelSiblingJobs(epId, key); return again; }
+      // 槽位满：先试着驱逐一个最久未访问的转码中任务。
+      // 驱逐是异步生效的（ffmpeg 被 kill 后 running 才归零），所以给一点等待时间。
       if (Date.now() >= deadline) {
         const err = fail("BUSY", "同时转码数已达上限（" + MAX_CONCURRENT + "），请稍后重试");
         err.retryAfter = 3;
         throw err;
       }
-      await sleep(150);
+      if (!evictStaleRunning()) await sleep(150);
+      else await sleep(300);
     }
   }
+  cancelSiblingJobs(epId, key);
   const dir = path.join(ROOT, key);
   fs.rmSync(dir, { recursive: true, force: true });
   fs.mkdirSync(dir, { recursive: true });
