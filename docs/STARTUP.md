@@ -75,3 +75,20 @@ cd <仓库根> && node server/selftest.mjs      # 期望 PASS 241 assertions
 - 官网 `hongguoduanju.com` 已 jsvm 加壳，服务端 curl 拿不到 SSR 数据；要取官网分集 token 必须借 CDP 打开页面读 `window._ROUTER_DATA`（见 `server/webtokens.mjs`）。
 - 官方 SDK 播放 POST 目前被上游闸住（回 200 空正文），高清档由**旧签名链 GET video_tab** 提供（见 `docs/app-protocol.md`）。别再花时间重试 SDK。
 - 上游对**设备身份**是一次性的：取址回空正文 = 这份身份废了，换新身份重试即可，**不要**把整条通道冷却掉。
+
+## 黄果（HGhub-Web，8081/8080）当前状态：上游被拦，不是本地故障
+
+2026-12-17 起黄果上游 `huangguoai.com`（182.43.124.7）被 **IDCISP 网关整体拦截**：
+
+- 证书换成**自签名**（subject == issuer，CN=182.43.124.7）→ Python 默认校验直接
+  `CERTIFICATE_VERIFY_FAILED`。本地已在 `web/server.py` 与 `proxy/server.py` 放宽校验（`_UPSTREAM_SSL`）。
+- 所有 `/api/*` 一律 302 到 `https://182.43.124.7?parameter=<令牌>`，最终返回
+  **「国家反诈中心」诈骗风险提示页**（HTML，不是 JSON）；静态 css/js 偶尔还能拿到。
+- 表现：`/api/videos` 返回 503 `UPSTREAM_BLOCKED`（上游返回提示页时）或 502 `UPSTREAM_UNREACHABLE`（超时）。
+
+**这属于上游侧处置，本地改代码拿不到数据。** 启动时看到这两个错误码就是上游还没恢复，
+**不要**再从头排查黄果；要换上游域名改 `web/server.py` / `proxy/server.py` 里的
+`UPSTREAM`（或环境变量 `UPSTREAM`），不要指向搜索出来的同名 SEO 站。
+浏览器访问 `https://huangguoai.com/` 会被 Chrome 的隐私警告页挡住（自签名证书），
+用 CDP 时要先 `Security.setIgnoreCertificateErrors`，否则页面 origin 变成 null、fetch 全废。
+
