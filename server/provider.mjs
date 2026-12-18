@@ -653,10 +653,14 @@ export const provider = {
     if (!/^\d{1,30}$/.test(id)) throw fail("BAD_INPUT", "剧 id 无效");
     const grabbed = await fetchSeriesWebTokens(id);
     // 分集列表用 App 通道（数字 vid）；官网 SSR 现在拿不到，只能走 App。
-    const episodes = Array.isArray(knownEpisodes) && knownEpisodes.length
+    const raw = Array.isArray(knownEpisodes) && knownEpisodes.length
       ? knownEpisodes
       : await seriesEpisodes(id);
-    if (!Array.isArray(episodes) || !episodes.length) {
+    // seriesEpisodes() 返回的是 { ...上游结果, episodes: [...] }，不是数组本身。
+    // 两种形态都要兼容：只认数组会让这里永远抛 EMPTY，官网 token 也就永远
+    // 对不上 —— 官方高清通道一挂，360P 兼容线路也跟着一起没了。
+    const episodes = Array.isArray(raw) ? raw : Array.isArray(raw && raw.episodes) ? raw.episodes : [];
+    if (!episodes.length) {
       throw fail("EMPTY", "该剧没有分集列表，无法对齐官网 token");
     }
     rememberWebTokens(grabbed.tokens, episodes);
