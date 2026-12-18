@@ -6,7 +6,7 @@ import { createStreamHandler, QUALITIES } from "./stream.mjs";
 import { serveTranscodePlaylist, serveTranscodeFile, hlsTranscodeStats } from "./hls-tc.mjs";
 import { transcodeStats, transcodeEncoderConfigured, transcodeEncoderCached } from "./transcode.mjs";
 import { proxyMedia, proxyHls, mediaGuardStats } from "./media.mjs";
-import { createLogThrottle } from "./log-throttle.mjs";
+import { createLogThrottle, createAccessLogKey } from "./log-throttle.mjs";
 import { createEpisodeCache } from "./episode-cache.mjs";
 import { BlockList, isIP } from "node:net";
 
@@ -284,13 +284,6 @@ export function createServer({ provider, sources, catalog, users = null, monitor
   // 访问日志按「方法+路径+状态」节流：播放一集会产生几十条 Range 请求，
   // 全部原样打出来只会淹没真正的错误；窗口内的重复请求汇总成一条带 suppressed 的记录。
   const accessLog = createLogThrottle({ intervalMs: 30 * 1000, logger: (line) => console.log(line) });
-  // 转码/分片请求的路径里带集号与分片号：不归一化的话每个分片都是新 key，节流等于没开。
-  // 只把 /api/tc/<id>/<q>/<file> 收成一条，其它路径（如具体剧集流）保留原样便于定位。
-  function accessLogKey(method, pathname, status) {
-    const tc = /^\/api\/tc\/[^/]+\/([^/]+)\//.exec(pathname);
-    const path = tc ? "/api/tc/:id/" + tc[1] + "/:file" : pathname;
-    return method + "|" + path + "|" + status;
-  }
 
   function currentUser(ctx) {
     const t = ctx.req.headers["x-auth-token"];
@@ -717,6 +710,10 @@ export function createServer({ provider, sources, catalog, users = null, monitor
       return json(200, await updater.restoreFactory(body.confirm));
     }],
   ];
+
+  // 访问日志 key：已知 API 用路由表派生的稳定模板（如 /api/tc/:param1/:param2/:param3），
+  // 未知 /api/* 与静态错误分别聚合，避免随机 pathname 无限造 key；原始 path 仍在日志 entry 中。
+  const accessLogKey = createAccessLogKey(routes);
 
   async function dispatch(req, res) {
     const url = new URL(req.url || "/", "http://localhost");

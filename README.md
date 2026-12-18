@@ -39,7 +39,7 @@
 | 个人数据 | 账号登录、观看历史 / 续播、收藏、追剧提醒、倍速偏好，SQLite 跨设备同步 |
 | 界面 | 深色 / 浅色 / 跟随设备、响应式、手机端菜单抽屉、PWA、深链 |
 | 运维 | /health、/api/metrics、/api/alerts、缓存清理、下一集预热、访问日志、Webhook 告警、播放通道探针、在线热更新（OTA） |
-| 质量 | server/selftest.mjs 离线自测（347 断言），CI 构建镜像前先跑 |
+| 质量 | server/selftest.mjs 离线自测（528 断言）+ P2/P3 专项回归，CI 构建镜像前先跑 |
 
 ## 界面
 
@@ -225,10 +225,10 @@ docker run -d --name hongguo-web -p 8787:8787 -e PORT=8787 -e HOST=0.0.0.0 -e DA
 | --- | --- |
 | 关闭 | 不自动检查，也不自动更新（仍可手动操作） |
 | 仅通知（默认） | 每 `UPDATE_CHECK_INTERVAL_MINUTES` 检查一次，有新版只在设置页提示 |
-| 闲时静默 | 只在 03:00–06:00 窗口内、且无播放/转码时检查并应用 |
+| 闲时静默 | 只在设定的闲时时段内、且无播放/转码时检查并应用 |
 | 实时自动 | 检查到新版即应用（仍需重启进程生效；有播放/转码时等待空闲） |
 
-窗口与间隔可在设置页修改，默认 03:00–06:00、360 分钟。
+窗口与间隔可在设置页修改：时段按整点设置（0–23 点，开始与结束相同表示全天，结束早于开始表示延续到次日），默认 03:00–06:00；检查间隔支持 15–1440 分钟的任意整数，默认 360 分钟。自动应用前会复核活跃播放流与转码任务，有任务时延后而不打断观看。
 
 ### 发布补丁（维护者）
 
@@ -291,7 +291,7 @@ GitHub 未认证 API 按出口 IP 限 60 次/小时；即使走不消耗 API 配
 | 关闭官方 SDK 取址 | `HONGGUO_SDK_PLAYBACK: "0"` |
 | 允许代理内网媒体 | `ALLOW_PRIVATE_MEDIA: "1"`（默认拒绝，防 SSRF） |
 | 改时区 | `TZ: "Asia/Shanghai"` |
-| 固定版本 | 镜像改成 `:0.18.0` |
+| 固定版本 | 镜像改成 `:0.19.0` |
 | 开启在线热更新 | 设置 → 系统设置；补丁源默认取镜像内 `UPDATE_REPO` 指向的 GitHub Releases |
 
 <details>
@@ -440,7 +440,7 @@ GitHub 未认证 API 按出口 IP 限 60 次/小时；即使走不消耗 API 配
 
 ### PWA、快捷键与深链
 
-Chrome / Edge 地址栏会出现「安装」；手机浏览器「添加到主屏幕」后独立窗口运行。Service Worker 需要安全上下文（https:// 或 http://localhost），局域网纯 HTTP 可用但没有离线缓存。PWA 回到前台时会比对服务端版本，发现新版本自动整页刷新。
+Chrome / Edge 地址栏会出现「安装」；手机浏览器「添加到主屏幕」后独立窗口运行。Service Worker 需要安全上下文（https:// 或 http://localhost），局域网纯 HTTP 可用但没有离线缓存。PWA 回到前台时会比对服务端版本，发现新版本只提示，不会强制整页刷新；新 Service Worker 接管后由顶部提示提供「立即刷新 / 稍后」，播放、弹窗、输入聚焦或页面在后台时延后，确认安全后再应用。
 
 | 按键 | 作用 |
 | --- | --- |
@@ -595,7 +595,7 @@ var spider = {
 | POST | /api/downloads/:id/retry | 重试失败 / 中断 / 已取消的任务 |
 | DELETE | /api/downloads/:id | 删除任务及其文件 |
 | GET/HEAD | /api/downloads/:id/file | 合并后的长视频（支持 Range） |
-| GET/HEAD | /api/downloads/:id/episodes/:index | 单集文件（支持 Range，index 为任务内序号） |
+| GET/HEAD | /api/downloads/:id/episodes/:index | 单集文件（支持 Range，index 为该集的稳定原始序号，不是当前任务数组下标） |
 | GET/POST | /api/downloads/settings | 读取 / 保存下载目录：`{ subdir: "短剧/红果" }`（相对 DATA_DIR，禁止 `..` 逃逸） |
 
 常见错误码：BAD_INPUT / BAD_JSON / BAD_URL（400）、UNAUTHORIZED / TOKEN_REQUIRED（401）、PROTECTED（403）、NOT_FOUND（404）、USER_EXISTS（409）、CODEC_UNSUPPORTED（415）、RATE_LIMITED（429）、BUSY / UPSTREAM_COOLDOWN / UPSTREAM_EMPTY（503）、TIMEOUT（504），其余上游问题 502。OTA 相关：UPDATE_NOT_CONFIGURED（503）、UPDATE_BUSY / UPDATE_NO_UPDATE（409）、UPDATE_BAD_MANIFEST / UPDATE_BAD_PATCH / UPDATE_DOWNLOAD（502）。凡「过一会儿再来」的码都带 Retry-After。
@@ -625,7 +625,8 @@ hongguo-web/
 │  ├─ recommend.mjs                 # 推荐 / 猜你喜欢排序
 │  ├─ db.mjs / users.mjs            # SQLite 与用户数据
 │  ├─ http.mjs                      # 路由、鉴权、访问日志
-│  ├─ selftest.mjs                  # 离线自测（503 断言）
+│  ├─ selftest.mjs                  # 离线自测（528 断言）
+│  ├─ tests/                        # P2/P3 专项回归（9 套）
 │  └─ scripts/smoke.mjs             # 发布冒烟
 ├─ scripts/                         # make-update-manifest.mjs / make-factory.mjs（补丁包 / 出厂基线）
 ├─ sources/builtin/                 # qimao / xifan / xingya / niuniu
@@ -672,6 +673,7 @@ hongguo-web/
 
 最新发布见 [Releases](https://github.com/kid941005/hongguo-web/releases)。main 对应 `:edge`；正式版本打 v* 标签并同时推 `:版本号` 与 `:latest`。
 
+- **v0.19.0**：对抗性审计剩余 P2/P3 批次修复。OTA 自动策略严格遵守关闭/闲时窗口，状态轮询只读不联网；应用、就绪与重启闸门可靠落盘并支持写前日志回滚，应用前复核空闲状态，观察窗内崩溃不误清待确认补丁；下载限额按解压后大小计算。JS 源增加并发、超时与响应体额度，安装失败原子回滚并保留旧版。上游错误统一固定文案与安全 errorId，指标不再透传上游原文；官方视频模型严格校验 vid 与结构；Range 缓存上限 16 MiB，CDN 忽略 Range 时只取所需字节并立即断开。访问日志节流为 O(1) 且桶有硬上限；解密缓存按实际清晰度落盘、别名共享与淘汰；下载分集锁、串行保存、损坏任务文件备份恢复、合并前逐集校验与合并后探测，外部单集链接使用稳定原始集号；SDK 队列与转码支持总期限、取消、失败清理和关停回收，HEAD 不触发转码；设备身份原子写、主文件损坏回退备份，轮换成功后才更新节流。前端预取/降级按代次隔离，PWA 更新不打断播放；OTA 设置区分检查/写入/恢复失败，时段与检查间隔可精确编辑。供应链固定 Node 基础镜像 digest、Python 传递依赖哈希与 CI Actions 提交 SHA（apt 系统包仍由基础发行版更新，未独立锁版本）。含离线自测 528 断言与 9 套专项回归。
 - **v0.18.0**：安全与稳定性加固（对抗性审计 P0/P1 全量修复）。OTA 清单强制 Ed25519 验签、公共加速默认关闭；JS 源从线程改为最小权限子进程并隔离宿主内建对象；未设置 TOKEN 时管理写与指标接口一律拒绝，写接口强制 JSON 且校验同源；XFF 只由显式受信代理链解析并限制限流桶数量；媒体代理对 SVG/XML 等活跃内容强制作废为附件并统一 nosniff/严格 CSP；HLS 转码按同 key 原子占位、唯一目录和槽位幂等释放，准备/转码阶段取消与总超时在子进程退出后回收；官方取址按缓存代次隔离，失效/清缓存不再被旧在途结果回填。升级后请在部署中设置 `TOKEN` 才能使用管理功能；反向代理部署需配置 `TRUSTED_PROXIES`。
 - **v0.17.4**：修复 GitHub 官方线路被限流/网络不通时 OTA 无法下载的问题。官方网页与 API 都失败后，「自动优选」不再直接放弃，而是依次尝试内置公共镜像（gh-proxy.com、gh-proxy.org、ghproxy.imciel.com）获取更新清单，再下载补丁并照常校验大小、SHA-256 与文件白名单；也可显式选择「镜像加速」。支持用 `UPDATE_MIRROR_URL` 的 `{url}` 模板优先走自建代理，`UPDATE_PUBLIC_MIRRORS=0` 可关闭内置公共镜像，「GitHub 直连」始终只走官方且不会回退代理。修复自定义模板含 `{asset}` 时资产名被重复拼接的问题；403/429 提示只在 api.github.com 时误报为 GitHub 限流。公共代理不在本项目控制之下，可能替换清单，严格要求官方来源的部署请保持直连；旧镜像不含新更新器，首次需拉取本镜像。selftest 503 assertions。
 - **v0.17.3**：修复 OTA 更新成功后在健康确认窗口内再次重启（NAS 看门狗/编排器拉起、手动重启等）被误判为启动失败、自动回滚到补丁前版本（0.15.0 镜像上即每次都要重新从 0.15.0 更新）的问题。补丁进程监听成功后立即持久化 `readyAt`；观察窗口内再次启动时直接确认上一条补丁生效，不再回滚；只有补丁进程在监听成功前崩溃退出才还原备份。该修复兼容旧镜像的引导层：运行层监听成功后若发现引导仍是不支持 `readyAt` 的旧版，会调用旧版公开的 `markHealthy()` 立即确认生效，并在监听后强制复查一次清除旧版残留的“可更新同一版本”提示，所以从旧镜像经 OTA 升级到本版也能一次修复（无需先重新拉镜像）；重新拉取 v0.17.3 镜像后则由新引导持久化 `readyAt`。同时修正生效/回滚/恢复出厂后更新可用状态未重算：已是最新版本时不再提示可更新，回滚后又能正常检测到新版。selftest 484 assertions。

@@ -193,7 +193,7 @@
         <div class="ota-hero-copy">
           <div class="ota-hero-kicker">LIGHTWEIGHT OTA</div>
           <h1>轻量热更新</h1>
-          <p>只替换变化的 web / server 文件，校验通过后平滑重启；失败自动回滚到更新前版本。</p>
+          <p>只替换变化的 web / server 文件，校验通过后平滑重启；只有新版本启动失败时自动回滚到更新前版本。</p>
         </div>
         <span id="otaStatusBadge" class="ota-badge">读取中</span>
       </div>
@@ -248,17 +248,23 @@
           <button class="ota-choice-item" type="button" data-mode="off" role="radio" aria-checked="false"><b>关闭</b><span>不自动检查，只保留手动按钮</span></button>
         </div>
         <div class="ota-inline">
-          <label for="otaWindow">闲时时段</label>
-          <span id="otaWindow">03:00 – 06:00</span>
+          <label for="otaWindowStart">闲时时段</label>
+          <span class="ota-time-range">
+            <input id="otaWindowStart" class="ota-number-input" type="number" min="0" max="23" step="1" inputmode="numeric" value="3" aria-label="闲时开始整点（0–23 点）">
+            <span class="ota-unit">点</span>
+            <span class="ota-range-sep">至</span>
+            <input id="otaWindowEnd" class="ota-number-input" type="number" min="0" max="23" step="1" inputmode="numeric" value="6" aria-label="闲时结束整点（0–23 点）">
+            <span class="ota-unit">点</span>
+          </span>
+          <span id="otaWindow" class="ota-window-preview">03:00 – 06:00</span>
           <label for="otaInterval">检查间隔</label>
-          <select id="otaInterval" class="select ota-select">
-            <option value="60">每 1 小时</option>
-            <option value="360">每 6 小时</option>
-            <option value="720">每 12 小时</option>
-            <option value="1440">每 24 小时</option>
-          </select>
+          <span class="ota-interval-range">
+            <input id="otaInterval" class="ota-number-input ota-interval-input" type="number" min="15" max="1440" step="1" inputmode="numeric" value="360" aria-label="检查间隔（分钟，15–1440）">
+            <span class="ota-unit">分钟</span>
+          </span>
         </div>
-        <p class="ota-hint">自动应用前会检查活跃播放流与转码任务；有任务时自动延后，不打断观看。</p>
+        <p id="otaIntervalHint" class="ota-hint">每 6 小时 · 支持 15–1440 分钟的任意整数</p>
+        <p class="ota-hint">闲时时段按整点设置（0–23 点）；开始与结束相同表示全天，结束早于开始表示延续到次日。自动应用前会检查活跃播放流与转码任务；有任务时自动延后，不打断观看。</p>
       </section>
 
       <section class="ota-card ota-card-wide">
@@ -538,6 +544,13 @@
   </div>
 </div>
 
+<div id="swUpdateNotice" class="sw-update hidden" role="status" aria-live="polite">
+  <span id="swUpdateText">新版本已准备好，刷新页面后生效；不会打断正在播放的视频。</span>
+  <span class="sw-update-actions">
+    <button id="swUpdateApply" class="btn mini" type="button">立即刷新</button>
+    <button id="swUpdateLater" class="btn mini ghost" type="button">稍后</button>
+  </span>
+</div>
 <div id="toast" class="toast hidden"></div>
 <script src="/vendor/hls.light.min.js"></script>
 <script src="/app.js"></script>

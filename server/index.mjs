@@ -9,7 +9,8 @@ import { createMonitor } from "./monitor.mjs";
 import { createRecommend } from "./recommend.mjs";
 import { openDb } from "./db.mjs";
 import { UserStore } from "./users.mjs";
-import { hlsTranscodeStats } from "./hls-tc.mjs";
+import { hlsTranscodeStats, shutdownHlsTranscode } from "./hls-tc.mjs";
+import { shutdownAllSdkPlayback } from "./sdk-playback.mjs";
 import { getUpdater, initUpdater } from "./updater.mjs";
 import { createDownloads } from "./downloads.mjs";
 
@@ -82,12 +83,11 @@ if (!Number.isInteger(PORT) || PORT < 1 || PORT > 65535) {
   process.exit(1);
 }
 
-// 源导入会把脚本送进 vm 执行：没口令时它只对内网来源开放（见 http.mjs ADMIN_WRITE）。
-// 这里把「当前处于无口令模式」明确写进启动日志，避免部署者以为默认就有访问控制。
+// 未设 TOKEN 时管理写接口一律拒绝（不再凭内网来源放行）；启动日志明确告警，避免误以为默认受保护。
 if (!TOKEN) {
   console.warn(JSON.stringify({
     event: "no_access_token",
-    message: "未设置 TOKEN：管理接口（源导入/清缓存）仅接受内网来源；对外网开放请设置 TOKEN",
+    message: "未设置 TOKEN：所有管理操作（源导入、清缓存、下载、OTA 设置）均被拒绝；请配置 TOKEN 后重试",
   }));
 }
 
@@ -222,11 +222,31 @@ function shutdown(signal) {
   try { updater.stopScheduler(); } catch {}
   try { if (monitor) monitor.stop(); } catch {}
   try { sources.close(); } catch {}
-  server.close(() => {
+  // 先停止接收新连接；已经进入的请求也不能再派生新的转码/SDK 进程。
+  try { server.close(); } catch {}
+  try { server.closeIdleConnections && server.closeIdleConnections(); } catch {}
+  let exited = false;
+  const finish = () => {
+    if (exited) return;
+    exited = true;
     try { db.close(); } catch {}
     process.exit(0);
-  });
-  // 兜底：长连接（正在播放的流）不阻塞退出
-  setTimeout(() => process.exit(0), 5000).unref();
+  };
+  // P2-10：显式关停并等待 FFmpeg/HLS 任务与官方 SDK 子进程全部 close 后才退出。
+  // 两个模块都幂等且拒绝新任务；任何一项失败也要收尾，不能把子进程留在后台继续跑。
+  Promise.allSettled([shutdownHlsTranscode(String(signal || "shutdown")), shutdownAllSdkPlayback(String(signal || "shutdown"))])
+    .then((results) => {
+      for (const result of results) {
+        if (result.status === "rejected") {
+          console.error(JSON.stringify({ event: "shutdown_cleanup_failed", signal, message: String((result.reason && result.reason.message) || result.reason) }));
+        }
+      }
+      finish();
+    });
+  // 兜底：异常文件系统/无法回收的子进程不能无限阻塞；给正常 SIGKILL->close 留 8 秒。
+  setTimeout(() => {
+    if (!exited) console.error(JSON.stringify({ event: "shutdown_timeout", signal }));
+    finish();
+  }, 8000).unref();
 }
 for (const signal of ["SIGTERM", "SIGINT"]) process.on(signal, () => shutdown(signal));

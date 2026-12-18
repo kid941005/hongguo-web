@@ -28,6 +28,8 @@ export function maskDeviceId(value) {
 
 export function createDeviceStore(options = {}) {
   const file = options.file ? String(options.file) : "";
+  const backupFile = file ? file + ".bak" : "";
+  const disk = options.fileOps || fs;
   const register = options.register;
   const logger = typeof options.logger === "function" ? options.logger : (line) => console.log(line);
   if (typeof register !== "function") throw new Error("createDeviceStore 需要 register");
@@ -58,6 +60,8 @@ export function createDeviceStore(options = {}) {
   let currentAt = 0;
   let pending = null;
   let badFileLogged = false;
+  let recoveredLogged = false;
+  let rotating = false;
   let lastRotateAt = 0;
   let lastRotatedFrom = "";
   let envPartialWarned = false;
@@ -74,50 +78,99 @@ export function createDeviceStore(options = {}) {
     return current;
   }
 
-  // 档案文件是「长期身份」，读出来就认，不按时间过期：
-  // 每次 TTL 到期都重新注册等于主动制造设备churn，只会更快撞风控。
-  function readFile() {
-    if (!file) return null;
+  function readStored(target, required) {
     try {
-      const raw = JSON.parse(fs.readFileSync(file, "utf8"));
+      const raw = JSON.parse(disk.readFileSync(target, "utf8"));
       const device_id = validDeviceId(raw && raw.device_id);
       const iid = validDeviceId(raw && raw.iid);
       if (!device_id || !iid) {
-        stats.invalidFile += 1;
-        if (!badFileLogged) {
-          badFileLogged = true;
-          logger(JSON.stringify({ event: "device_file_invalid", file, message: "device_id / iid 不是 10~20 位纯数字" }));
+        if (required) {
+          stats.invalidFile += 1;
+          if (!badFileLogged) {
+            badFileLogged = true;
+            logger(JSON.stringify({ event: "device_file_invalid", file: target, message: "device_id / iid 不是 10~20 位纯数字" }));
+          }
         }
-        return null;
+        return { status: "invalid" };
       }
-      return { device_id, iid, time: Number(raw.time) || 0 };
+      return { status: "ok", value: { device_id, iid, time: Number(raw.time) || 0 } };
     } catch (error) {
-      if (error && error.code !== "ENOENT") {
+      if (error && error.code === "ENOENT") return { status: "missing" };
+      if (required) {
         stats.invalidFile += 1;
         if (!badFileLogged) {
           badFileLogged = true;
-          logger(
-            JSON.stringify({
-              event: "device_file_unreadable",
-              file,
-              message: String((error && error.message) || error),
-            })
-          );
+          logger(JSON.stringify({ event: "device_file_unreadable", file: target, message: String((error && error.message) || error) }));
         }
       }
-      return null;
+      return { status: "invalid" };
+    }
+  }
+
+  // 档案文件是「长期身份」，读出来就认，不按时间过期。
+  // 主文件损坏/半写时回退上一次原子替换留下的备份；两份都存在却都无效时绝不当成
+  // “首次运行”重新注册，否则一次坏盘就会悄悄轮换掉用户的风控身份。
+  function readFile() {
+    if (!file) return null;
+    const primary = readStored(file, true);
+    if (primary.status === "ok") return primary.value;
+    const backup = readStored(backupFile, false);
+    if (backup.status === "ok") {
+      if (!recoveredLogged) {
+        recoveredLogged = true;
+        logger(JSON.stringify({ event: "device_file_recovered", file, message: "主身份文件无效，已回退上次备份" }));
+      }
+      return backup.value;
+    }
+    if (primary.status === "missing" && backup.status === "missing") return null;
+    const error = new Error("设备身份文件损坏且没有可用备份；请修复或移走该文件后重启");
+    error.code = "DEVICE_IDENTITY_CORRUPT";
+    throw error;
+  }
+
+  // 写临时文件 → fsync → 原子替换；替换前把当前有效身份原子保存为 .bak。
+  // 任一步失败都不覆盖旧主文件；返回 false 由 refresh 决定是否继续使用内存身份。
+  function writeAtomic(target, text) {
+    const temp = target + "." + process.pid + "." + Date.now() + "." + Math.random().toString(36).slice(2) + ".tmp";
+    let fd = null;
+    let renamed = false;
+    try {
+      fd = disk.openSync(temp, "wx", 0o600);
+      disk.writeFileSync(fd, text, "utf8");
+      disk.fsyncSync(fd);
+      disk.closeSync(fd);
+      fd = null;
+      disk.renameSync(temp, target);
+      renamed = true;
+      try {
+        const dirFd = disk.openSync(path.dirname(target), "r");
+        try { disk.fsyncSync(dirFd); } finally { disk.closeSync(dirFd); }
+      } catch {} // 个别文件系统/平台不支持目录 fsync，主文件已原子替换。
+      return true;
+    } catch (error) {
+      if (fd !== null) { try { disk.closeSync(fd); } catch {} }
+      if (!renamed) { try { disk.unlinkSync(temp); } catch {} }
+      throw error;
     }
   }
 
   function persist(identity) {
-    if (!file) return;
+    if (!file) return true;
     try {
-      fs.mkdirSync(path.dirname(file), { recursive: true });
-      fs.writeFileSync(file, JSON.stringify(identity, null, 2));
+      disk.mkdirSync(path.dirname(file), { recursive: true });
+      const previous = disk.existsSync(file) ? readStored(file, false) : { status: "missing" };
+      if (previous.status === "ok") {
+        try { writeAtomic(backupFile, JSON.stringify(previous.value, null, 2)); }
+        catch (error) {
+          logger(JSON.stringify({ event: "device_backup_failed", message: String((error && error.message) || error) }));
+        }
+      }
+      writeAtomic(file, JSON.stringify(identity, null, 2));
+      return true;
     } catch (error) {
-      logger(
-        JSON.stringify({ event: "device_persist_failed", message: String((error && error.message) || error) })
-      );
+      stats.lastPersistError = String((error && error.message) || error);
+      logger(JSON.stringify({ event: "device_persist_failed", message: stats.lastPersistError }));
+      return false;
     }
   }
 
@@ -135,9 +188,14 @@ export function createDeviceStore(options = {}) {
     if (pending) return pending;
     pending = (async () => {
       const pair = await registerOnce();
-      const identity = adopt({ ...pair, time: Date.now() }, reason === "rotate" ? "rotated" : "generated");
-      persist(identity);
-      return identity;
+      const identity = { ...pair, time: Date.now() };
+      const saved = persist(identity);
+      if (reason === "rotate" && file && !saved) {
+        const error = new Error("新设备身份未能持久化，已保留旧身份");
+        error.code = "DEVICE_PERSIST_FAILED";
+        throw error;
+      }
+      return adopt(identity, reason === "rotate" ? "rotated" : "generated");
     })().finally(() => {
       pending = null;
     });
@@ -190,6 +248,7 @@ export function createDeviceStore(options = {}) {
       logger(JSON.stringify({ event: "device_rotate_refused", reason: why, message: "env 钉死身份，不轮换" }));
       return { rotated: false, reason: "env" };
     }
+    if (rotating) return { rotated: false, reason: "busy" };
     const now = Date.now();
     const elapsed = now - lastRotateAt;
     if (lastRotateAt && elapsed < rotateIntervalMs) {
@@ -197,11 +256,14 @@ export function createDeviceStore(options = {}) {
       return { rotated: false, reason: "throttled", retryAfter: Math.ceil((rotateIntervalMs - elapsed) / 1000) };
     }
     const from = current ? current.device_id : "";
-    lastRotateAt = now;
-    lastRotatedFrom = from;
-    stats.lastRotateAt = now;
+    rotating = true;
     try {
+      // 时间戳只在注册、落盘、接管全部成功后提交；失败可以立即重试。
       const identity = await refresh("rotate");
+      const at = Date.now();
+      lastRotateAt = at;
+      lastRotatedFrom = from;
+      stats.lastRotateAt = at;
       stats.rotates += 1;
       logger(
         JSON.stringify({
@@ -216,6 +278,8 @@ export function createDeviceStore(options = {}) {
       stats.lastError = String((error && error.message) || error).slice(0, 300);
       logger(JSON.stringify({ event: "device_rotate_failed", reason: why, message: stats.lastError }));
       return { rotated: false, reason: "error", error };
+    } finally {
+      rotating = false;
     }
   }
 

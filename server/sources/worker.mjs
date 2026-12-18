@@ -1,4 +1,5 @@
 import vm from "node:vm";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { htmlShim } from "./shims.js";
 
 let sourceCode = "";
@@ -8,6 +9,23 @@ let activeContext = null;
 let nextFetchId = 1;
 let runtimeReady = false;
 const pendingFetches = new Map();
+// 把宿主 fetch RPC 归属到发起它的源调用，调用结束/超时可以按 callId 回收未完成请求。
+const callStorage = new AsyncLocalStorage();
+
+function makeCallEndedError() {
+  const error = new Error("源调用已结束，取消在途请求");
+  error.code = "SOURCE_LOAD";
+  return error;
+}
+
+function failFetchesForCall(callId, error) {
+  if (callId === undefined || callId === null) return;
+  for (const [id, pending] of Array.from(pendingFetches.entries())) {
+    if (pending.callId !== callId) continue;
+    pendingFetches.delete(id);
+    try { pending.reject(error); } catch {}
+  }
+}
 
 function send(message) {
   try { if (process.connected) process.send(message); } catch {}
@@ -30,9 +48,10 @@ function serializeError(error) {
 
 function rpcFetch(payload) {
   const id = nextFetchId++;
+  const callId = callStorage.getStore();
   return new Promise((resolve, reject) => {
-    pendingFetches.set(id, { resolve, reject });
-    send({ type: "fetch", id, payload });
+    pendingFetches.set(id, { resolve, reject, callId: callId === undefined ? null : callId });
+    send({ type: "fetch", id, payload, callId: callId === undefined ? null : callId });
   });
 }
 
@@ -276,6 +295,11 @@ function createBridge(deps) {
         throw blocked;
       }
       const aborted = code === "TIMEOUT" || (error && (error.name === "AbortError" || error.name === "TimeoutError"));
+      if (!aborted && ["TOO_BIG", "RATE_LIMITED", "BUSY", "UPSTREAM", "SOURCE_LOAD"].includes(code)) {
+        const failure = new Error(String((error && error.message) || "网络请求失败"));
+        failure.code = code;
+        throw failure;
+      }
       const failure = new Error(aborted ? "网络请求超时" : "网络请求失败");
       failure.code = aborted ? "TIMEOUT" : "HTTP_0";
       throw failure;
@@ -416,14 +440,27 @@ process.on("message", function (message) {
       send({ type: "result", id: message.id, error: { message: "源尚未加载", code: "SOURCE_LOAD" } });
       return;
     }
-    const script = "__invoke(" + JSON.stringify(String(message.method)) + ", " + JSON.stringify(message.args || []) + ")";
-    let pending;
-    try { pending = vm.runInContext(script, activeContext, { timeout: 5000 }); }
-    catch (error) { send({ type: "result", id: message.id, error: serializeError(error) }); return; }
-    Promise.resolve(pending).then(
-      function (json) { send({ type: "result", id: message.id, json: json === undefined ? null : json }); },
-      function (error) { send({ type: "result", id: message.id, error: serializeError(error) }); },
-    );
+    const callId = message.id;
+    callStorage.run(callId, function () {
+      const script = "__invoke(" + JSON.stringify(String(message.method)) + ", " + JSON.stringify(message.args || []) + ")";
+      let pending;
+      try { pending = vm.runInContext(script, activeContext, { timeout: 5000 }); }
+      catch (error) {
+        failFetchesForCall(callId, makeCallEndedError());
+        send({ type: "result", id: message.id, error: serializeError(error) });
+        return;
+      }
+      Promise.resolve(pending).then(
+        function (json) {
+          failFetchesForCall(callId, makeCallEndedError());
+          send({ type: "result", id: message.id, json: json === undefined ? null : json });
+        },
+        function (error) {
+          failFetchesForCall(callId, makeCallEndedError());
+          send({ type: "result", id: message.id, error: serializeError(error) });
+        },
+      );
+    });
   }
 });
 
@@ -446,13 +483,26 @@ function boot() {
     send({ type: "ready" });
     return;
   }
-  let pending;
-  try { pending = vm.runInContext("__invoke('init', [])", activeContext, { timeout: 5000 }); }
-  catch (error) { send({ type: "load-error", error: serializeError(error) }); return; }
-  Promise.resolve(pending).then(
-    function () { runtimeReady = true; send({ type: "ready" }); },
-    function (error) { send({ type: "load-error", error: serializeError(error) }); },
-  );
+  callStorage.run("init", function () {
+    let pending;
+    try { pending = vm.runInContext("__invoke('init', [])", activeContext, { timeout: 5000 }); }
+    catch (error) {
+      failFetchesForCall("init", makeCallEndedError());
+      send({ type: "load-error", error: serializeError(error) });
+      return;
+    }
+    Promise.resolve(pending).then(
+      function () {
+        failFetchesForCall("init", makeCallEndedError());
+        runtimeReady = true;
+        send({ type: "ready" });
+      },
+      function (error) {
+        failFetchesForCall("init", makeCallEndedError());
+        send({ type: "load-error", error: serializeError(error) });
+      },
+    );
+  });
 }
 
 process.on("unhandledRejection", function (reason) {

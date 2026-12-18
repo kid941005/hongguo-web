@@ -1,7 +1,9 @@
 # syntax=docker/dockerfile:1
 # trixie 而不是 bookworm：Debian 13 自带 ffmpeg 7.1.x，才有 H.266/VVC 解码器（红果 360P–720P 档），
 # bookworm 的 ffmpeg 5.1 没有 VVC 解码，转码那几档会直接失败。
-FROM node:22-trixie-slim
+# 供应链：基础镜像固定到具体 Node 版本与多架构 index 摘要（2026-12-18 从官方镜像核对），
+# 不再随 `22-trixie-slim` 标签漂移；升级 Node 时同步更新版本、摘要并跑容器烟测。
+FROM node:22.22.2-trixie-slim@sha256:55931e785da6feb47a9ed9ee54093b7710f3cbab9962708e5c4c9b5318c66451
 
 # 镜像版本（CI 用 tag 传入；源码构建保持 dev）与默认更新源（GitHub Releases 的 owner/repo）。
 # 这两项打进镜像，运行时无需再配置就能在「系统设置 → 轻量热更新」检查更新。
@@ -20,9 +22,6 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/*
 # 官方 SDK v5 取址（1080P/720P）用 Python + Unicorn 模拟 ARM64 摘要核；requests 负责注册/换 token。
 # Unicorn/pycryptodome 都有官方 manylinux 轮子（amd64/arm64），构建阶段装好即可，运行期只读。
-RUN python3 -m pip install --no-cache-dir --break-system-packages --disable-pip-version-check \
-      unicorn==2.1.4 pycryptodome requests \
-    && python3 -c "import unicorn, Crypto, requests; print('sdk-python-deps-ok')"
 
 ENV NODE_ENV=production \
     PORT=8787 \
@@ -40,8 +39,14 @@ ENV NODE_ENV=production \
 WORKDIR /app
 
 # 用 pnpm + lockfile 安装生产依赖，确保构建可复现（不要退回 npm install，会漂移传递依赖）
-COPY server/package.json server/pnpm-lock.yaml ./server/
+COPY server/package.json server/pnpm-lock.yaml server/requirements.txt ./server/
 RUN corepack enable && cd server && pnpm install --prod --frozen-lockfile
+
+# 直接与传递依赖全部锁版本+sha256（requirements.txt），只接受二进制轮子并强制校验哈希。
+# 必须在 COPY 锁文件之后执行（之前放在 ENV 前导致找不到 server/requirements.txt）。
+RUN python3 -m pip install --no-cache-dir --break-system-packages --disable-pip-version-check \
+      --require-hashes --only-binary=:all: --no-deps -r server/requirements.txt \
+    && python3 -c "import unicorn, Crypto, requests; print('sdk-python-deps-ok')"
 
 # 再拷代码
 COPY server ./server

@@ -8,17 +8,94 @@
 //   2. 配置盒是 bv2C（非标准），ffmpeg 会当成 extradata 解析失败 → 只取码流，不依赖容器。
 // 音轨另存一份“去掉视频轨”的 MP4 让 ffmpeg 直接读，避免自己实现 ADTS 封装。
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { fail } from "./errors.mjs";
 
 const FFMPEG = process.env.FFMPEG_PATH || "ffmpeg";
 const MAX_INPUT = Number(process.env.TRANSCODE_MAX_INPUT_BYTES || 64 * 1024 * 1024);
 const READ_TIMEOUT_MS = Number(process.env.TRANSCODE_READ_TIMEOUT_MS || 60 * 1000);
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+// 暂存目录按 DATA_DIR 派生实例标识隔离：同机多实例/开发实例互不扫描、互不删除对方目录。
+const INSTANCE_ID = createHash("sha256")
+  .update(path.resolve(process.env.DATA_DIR || path.join(HERE, "..", "data")))
+  .digest("hex")
+  .slice(0, 12);
+const STAGE_ROOT = process.env.TRANSCODE_STAGE_ROOT
+  ? path.resolve(String(process.env.TRANSCODE_STAGE_ROOT))
+  : path.join(os.tmpdir(), "hg-tc", INSTANCE_ID);
+const STAGE_DIRS = new Set();
+const STAGE_REMOVALS = new Set();
 let availability = null;
 let availabilityAt = 0;
 const AVAILABILITY_RETRY_MS = 60 * 1000;
+
+export function transcodeStageRoot() {
+  return STAGE_ROOT;
+}
+
+function pidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return Boolean(error && error.code === "EPERM");
+  }
+}
+
+// 启动时只清本实例目录里「目录名带 pid 且该 pid 已不存在」的陈旧暂存目录；活进程目录（含当前进程）一律保留。
+export function cleanupStaleTranscodeStageDirs() {
+  let removed = 0;
+  let entries = [];
+  try {
+    entries = fs.readdirSync(STAGE_ROOT, { withFileTypes: true });
+  } catch {
+    return 0;
+  }
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue;
+    const match = /-p(\d+)-/.exec(entry.name);
+    if (!match) continue;
+    const pid = Number(match[1]);
+    if (!Number.isInteger(pid) || pid <= 0 || pid === process.pid || pidAlive(pid)) continue;
+    try {
+      fs.rmSync(path.join(STAGE_ROOT, entry.name), { recursive: true, force: true });
+      removed += 1;
+    } catch { /* 下一轮启动或系统临时目录清理会继续处理 */ }
+  }
+  return removed;
+}
+
+function mkStageDir() {
+  fs.mkdirSync(STAGE_ROOT, { recursive: true });
+  const dir = fs.mkdtempSync(path.join(STAGE_ROOT, "s-p" + process.pid + "-"));
+  STAGE_DIRS.add(dir);
+  return dir;
+}
+
+function removeStageDirSync(dir) {
+  if (!dir) return;
+  STAGE_DIRS.delete(dir);
+  try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* 临时目录清理失败不覆盖原始错误 */ }
+}
+
+// 关停/空闲清理：不再等运行中的 HLS 任务，只回收当前登记的全部暂存目录并等待删除完成。
+// 调用顺序：先 await hls-tc 的 shutdownHlsTranscode()（其内部会在任务 settle 后调用本函数）。
+export async function shutdownTranscode() {
+  const dirs = Array.from(STAGE_DIRS);
+  const tasks = dirs.map((dir) => dropStage(dir));
+  for (const pending of STAGE_REMOVALS) tasks.push(pending);
+  await Promise.allSettled(tasks);
+  return { stageDirsRemoved: dirs.length, remaining: STAGE_DIRS.size };
+}
+
+export async function stopAllTranscode() {
+  return shutdownTranscode();
+}
 
 // ffmpeg 是否存在：可用结果长期缓存；不可用时 60 秒后重探，避免运行期装上 ffmpeg 也永远被判无转码。
 export function transcodeAvailable() {
@@ -287,16 +364,17 @@ export async function stageVvcInput(stream, signal) {
   }
   const annex = annexB(buf, layout.video);
   const audio = audioOnlyMp4(buf, layout);
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "hg-tc-"));
+  const dir = mkStageDir();
   try {
     const vFile = path.join(dir, "v.h266");
     const aFile = path.join(dir, "a.mp4");
     fs.writeFileSync(vFile, annex);
     if (audio) fs.writeFileSync(aFile, audio);
+    throwIfAborted(signal);
     return { dir, vFile, aFile, kind: "vvc", hasAudio: Boolean(audio), bytesIn: buf.length };
   } catch (error) {
     // 写临时文件失败必须清掉刚建的目录，否则每次失败都泄漏一个 hg-tc-*。
-    fs.rmSync(dir, { recursive: true, force: true });
+    removeStageDirSync(dir);
     throw error;
   }
 }
@@ -418,21 +496,29 @@ export async function stageHevcInput(stream, signal) {
   if (!/^(hvc1|hev1)$/.test(layout.video.entry)) {
     throw fail("CODEC_UNSUPPORTED", "该档位不是 HEVC，无需服务端转码");
   }
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "hg-tc-"));
+  const dir = mkStageDir();
   try {
     const mp4File = path.join(dir, "in.mp4");
     fs.writeFileSync(mp4File, buf);
+    throwIfAborted(signal);
     return { dir, mp4File, kind: "hevc", hasAudio: Boolean(layout.audio), bytesIn: buf.length };
   } catch (error) {
-    fs.rmSync(dir, { recursive: true, force: true });
+    removeStageDirSync(dir);
     throw error;
   }
 }
 
 export function dropStage(dir) {
-  if (!dir) return;
-  fs.rm(dir, { recursive: true, force: true }, () => {});
+  if (!dir) return Promise.resolve();
+  STAGE_DIRS.delete(dir);
+  const task = fs.promises.rm(dir, { recursive: true, force: true })
+    .catch(() => {})
+    .finally(() => { STAGE_REMOVALS.delete(task); });
+  STAGE_REMOVALS.add(task);
+  return task;
 }
+
+cleanupStaleTranscodeStageDirs();
 
 // 转码共用的编码参数（输出封装由调用方追加）。
 // VVC：输入是裸 Annex B 码流（-f vvc）+ 另一份纯音频 MP4；

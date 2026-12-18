@@ -61,6 +61,25 @@ const STATUS = {
 
 const GENERIC_MESSAGE = "内容源暂不可用，请稍后重试";
 
+// 上游链路的错误码只承诺「稳定的业务码」，不承诺 message 是写给用户看的。
+// vendor/官方通道/浏览器运行时抛出的原始错误里可能带签名 URL、token、请求参数，
+// 因此这些码的对外文案一律由本模块固定生成；排障所需的关联 ID 由 error.errorId 携带。
+// 仅覆盖上游链路码；DOWNLOAD/SOURCE_*/EMPTY/ENCRYPTED 等由本服务自己生成、
+// 面向管理或用户诊断的业务文案保持原样，避免误伤既有提示与前端兼容。
+const FIXED_PUBLIC_MESSAGES = {
+  UPSTREAM: GENERIC_MESSAGE,
+  UPSTREAM_ERROR: "内容源异常，请稍后重试",
+  UPSTREAM_EMPTY: "内容源暂不可用，请稍后重试",
+};
+
+// errorId 会进响应头，限成短小的安全字符集，避免把任意上游文本反射回客户端。
+const ERROR_ID_RE = /^[A-Za-z0-9_.:-]{1,64}$/;
+
+export function safeErrorId(error) {
+  const id = error && error.errorId;
+  return typeof id === "string" && ERROR_ID_RE.test(id) ? id : "";
+}
+
 export function fail(code, message) {
   const error = new Error(message || GENERIC_MESSAGE);
   error.code = code;
@@ -78,6 +97,8 @@ export function headersOf(code, error) {
   const headers = {};
   // 405 必须带 Allow（RFC 9110 §15.5.6），否则客户端/网关无法判断该路径支持什么方法。
   if (code === "BAD_METHOD" && error && error.allow) headers.allow = String(error.allow);
+  const errorId = safeErrorId(error);
+  if (errorId) headers["x-error-id"] = errorId;
   if (!RETRY_AFTER_CODES.has(code)) return headers;
   const seconds = Number(error && error.retryAfter);
   if (Number.isFinite(seconds) && seconds > 0) headers["retry-after"] = String(Math.ceil(seconds));
@@ -93,6 +114,11 @@ const PUBLIC_CODES = new Set(Object.keys(STATUS));
 export function publicMessage(error) {
   const code = error && error.code;
   if (!code || !PUBLIC_CODES.has(code)) return GENERIC_MESSAGE;
+  const fixed = FIXED_PUBLIC_MESSAGES[code];
+  if (fixed) {
+    const errorId = safeErrorId(error);
+    return errorId ? `${fixed}（错误 ID：${errorId}）` : fixed;
+  }
   const message = String((error && error.message) || "").trim();
   return message ? message.slice(0, 300) : GENERIC_MESSAGE;
 }
