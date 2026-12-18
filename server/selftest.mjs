@@ -17,8 +17,11 @@ import zlib from "node:zlib";
 import path from "node:path";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
+import { execFileSync } from "node:child_process";
 
 import { provider, vendor, assertCencSupported } from "./provider.mjs";
+import { createCardMetaStore, mergeCardMetadata, normalizeCoverUrl } from "./card-meta.mjs";
+import { sdkScriptCandidates } from "./sdk-playback.mjs";
 import { splitPlayUrl, classifyUrl } from "./catalog.mjs";
 import { probeMp4Head } from "./mp4.mjs";
 import {
@@ -46,6 +49,7 @@ import {
   extractTarGz,
   isAllowedPath,
   isNewer,
+  listFactoryFiles,
   listPayloadFiles,
   normalizeSettings,
   validateManifest,
@@ -196,6 +200,101 @@ ok(
   "provider.detail 非法 id 归一成 BAD_INPUT",
   directoryProviderErr && directoryProviderErr.code
 );
+
+section("剧集元数据回填与封面规范化（issue #34）");
+
+const HEIC_COVER = "https://p3-reading-sign.fqnovelpic.com/novel-pic/abc123~tplv-hnq2lmw8lu-aifit:600:0.heic?x-expires=1&x-signature=x";
+const JPEG_COVER = "https://p3-novel.byteimg.com/novel-pic/abc123~tplv-shrink:640:0.image";
+eq(normalizeCoverUrl(HEIC_COVER), JPEG_COVER, "HEIC 搜索封面换成无需签名的 JPEG 地址");
+eq(normalizeCoverUrl(JPEG_COVER), JPEG_COVER, "已是 JPEG 的封面保持原样");
+eq(normalizeCoverUrl("https://example.com/novel-pic/a~x.heic"), "https://example.com/novel-pic/a~x.heic", "其他主机不被改写");
+eq(normalizeCoverUrl("https://p3-reading-sign.fqnovelpic.com/other/a~x.heic"), "https://p3-reading-sign.fqnovelpic.com/other/a~x.heic", "非 /novel-pic/ 路径不被改写");
+eq(normalizeCoverUrl("not a url"), "not a url", "非法 URL 原样返回");
+
+{
+  const dir = await fsp.mkdtemp(path.join(os.tmpdir(), "hg-card-meta-"));
+  const file = path.join(dir, "card-meta.json");
+  const stores = [];
+  try {
+    const store = createCardMetaStore({ file, max: 2, debounceMs: 60000 });
+    stores.push(store);
+    const id = "7673855639302442008";
+    ok(store.remember({ id, title: "示例剧", cover: HEIC_COVER, description: "旧简介", badge: "全63集", tags: "都市" }), "列表卡片元数据进入缓存");
+    let hit = store.get(id);
+    eq(hit.title, "示例剧", "缓存的标题可按键取回");
+    eq(hit.cover, JPEG_COVER, "缓存中的封面已规范成 JPEG");
+    ok(store.remember({ id, title: "示例剧", description: "新简介" }), "同 id 的非空字段更新成功");
+    hit = store.get(id);
+    eq(hit.description, "新简介", "较新的非空简介覆盖旧值");
+    eq(hit.cover, JPEG_COVER, "新卡片缺少封面时保留旧封面");
+    ok(store.flush(), "卡片元数据可落盘");
+    const persisted = JSON.parse(fs.readFileSync(file, "utf8"));
+    eq(persisted.schema, 1, "持久化文件带 schema");
+    eq(persisted.items[0].title, "示例剧", "持久化文件包含缓存标题");
+    const reloaded = createCardMetaStore({ file, max: 2, debounceMs: 60000 });
+    stores.push(reloaded);
+    eq(reloaded.get(id).description, "新简介", "重启后从 DATA_DIR 读回缓存");
+
+    const emptyDetail = mergeCardMetadata({ id, title: "", cover: "", description: "", badge: "全63集", tags: "" }, { title: "缓存标题", cover: JPEG_COVER, description: "缓存简介", badge: "缓存标签", tags: "都市" });
+    eq(emptyDetail.title, "缓存标题", "详情标题为空时从缓存回填");
+    eq(emptyDetail.cover, JPEG_COVER, "详情封面为空时从缓存回填");
+    eq(emptyDetail.description, "缓存简介", "详情简介为空时从缓存回填");
+    eq(emptyDetail.badge, "全63集", "详情自己的非空角标优先");
+    eq(emptyDetail.tags, "都市", "详情标签为空时从缓存回填");
+    const freshDetail = mergeCardMetadata({ id, title: "详情标题", cover: "", description: "详情简介", badge: "", tags: "" }, { title: "旧标题", cover: JPEG_COVER, description: "旧简介", badge: "缓存标签", tags: "都市" });
+    eq(freshDetail.title, "详情标题", "详情的新标题优先于缓存");
+    eq(freshDetail.description, "详情简介", "详情的新简介优先于缓存");
+    eq(freshDetail.badge, "缓存标签", "详情缺失的角标由缓存补上");
+    ok(reloaded.remember({ id: "bad-id", title: "非法", cover: "" }) === false, "非纯数字 id 不进入缓存");
+    ok(reloaded.remember({ id, title: "", cover: "" }) === false, "没有标题和封面时不写入占位记录");
+
+    ok(reloaded.remember({ id: "7673855639302442009", title: "第二部", cover: "" }), "写入第二条缓存");
+    ok(reloaded.remember({ id: "7673855639302442010", title: "第三部", cover: "" }), "写入第三条缓存");
+    eq(reloaded.size(), 2, "缓存条目不超过上限");
+    eq(reloaded.get(id), null, "超过上限后淘汰最早记录");
+    eq(reloaded.get("7673855639302442009").title, "第二部", "较新的记录仍保留");
+  } finally {
+    for (const store of stores) { try { store.close(); } catch { /* ignore */ } }
+    await fsp.rm(dir, { recursive: true, force: true });
+  }
+}
+
+// provider 接线用独立子进程 + 独立 DATA_DIR 验证，绝不写真实 data/。
+{
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "hg-card-meta-int-"));
+  const childScript = "import { provider, vendor } from \"./server/provider.mjs\";\nconst id = \"7673855639302442999\";\nconst heic = \"https://p3-reading-sign.fqnovelpic.com/novel-pic/abc123~tplv-hnq2lmw8lu-aifit:600:0.heic?x-expires=1&x-signature=x\";\nvendor.websiteSearch = async () => ({ list: [{ url: id, title: \"缓存标题\", img: heic, desc: \"缓存角标\", content: \"缓存简介\", tname: \"都市\" }], page: 1, totalPages: 1, hasMore: false, total: 1 });\nconst found = await provider.search(\"缓存回填测试\");\nvendor.appSeriesDirectory = async () => [\"7800000000000000001\", \"7800000000000000002\"];\nvendor.routerData = async () => { throw new Error(\"detail challenge\"); };\nvendor.webSeriesVidList = async () => ({ vidList: [] });\nconst detail = await provider.detail(id);\nawait new Promise((resolve) => setTimeout(resolve, 1200));\nconsole.log(\"CARDMETA_RESULT=\" + JSON.stringify({ found, detail }));";
+  let childOut = "";
+  let childErr = "";
+  try {
+    childOut = execFileSync(process.execPath, ["--input-type=module", "-e", childScript], {
+      cwd: path.resolve(HERE, ".."),
+      env: { ...process.env, DATA_DIR: tmpDir },
+      encoding: "utf8",
+      timeout: 30000,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+  } catch (error) {
+    childErr = String((error && error.stderr) || (error && error.message) || error);
+  }
+  const resultLine = String(childOut).split(/\r?\n/).find((line) => line.startsWith("CARDMETA_RESULT="));
+  let outcome = null;
+  try { outcome = resultLine ? JSON.parse(resultLine.slice("CARDMETA_RESULT=".length)) : null; } catch { outcome = null; }
+  ok(!!outcome, "provider 元数据回填子进程测试完成", childErr.slice(-1200));
+  if (outcome) {
+    const id = "7673855639302442999";
+    eq(outcome.found.items[0].title, "缓存标题", "列表搜索返回可回填的标题");
+    eq(outcome.found.items[0].cover, JPEG_COVER, "列表搜索封面直接规范成 JPEG");
+    eq(outcome.detail.title, "缓存标题", "详情缺元数据时按 id 回填标题");
+    eq(outcome.detail.cover, JPEG_COVER, "详情缺元数据时按 id 回填 JPEG 封面");
+    eq(outcome.detail.description, "缓存简介", "详情缺元数据时按 id 回填简介");
+    eq(outcome.detail.tags, "都市", "详情缺元数据时按 id 回填标签");
+    eq(outcome.detail.badge, "全2集", "详情自己的角标优先于缓存角标");
+    eq(outcome.detail.episodes.length, 2, "回填元数据不影响分集列表");
+    const disk = JSON.parse(fs.readFileSync(path.join(tmpDir, "card-meta.json"), "utf8"));
+    ok(disk.items.some((item) => item.id === id && item.title === "缓存标题"), "详情回填后的卡片缓存写入独立 DATA_DIR");
+  }
+  await fsp.rm(tmpDir, { recursive: true, force: true });
+}
 // -------------------------------------------- CENC 能力守卫（快速失败，防花屏）
 
 section("CENC 能力守卫（cencInspect / CENC_UNSUPPORTED）");
@@ -1105,6 +1204,10 @@ ok(!isAllowedPath("web/../server/http.mjs"), "内嵌 .. 被拒绝");
 ok(!isAllowedPath("data/state.json"), "data 目录不允许热更");
 ok(!isAllowedPath("README.md"), "仓库根文件不允许热更");
 ok(!isAllowedPath("server/README.md"), "server 根的非代码文件不允许热更");
+ok(!isAllowedPath("server/sdk-playback/resolve_cli.py"), "#32 OTA 清单维持旧白名单，SDK Python 不进入热更");
+ok(!isAllowedPath("server/sdk-playback/phone_account/vendor/XGorgon.py"), "#32 OTA 清单不携带 SDK 子目录 Python 模块");
+ok(!isAllowedPath("server/sdk-playback/phone_account/medusa_wire_tables.json"), "#32 OTA 清单不携带 SDK Python 线协议表");
+ok(!isAllowedPath("server/sdk-playback/NOTICE.md"), "#32 OTA 清单不携带 SDK Python 来源说明");
 
 section("OTA 版本比较与设置归一化");
 
@@ -1151,6 +1254,8 @@ section("OTA 补丁包打包与解包");
   eq(back.get("server/b.mjs").toString("utf8"), "export const b = 1;", "第二个文件内容一致");
   throwsWith(() => buildTarGz([{ path: "../evil.js", data: Buffer.from("x") }]), /不允许的路径/, "打包拒绝穿越路径");
   throwsWith(() => buildTarGz([{ path: "server/updater.mjs", data: Buffer.from("x") }]), /不允许的路径/, "打包拒绝 bootstrap 文件");
+  const sdk = { path: "server/sdk-playback/resolve_cli.py", data: Buffer.from("print('sdk')\n") };
+  throwsWith(() => buildTarGz([sdk], { mtime: 1700000000 }), /不允许的路径/, "#32 OTA 补丁保持旧校验白名单，不携带 SDK Python 文件");
 }
 
 {
@@ -1849,6 +1954,27 @@ section("OTA 运行文件清单");
   ok(payload.includes("web/app.js"), "清单包含 web/app.js");
   ok(payload.includes("server/index.mjs"), "清单包含 server/index.mjs");
   ok(!payload.some((rel) => rel.startsWith("server/node_modules/")), "清单不含依赖目录");
+  const payloadSdk = payload.filter((rel) => rel.startsWith("server/sdk-playback/"));
+  eq(payloadSdk.length, 0, "#32 OTA 清单不含 SDK Python 资源，旧更新器仍可校验");
+  const factory = listFactoryFiles(HERE + "/..");
+  ok(factory.length > payload.length, "出厂清单比 OTA 清单多出 SDK 资源（出厂 " + factory.length + " / OTA " + payload.length + "）");
+  ok(payload.every((rel) => factory.includes(rel)), "出厂清单保留全部 OTA 运行文件");
+  const sdk = factory.filter((rel) => rel.startsWith("server/sdk-playback/"));
+  ok(sdk.length >= 22, "#32 出厂清单包含完整 SDK 资源（" + sdk.length + " 个）");
+  ok(sdk.includes("server/sdk-playback/resolve_cli.py"), "#32 出厂清单包含 SDK 解析器 resolve_cli.py");
+  ok(sdk.includes("server/sdk-playback/phone_account/medusa_wire_tables.json"), "#32 出厂清单包含 SDK 线协议表");
+  ok(sdk.includes("server/sdk-playback/NOTICE.md"), "#32 出厂清单包含 SDK 来源说明");
+  ok(!sdk.some((rel) => rel.includes("__pycache__")), "#32 出厂清单不含 SDK 的 Python 缓存");
+  const fakeRoot = path.join(os.tmpdir(), "hg-sdk-root");
+  const fakeHere = path.join(fakeRoot, "data", "runtime", "server");
+  const candidates = sdkScriptCandidates({
+    here: fakeHere,
+    env: { UPDATE_FACTORY_DIR: path.join(fakeRoot, ".factory"), SOURCES_DIR: path.join(fakeRoot, "sources", "builtin") },
+    argv: [process.execPath, path.join(fakeRoot, "server", "start.mjs")],
+  });
+  const mirrorSdk = path.resolve(path.join(fakeRoot, "server", "sdk-playback", "resolve_cli.py"));
+  ok(candidates.includes(mirrorSdk), "#32 运行层缺少 SDK 时列出镜像内置解析器作为回退");
+  ok(candidates[0] === path.join(fakeHere, "sdk-playback", "resolve_cli.py"), "#32 运行层有 SDK 时仍优先使用运行层副本");
 }
 
 // ------------------------------------------------------------------- 汇总

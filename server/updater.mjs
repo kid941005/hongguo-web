@@ -39,6 +39,9 @@ export const UPDATE_SIGNING_PUBLIC_KEY = "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2
 const OUTER = "hongguo-web";
 const BOOTSTRAP_FILES = new Set(["server/updater.mjs", "server/start.mjs"]);
 const UPDATABLE_EXT = /\.(?:mjs|cjs|js|json|html|css|svg|png|jpe?g|webp|ico|woff2?|map|webmanifest)$/i;
+// SDK 播放解析器依赖 Python 源码、线协议表和来源说明；这些只进出厂快照。
+// 热更新清单继续沿用旧版能校验的白名单，避免旧更新器拒绝新清单；旧镜像的运行层缺少时由 sdk-playback 回退读取镜像内副本。
+const SDK_PAYLOAD_EXT = /\.(?:py|json|md)$/i;
 const SKIP_DIRS = new Set([
   "node_modules", "data", "hongguo-data", ".git", ".dsh-project-memory",
   "sdk-playback", "__pycache__", ".venv", "venv",
@@ -342,6 +345,28 @@ export function listPayloadFiles(appRoot) {
   walk("web");
   walk("server");
   return out.sort();
+}
+
+// 出厂基线/恢复出厂专用清单：额外带上 SDK 的 Python 解析器。OTA 清单用 listPayloadFiles，保持旧客户端可校验。
+export function listFactoryFiles(appRoot) {
+  const out = listPayloadFiles(appRoot);
+  function walk(full, rel) {
+    let stat;
+    try { stat = fs.statSync(full); } catch { return; }
+    if (!stat.isDirectory()) return;
+    for (const entry of fs.readdirSync(full, { withFileTypes: true })) {
+      const childRel = rel + "/" + entry.name;
+      const childFull = path.join(full, entry.name);
+      if (entry.isDirectory()) {
+        if (SKIP_DIRS.has(entry.name)) continue;
+        walk(childFull, childRel);
+      } else if (entry.isFile() && SDK_PAYLOAD_EXT.test(entry.name)) {
+        out.push(childRel);
+      }
+    }
+  }
+  walk(path.join(appRoot, "server", "sdk-playback"), "server/sdk-playback");
+  return Array.from(new Set(out)).sort();
 }
 
 function resolveInside(root, rel) {
@@ -1050,7 +1075,7 @@ export function createUpdater(options = {}) {
     if (state.applied.length) {
       throw err("UPDATE_NO_FACTORY", "缺少出厂基线（" + factoryDir + "），无法恢复出厂；请重新拉取镜像");
     }
-    const files = listPayloadFiles(appRoot);
+    const files = listFactoryFiles(appRoot);
     if (!files.length) throw err("UPDATE_NO_FACTORY", "没有可快照的运行文件");
     for (const rel of files) {
       const src = path.join(appRoot, rel.split("/").join(path.sep));

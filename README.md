@@ -39,7 +39,7 @@
 | 个人数据 | 账号登录、观看历史 / 续播、收藏、追剧提醒、倍速偏好，SQLite 跨设备同步 |
 | 界面 | 深色 / 浅色 / 跟随设备、响应式、手机端菜单抽屉、PWA、深链 |
 | 运维 | /health、/api/metrics、/api/alerts、缓存清理、下一集预热、访问日志、Webhook 告警、播放通道探针、在线热更新（OTA） |
-| 质量 | server/selftest.mjs 离线自测（528 断言）+ P2/P3 专项回归，CI 构建镜像前先跑 |
+| 质量 | server/selftest.mjs 离线自测（583 断言）+ P2/P3 专项回归，CI 构建镜像前先跑 |
 
 ## 界面
 
@@ -97,7 +97,7 @@ curl -s http://localhost:8787/health
 正常返回：
 
 ```json
-{"service":"hongguo-web","ok":true,"version":"0.17.2","active":"hongguo","sources":5,"accounts":true,"tokenRequired":false,"update":{"available":false,"version":""}}
+{"service":"hongguo-web","ok":true,"version":"0.19.1","active":"hongguo","sources":5,"accounts":true,"tokenRequired":false,"update":{"available":false,"version":""}}
 ```
 
 也可以跑仓库自带的冒烟脚本（健康、源列表、首页、猜你喜欢、通道探针）：
@@ -291,7 +291,7 @@ GitHub 未认证 API 按出口 IP 限 60 次/小时；即使走不消耗 API 配
 | 关闭官方 SDK 取址 | `HONGGUO_SDK_PLAYBACK: "0"` |
 | 允许代理内网媒体 | `ALLOW_PRIVATE_MEDIA: "1"`（默认拒绝，防 SSRF） |
 | 改时区 | `TZ: "Asia/Shanghai"` |
-| 固定版本 | 镜像改成 `:0.19.0` |
+| 固定版本 | 镜像改成 `:0.19.1` |
 | 开启在线热更新 | 设置 → 系统设置；补丁源默认取镜像内 `UPDATE_REPO` 指向的 GitHub Releases |
 
 <details>
@@ -618,6 +618,7 @@ hongguo-web/
 │  ├─ official.mjs                  # V5 签名取址、设备身份、档位解析
 │  ├─ vendor/hongguo.cjs            # 红果解析核心（drpys 派生，GPL）
 │  ├─ catalog.mjs                   # 内置源与 JS 源归一成同一套 API
+│  ├─ card-meta.mjs                 # 卡片元数据缓存、详情回填与 HEIC 封面规范化
 │  ├─ media.mjs                     # /api/media 透传 + /api/hls 重写
 │  ├─ stream.mjs                    # /api/stream 解密流（Range、并发、去重）
 │  ├─ transcode.mjs / hls-tc.mjs    # VVC / HEVC → H.264 转码与 HLS 任务
@@ -625,7 +626,7 @@ hongguo-web/
 │  ├─ recommend.mjs                 # 推荐 / 猜你喜欢排序
 │  ├─ db.mjs / users.mjs            # SQLite 与用户数据
 │  ├─ http.mjs                      # 路由、鉴权、访问日志
-│  ├─ selftest.mjs                  # 离线自测（528 断言）
+│  ├─ selftest.mjs                  # 离线自测（583 断言）
 │  ├─ tests/                        # P2/P3 专项回归（9 套）
 │  └─ scripts/smoke.mjs             # 发布冒烟
 ├─ scripts/                         # make-update-manifest.mjs / make-factory.mjs（补丁包 / 出厂基线）
@@ -660,6 +661,7 @@ hongguo-web/
 - **替代源依赖同名剧**：按标题相似度跨源匹配；红果独播剧、译名差异大的剧通常找不到候选。
 - **解密缓存**：只缓存内置红果完整分集，第三方 JS 源与转码产物不进入；默认最多 30 集 / 2GB / 24 小时。
 - **账号数据库**：`DATA_DIR/hongguo.db`；备份直接拷这个文件（建议先停容器）。
+- **剧集元数据缓存**：列表/搜索/推荐的卡片标题、封面、简介等按 id 缓存在 `DATA_DIR/card-meta.json`（最多 3000 条，按最近使用淘汰）；详情接口缺元数据时回填。fqnovelpic 的 HEIC 封面统一转为 `p3-novel.byteimg.com` 的可渲染 JPEG。
 - **PWA**：Service Worker 只在 https:// 或 http://localhost 启用；局域网纯 HTTP 可用但没有离线缓存、不能安装。
 - **推荐页首次加载慢**：需抓四个榜单约 20 页（约 10 秒），结果缓存 10 分钟。
 - **聚合搜索耗时**：各源并发、先回先展示；单源上限 12 秒（内置红果 30 秒），超时只丢该源并注明。
@@ -673,6 +675,7 @@ hongguo-web/
 
 最新发布见 [Releases](https://github.com/kid941005/hongguo-web/releases)。main 对应 `:edge`；正式版本打 v* 标签并同时推 `:版本号` 与 `:latest`。
 
+- **v0.19.1**：修复 #32、#34。出厂基线重新包含 `server/sdk-playback` 的 Python 解析器及随附资源（仍排除 `__pycache__`）；为兼容旧更新器的校验白名单，OTA 清单不带这些 Python 文件，运行层缺失时改从镜像内不可变副本读取，重新拉取镜像后完整写入出厂基线。列表、搜索、推荐卡片按 id 将标题、封面等元数据缓存到 `DATA_DIR/card-meta.json`（最多 3000 条），官网/App 详情返回挑战或空元数据时自动回填；fqnovelpic 的 HEIC 封面统一转为可渲染的 byteimg JPEG。升级后访问一次列表或搜索即可逐步积累本地缓存。selftest 583 assertions。
 - **v0.19.0**：对抗性审计剩余 P2/P3 批次修复。OTA 自动策略严格遵守关闭/闲时窗口，状态轮询只读不联网；应用、就绪与重启闸门可靠落盘并支持写前日志回滚，应用前复核空闲状态，观察窗内崩溃不误清待确认补丁；下载限额按解压后大小计算。JS 源增加并发、超时与响应体额度，安装失败原子回滚并保留旧版。上游错误统一固定文案与安全 errorId，指标不再透传上游原文；官方视频模型严格校验 vid 与结构；Range 缓存上限 16 MiB，CDN 忽略 Range 时只取所需字节并立即断开。访问日志节流为 O(1) 且桶有硬上限；解密缓存按实际清晰度落盘、别名共享与淘汰；下载分集锁、串行保存、损坏任务文件备份恢复、合并前逐集校验与合并后探测，外部单集链接使用稳定原始集号；SDK 队列与转码支持总期限、取消、失败清理和关停回收，HEAD 不触发转码；设备身份原子写、主文件损坏回退备份，轮换成功后才更新节流。前端预取/降级按代次隔离，PWA 更新不打断播放；OTA 设置区分检查/写入/恢复失败，时段与检查间隔可精确编辑。供应链固定 Node 基础镜像 digest、Python 传递依赖哈希与 CI Actions 提交 SHA（apt 系统包仍由基础发行版更新，未独立锁版本）。含离线自测 528 断言与 9 套专项回归。
 - **v0.18.0**：安全与稳定性加固（对抗性审计 P0/P1 全量修复）。OTA 清单强制 Ed25519 验签、公共加速默认关闭；JS 源从线程改为最小权限子进程并隔离宿主内建对象；未设置 TOKEN 时管理写与指标接口一律拒绝，写接口强制 JSON 且校验同源；XFF 只由显式受信代理链解析并限制限流桶数量；媒体代理对 SVG/XML 等活跃内容强制作废为附件并统一 nosniff/严格 CSP；HLS 转码按同 key 原子占位、唯一目录和槽位幂等释放，准备/转码阶段取消与总超时在子进程退出后回收；官方取址按缓存代次隔离，失效/清缓存不再被旧在途结果回填。升级后请在部署中设置 `TOKEN` 才能使用管理功能；反向代理部署需配置 `TRUSTED_PROXIES`。
 - **v0.17.4**：修复 GitHub 官方线路被限流/网络不通时 OTA 无法下载的问题。官方网页与 API 都失败后，「自动优选」不再直接放弃，而是依次尝试内置公共镜像（gh-proxy.com、gh-proxy.org、ghproxy.imciel.com）获取更新清单，再下载补丁并照常校验大小、SHA-256 与文件白名单；也可显式选择「镜像加速」。支持用 `UPDATE_MIRROR_URL` 的 `{url}` 模板优先走自建代理，`UPDATE_PUBLIC_MIRRORS=0` 可关闭内置公共镜像，「GitHub 直连」始终只走官方且不会回退代理。修复自定义模板含 `{asset}` 时资产名被重复拼接的问题；403/429 提示只在 api.github.com 时误报为 GitHub 限流。公共代理不在本项目控制之下，可能替换清单，严格要求官方来源的部署请保持直连；旧镜像不含新更新器，首次需拉取本镜像。selftest 503 assertions。

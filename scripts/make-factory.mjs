@@ -12,9 +12,9 @@ import { pathToFileURL } from "node:url";
 const appRoot = path.resolve(process.argv[2] || ".");
 const factoryDir = path.resolve(process.argv[3] || path.join(appRoot, ".factory"));
 const updaterUrl = pathToFileURL(path.join(appRoot, "server", "updater.mjs")).href;
-const { listPayloadFiles } = await import(updaterUrl);
+const { listFactoryFiles } = await import(updaterUrl);
 
-const files = listPayloadFiles(appRoot);
+const files = listFactoryFiles(appRoot);
 if (!files.length) {
   console.error("没有找到可打包的运行文件");
   process.exit(1);

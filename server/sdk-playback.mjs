@@ -15,7 +15,16 @@ import fs from "node:fs";
 import { fileURLToPath } from "node:url";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
-const SCRIPT = path.join(HERE, "sdk-playback", "resolve_cli.py");
+// 新镜像的出厂基线含完整 SDK；从旧镜像 OTA 到本版时运行层可以没有子目录，回退读取不可变镜像内的副本。
+export function sdkScriptCandidates({ here = HERE, env = process.env, argv = process.argv } = {}) {
+  const out = [path.join(here, "sdk-playback", "resolve_cli.py")];
+  const factoryDir = String(env.UPDATE_FACTORY_DIR || "").trim();
+  if (factoryDir) out.push(path.resolve(factoryDir, "..", "server", "sdk-playback", "resolve_cli.py"));
+  if (argv && argv[1]) out.push(path.resolve(path.dirname(String(argv[1])), "sdk-playback", "resolve_cli.py"));
+  const sourcesDir = String(env.SOURCES_DIR || "").trim();
+  if (sourcesDir) out.push(path.resolve(sourcesDir, "..", "..", "server", "sdk-playback", "resolve_cli.py"));
+  return Array.from(new Set(out));
+}
 const MAX_STDOUT = 2 * 1024 * 1024;
 
 // 记录本进程创建过的 SDK 通道：official/provider 内部自建实例，index 关停时通过模块级钩子统一回收。
@@ -58,6 +67,13 @@ export function createSdkPlayback(options = {}) {
   const disabledMs = positiveInt(options.disabledMs, 5 * 60 * 1000);
   // spawnImpl 仅供测试/嵌入复用真实子进程生命周期；生产默认 node:child_process.spawn。
   const spawnImpl = typeof options.spawnImpl === "function" ? options.spawnImpl : spawn;
+  const scriptCandidates = (Array.isArray(options.scriptCandidates) ? options.scriptCandidates : sdkScriptCandidates())
+    .map((value) => String(value || ""))
+    .filter(Boolean);
+  function scriptPath() {
+    for (const candidate of scriptCandidates) if (fs.existsSync(candidate)) return candidate;
+    return "";
+  }
 
   let active = 0;
   const waiting = [];
@@ -177,13 +193,13 @@ export function createSdkPlayback(options = {}) {
     return sdkError("SDK_FAILED", "SDK 进程启动失败: " + message);
   }
 
-  function run(epId, job) {
+  function run(epId, job, script) {
     const signal = job.controller.signal;
     return new Promise((resolve, reject) => {
       if (signal.aborted) return reject(abortReason(signal));
       let child;
       try {
-        const args = [SCRIPT, "--video", String(epId), "--cache", cacheRoot];
+        const args = [script, "--video", String(epId), "--cache", cacheRoot];
         stats.spawned += 1;
         child = spawnImpl(python, args, {
           cwd: HERE,
@@ -275,7 +291,8 @@ export function createSdkPlayback(options = {}) {
       }
       if (!/^[0-9]{5,30}$/.test(String(epId))) throw sdkError("SDK_FAILED", "非法的分集 id");
       if (external && external.aborted) throw cancelledError(external.reason, "SDK_CANCELLED");
-      if (!fs.existsSync(SCRIPT)) throw sdkError("SDK_UNAVAILABLE", "SDK 解析器缺失");
+      const script = scriptPath();
+      if (!script) throw sdkError("SDK_UNAVAILABLE", "SDK 解析器缺失");
       try {
         fs.mkdirSync(cacheRoot, { recursive: true });
       } catch (error) {
@@ -308,7 +325,7 @@ export function createSdkPlayback(options = {}) {
         throw sdkError("SDK_DISABLED", "SDK 通道暂时禁用（" + lastError + "）");
       }
 
-      const model = await run(epId, job);
+      const model = await run(epId, job, script);
       if (controller.signal.aborted) throw abortReason(controller.signal);
       stats.ok += 1;
       stats.lastError = "";

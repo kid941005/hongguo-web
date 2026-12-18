@@ -6,6 +6,7 @@ import zlib from "node:zlib";
 import sm3Fallback from "./sign/sm3.cjs";
 import axios from "axios";
 import { fail } from "./errors.mjs";
+import { createCardMetaStore, mergeCardMetadata, normalizeCoverUrl } from "./card-meta.mjs";
 import { createOfficial, dataDir } from "./official.mjs";
 import { createDeviceStore } from "./device.mjs";
 import { withTimeout } from "./util.mjs";
@@ -436,6 +437,7 @@ const devices = createDeviceStore({
   envIid: process.env.HONGGUO_INSTALL_ID,
   register: () => api.registerPlaybackDevice(),
 });
+const cardMeta = createCardMetaStore({ file: path.join(dataDir(), "card-meta.json") });
 
 const official = createOfficial({
   devices,
@@ -629,16 +631,26 @@ async function appSeriesDirectory(rawId) {
 const SITE = "https://hongguoduanju.com";
 const card = (row) => ({
   id: String(row.url),
-  title: row.title,
-  cover: row.img || "",
+  title: String(row.title || "").trim(),
+  cover: normalizeCoverUrl(row.img || ""),
   description: row.content || "",
   badge: row.desc || "",
   tags: row.tname || "",
 });
-const cards = (rows) =>
-  Array.from(rows)
+const cards = (rows) => {
+  const items = Array.from(rows)
     .filter((r) => /^\d+$/.test(String(r.url)) && r.title)
     .map(card);
+  // 首页/分类/搜索的卡片是详情缺元数据时唯一可靠的标题、封面和简介来源。
+  cardMeta.rememberMany(items);
+  return items;
+};
+// 详情（官网或 App）可能拿不到元数据：用卡片缓存按 id 回填非空字段，并记住新拿到的字段。
+function withCardMeta(base) {
+  const merged = mergeCardMetadata(base, cardMeta.get(String(base.id || "")));
+  if (merged.title || merged.cover) cardMeta.remember(merged);
+  return merged;
+}
 
 // ---- 推荐页数据源：红果四条榜单（真实评分） ----
 const RANK_ROUTES = ["hot-drama", "hot-real-drama", "hot-comic-drama", "hot-ai-drama"];
@@ -651,7 +663,7 @@ let recommendPoolPending = null;
 const rankCard = (row) => ({
   id: String(row.url || ""),
   title: String(row.title || ""),
-  cover: row.img || "",
+  cover: normalizeCoverUrl(row.img || ""),
   remarks: row.desc || "",
   description: row.content || "",
   tags: row.tname || "",
@@ -693,6 +705,7 @@ async function buildRecommendPool() {
     .sort((a, b) => b.score - a.score || b.heatValue - a.heatValue || a.rank - b.rank)
     .map(rankCard);
   if (!list.length) throw new Error("推荐榜单暂不可用");
+  cardMeta.rememberMany(list);
   return list;
 }
 
@@ -833,12 +846,14 @@ export const provider = {
       (seriesResult.status === "fulfilled" &&
         seriesResult.value?.loaderData?.detail_page?.seriesDetail) ||
       null;
+    const websiteCard = series ? { ...card(api.itemToCard(series)), id: sid } : null;
+    if (websiteCard) cardMeta.remember(websiteCard);
     // 第一优先：App 浏览态完整目录（普通签名，不依赖播放设备；返回完整纯数字 id）。
     if (directoryIds && directoryIds.length) {
       const episodes = checkEpisodes(buildEpisodes(directoryIds));
       await rememberWebEpisodes(sid, episodes);
-      if (series) return { ...card(api.itemToCard(series)), id: sid, episodes };
-      return {
+      if (websiteCard) return withCardMeta({ ...websiteCard, id: sid, episodes });
+      return withCardMeta({
         id: sid,
         title: "",
         cover: "",
@@ -846,7 +861,7 @@ export const provider = {
         badge: `全${episodes.length}集`,
         tags: "",
         episodes,
-      };
+      });
     }
     // 第二优先：App video_detail（可能给出更完整元数据；新匿名身份常返回 200 空正文）。
     let appError = null;
@@ -861,7 +876,7 @@ export const provider = {
         checkEpisodes(episodes);
         await rememberWebEpisodes(sid, episodes);
         const total = Number(appDetail.episode_count) || episodes.length;
-        return {
+        return withCardMeta({
           id: sid,
           title: appDetail.title || "",
           cover: appDetail.cover || "",
@@ -869,7 +884,7 @@ export const provider = {
           badge: total ? `全${total}集` : "",
           tags: "",
           episodes,
-        };
+        });
       }
     } catch (error) {
       appError = error;
@@ -878,8 +893,8 @@ export const provider = {
     const sourceIds = series && Array.isArray(series.vid_list) ? series.vid_list : [];
     if (sourceIds.length) {
       const episodes = checkEpisodes(buildEpisodes(sourceIds));
-      if (series) return { ...card(api.itemToCard(series)), id: sid, episodes };
-      return {
+      if (websiteCard) return withCardMeta({ ...websiteCard, id: sid, episodes });
+      return withCardMeta({
         id: sid,
         title: "",
         cover: "",
@@ -887,7 +902,7 @@ export const provider = {
         badge: `全${episodes.length}集`,
         tags: "",
         episodes,
-      };
+      });
     }
     // 只记录分类与关联 ID；目录/详情接口的原始异常可能带签名 URL，不能拼进响应或日志。
     const detailMessage = String(
