@@ -619,9 +619,10 @@ export function createOfficial({ register, deriveContentKey, devices } = {}) {
     if (resp.status !== 200) throw new Error(label + " HTTP " + resp.status);
     if (!text.trim()) {
       stats.empty += 1;
-      // 空正文 = 出口 IP 已被限流。设全局冷却，避免把惩罚窗越拖越长。
-      quietUntil = Date.now() + EMPTY_COOLDOWN;
-      throw new Error(label + " 空响应（上游限流）");
+      // 空正文 = 这份身份废了（上游对身份一次性），不是全局限流。
+      // 丢身份、换新的重试，不要把整条官方通道冻住 90 秒。
+      invalidatePlayIdentity();
+      throw new Error(label + " 空响应（身份失效，换身份重试）");
     }
     return legacy ? parseModel(text, epId) : parseTabModel(text, epId);
   }
@@ -813,18 +814,27 @@ export function createOfficial({ register, deriveContentKey, devices } = {}) {
         }
       }
     } else {
-      // 主链路：V5 无正文 GET video_tab → 换身份再来一次 GET → V5 POST 主/备 host → 旧 video_tab → 旧 POST。
-      // 2026-11-20 起上游对 V5 POST 与旧 x-argus 链路一律回 200 空正文，GET video_tab 才是可用通道。
+      // 主链路（2026-12-19 重新排序）：
+      //   player 签名 GET video_tab → V5 GET video_tab → V5 POST 主/备 host → 旧 model POST。
+      //
+      // 为什么把 player 签名放最前：上游现在**拒绝 video_tab 的 V5/Medusa 签名**
+      // （回 200 + 0 字节），但**player 签名（x-argus/x-ladon）的同一个 GET 正常**，
+      // 实测直接拿到 22KB 正文 + 1080P 全档（360p/480p/540p/720p/1080p，全 HEVC）。
+      // 上游参考实现（jackotom/hongguo-drama）也是这么做的：源码注释明写
+      // 「video_tab 属于 player 家族，离线 V5/Medusa 签名会被空正文拒绝」，
+      // 并把该路由的 auth 从 v5 降级成 player。
+      //
+      // 身份一次性：player 签名回空正文 = 这份身份废了 → 丢弃身份、换新的重试一次。
       const chain = [
+        () => signedFetch({ epId: key, legacy: false, options }),
+        () => signedFetch({ epId: key, legacy: false, options: { ...options, freshIdentity: true } }),
         () => v5TabFetch({ epId: key, options }),
-        // 上游对设备身份是一次性的：同一份身份被拒时，换一份新身份再打一次 GET 能救回。
         () => v5TabFetch({ epId: key, options: { ...options, freshIdentity: true } }),
         () => v5Fetch({ epId: key, options }),
         () => v5Fetch({ epId: key, alternate: true, options }),
-        () => signedFetch({ epId: key, legacy: false, options: { ...options, freshIdentity: true } }),
         () => signedFetch({ epId: key, legacy: true, options: { ...options, freshIdentity: true } }),
       ];
-      // 空正文最多试两发（当前身份 + 一份新身份）：再多打就是自己制造风控。
+      // 空正文最多容忍 4 发（够覆盖「换身份重试 + 换签名家族」），再多就是自己制造风控。
       let emptyTries = 0;
       for (let idx = 0; idx < chain.length; idx += 1) {
         try {
@@ -838,10 +848,10 @@ export function createOfficial({ register, deriveContentKey, devices } = {}) {
           const message = String((error && error.message) || error);
           if (/风控|HTTP 403|HTTP 429/.test(message)) break;
           if (/空响应/.test(message)) {
-            // 空正文 = 这份身份废了，已在 v5TabFetch 里把身份丢掉；
-            // 链子里下一发会用新身份。只再试一次，别连打上游。
+            // 空正文 = 这份身份废了（已在取址函数里把身份丢掉）；
+            // 链子里下一发会用新身份。够试几发就停，别连打上游。
             emptyTries += 1;
-            if (emptyTries >= 2) break;
+            if (emptyTries >= 4) break;
             continue;
           }
           if (!retriable.test(message)) break;

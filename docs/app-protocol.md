@@ -329,3 +329,37 @@ selftest：PASS 241 assertions
   （`/api/tc/.../index.m3u8`，ffmpeg 7.1+）。
 - SDK 播放 POST 的目标主机被 `sign_prepared_v5` 限死为 `sinfonlineb`（`sinfonlinea/c` 会抛
   `unsupported-v5-experiment-route`），所以「换 CDN 节点绕限流」这条路在 SDK 通道上不存在。
+
+### 2026-12-19：video_tab 必须用 **player 签名**，V5/Medusa 签名会被空正文拒绝
+
+12-18/19 上游把官方高清的两条路都堵了：SDK 播放 POST 回 200 空正文，
+**V5/Medusa 签名的 GET video_tab 也回 200 空正文**（a/c/b 三个节点、
+缓存身份与新身份都一样空）。
+
+但上游参考实现（jackotom/hongguo-drama）当天就换了做法，源码注释写得很清楚：
+
+> video_tab belongs to the player family; offline V5/Medusa signing is rejected
+> with an empty body.
+
+并且把该路由的 `auth` 从 `v5` **降级成 `player`**（x-argus / x-ladon 签名）。
+
+照着做就通了 —— **player 签名的同一个 GET video_tab** 实测返回 22KB 正文，
+`data.video_model_data[vid].video_model` 里是 1080P 全档：
+
+```
+360p 360x640 / 480p 480x854 / 540p 540x960 / 720p 720x1280 / 1080p 1080x1920
+（全部 bytevc1 = HEVC，CDN 节点 v26-reading-videocdn302.qznovelvod.com）
+```
+
+**教训（本项目栽过两次）**
+
+1. 同一路径的**签名家族**比路径本身更要紧：`video_tab` 用 V5/Medusa 签 → 空正文，
+   换 player 签 → 立刻有数据。空正文不等于「IP 被限流」，更可能是
+   「这条路由现在只认另一种签名」。
+2. 取址链里**必须有能用的兜底签名**，而且兜底不能被前面的空正文挡死：
+   之前空正文会置 90 秒全局冷却 / 提前 break，链子永远走不到 player 签名那一档，
+   于是「明明有 1080P，菜单只剩 360P」。
+3. 上游实现变了要**直接读它的源码**（`src/native/app-source.js` 的 route 表 +
+   `source-packs/*.payload.json` 的路由清单），比猜参数快得多 —— 路由表里
+   还列着我们完全没有的 `preload/v1`（7.4.5.32 档案）与
+   `video_model/v1/`（sinfonlinea/c）两条路由，可作为后续备选。
