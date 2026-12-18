@@ -252,6 +252,47 @@ function analyse(buf) {
   return { moov, kids, video, audio };
 }
 
+function gcd(a, b) {
+  while (b) [a, b] = [b, a % b];
+  return a;
+}
+
+// 原生 VVC 是裸 Annex B 视频流，没有容器时间戳；ffmpeg 的 raw vvc demuxer 默认按 25fps
+// 计 PTS。红果片源实际多为 30fps，直接按默认值转码会把视频拉长 20%，几秒后音画就明显
+// 不同步（#30）。从视频轨的 mdhd.timescale + stts 样本时长推出原始帧率，以有理数字符串
+// 返回给 -framerate；表不完整或超出合理范围时返回空串，让调用方沿用 ffmpeg 默认值。
+export function vvcFrameRate(buf, video) {
+  try {
+    if (!video || !video.trak || !video.stbl) return "";
+    const mdia = boxes(buf, video.trak.body, video.trak.start + video.trak.size).find((b) => b.type === "mdia");
+    if (!mdia) return "";
+    const mdhd = boxes(buf, mdia.body, mdia.start + mdia.size).find((b) => b.type === "mdhd");
+    if (!mdhd) return "";
+    const version = buf[mdhd.body];
+    const timescale = version === 1 ? buf.readUInt32BE(mdhd.body + 20) : buf.readUInt32BE(mdhd.body + 12);
+    const stbl = video.stbl;
+    const stts = boxes(buf, stbl.body, stbl.start + stbl.size).find((b) => b.type === "stts");
+    if (!timescale || !stts) return "";
+    const entries = buf.readUInt32BE(stts.body + 4);
+    let samples = 0;
+    let ticks = 0;
+    for (let i = 0; i < entries; i += 1) {
+      const count = buf.readUInt32BE(stts.body + 8 + i * 8);
+      const delta = buf.readUInt32BE(stts.body + 12 + i * 8);
+      samples += count;
+      ticks += count * delta;
+    }
+    if (!samples || !ticks || !Number.isSafeInteger(ticks)) return "";
+    const fps = (samples * timescale) / ticks;
+    if (!(fps >= 1 && fps <= 240)) return "";
+    const num = samples * timescale;
+    const g = gcd(num, ticks);
+    return `${num / g}/${ticks / g}`;
+  } catch {
+    return "";
+  }
+}
+
 function audioOnlyMp4(buf, { moov, kids, audio }) {
   if (!audio) return null;
   const keep = kids.filter((k) => k.type !== "trak" || k.start === audio.trak.start);
@@ -371,7 +412,7 @@ export async function stageVvcInput(stream, signal) {
     fs.writeFileSync(vFile, annex);
     if (audio) fs.writeFileSync(aFile, audio);
     throwIfAborted(signal);
-    return { dir, vFile, aFile, kind: "vvc", hasAudio: Boolean(audio), bytesIn: buf.length };
+    return { dir, vFile, aFile, kind: "vvc", hasAudio: Boolean(audio), bytesIn: buf.length, frameRate: vvcFrameRate(buf, layout.video) };
   } catch (error) {
     // 写临时文件失败必须清掉刚建的目录，否则每次失败都泄漏一个 hg-tc-*。
     removeStageDirSync(dir);
@@ -570,7 +611,8 @@ export function h264Args(staged, options) {
     args.push(...video, "-c:a", "copy");
     return args;
   }
-  const args = ["-hide_banner", "-v", "error", "-nostdin", ...prefix, "-f", "vvc", "-i", vFile];
+  const rateArgs = staged && staged.frameRate ? ["-framerate", String(staged.frameRate)] : [];
+  const args = ["-hide_banner", "-v", "error", "-nostdin", ...prefix, "-f", "vvc", ...rateArgs, "-i", vFile];
   if (hasAudio) args.push("-i", aFile);
   args.push("-map", "0:v:0");
   if (hasAudio) args.push("-map", "1:a:0");

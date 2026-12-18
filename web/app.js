@@ -259,7 +259,11 @@
   function putJson(path, body) {
     return request(path, null, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body || {}) });
   }
-  function deleteJson(path) { return request(path, null, { method: 'DELETE', headers: { 'Content-Type': 'application/json' } }); }
+  function deleteJson(path, body) {
+    var o = { method: 'DELETE', headers: { 'Content-Type': 'application/json' } };
+    if (body !== undefined) o.body = JSON.stringify(body || {});
+    return request(path, null, o);
+  }
 
   // 顶部版本标识：从 /health 读取服务端实际版本，避免前端硬编码与镜像版本脱节。
   // 同时记住首次拿到的版本：PWA 窗口常驻时 app.js 不会自动更新，回到前台再比对，
@@ -419,6 +423,7 @@
     // 账号分组：未登录显示「登录 / 注册」，已登录显示「用户名 / 退出」。
     var reg = $('btnRegister'); if (reg) reg.classList.toggle('hidden', logged);
     var out = $('btnLogout'); if (out) out.classList.toggle('hidden', !logged);
+    var del = $('btnDeleteAccount'); if (del) del.classList.toggle('hidden', !logged);
   }
   function refreshMe() {
     if (!userToken()) { state.user = null; renderAccount(); return Promise.resolve(null); }
@@ -511,6 +516,41 @@
       loadRate(); applyRate(); // 退出后回到未登录（访客）的倍速偏好
       renderAccount(); updateDetailActions();
       toast('已退出登录（本机观看记录仍保留）');
+    });
+  }
+
+  // ---- 自助删除账号（issue #35） ----
+  // 只删当前登录账号；先验一次密码，成功后本地账号态/偏好一起清掉。
+  function openDeleteAccount() {
+    if (!state.user) { openAuth('login'); return; }
+    closeMenus(); closeMobileMenu();
+    $('delAccountName').textContent = state.user.username;
+    $('delAccountPass').value = '';
+    $('delAccountMsg').textContent = ''; $('delAccountMsg').classList.remove('err');
+    $('btnDelAccountOk').disabled = false;
+    $('delAccountModal').classList.remove('hidden');
+    setTimeout(function () { try { $('delAccountPass').focus(); } catch (e) {} }, 30);
+  }
+  function closeDeleteAccount() { $('delAccountModal').classList.add('hidden'); }
+  function confirmDeleteAccount() {
+    if (!state.user) { closeDeleteAccount(); return; }
+    var pw = $('delAccountPass').value || '', msg = $('delAccountMsg'), ok = $('btnDelAccountOk');
+    if (!pw) { msg.textContent = '请输入当前账号密码'; msg.classList.add('err'); $('delAccountPass').focus(); return; }
+    ok.disabled = true; msg.textContent = '正在删除…'; msg.classList.remove('err');
+    var uid = state.user.id, body = {}; body[PW_FIELD] = pw;
+    deleteJson('/api/auth/me', body).then(function () {
+      clearTimeout(pushTimer); pushTimer = 0; pushQueue = null; pushLast = 0;
+      setUserToken(''); state.user = null; state.favs = []; state.follows = []; setFollowBadge(0);
+      histClear();
+      try { localStorage.removeItem(RATE_KEY + ':u' + uid); } catch (e) {}
+      closeDeleteAccount();
+      loadRate(); applyRate(); renderAccount(); updateDetailActions();
+      if (state.detail) updateResumeBar(state.detail);
+      toast('账号已删除，相关数据已清除');
+    }).catch(function (e) {
+      ok.disabled = false;
+      msg.textContent = (e && e.message) ? e.message : '删除失败，请稍后重试';
+      msg.classList.add('err');
     });
   }
 
@@ -1430,7 +1470,7 @@
     var job = st.job || {};
     var boot = st.lastBoot || null;
     if (!st.configured) {
-      return { kind: 'warn', text: '当前实例未配置更新源。镜像默认通过 UPDATE_REPO 指向 GitHub Releases；源码运行时可设置 UPDATE_REPO 或 UPDATE_MANIFEST_URL 后重启。' };
+      return { kind: 'warn', text: '当前实例未配置更新源。镜像默认通过 UPDATE_REPO 指向 GitHub Releases；源码运行时可设置 UPDATE_REPO 或 UPDATE_MANIFEST_URL 后重启。也可以在下方「手动离线更新」选择已下载的清单与补丁包上传。' };
     }
     if (job.phase === 'error') return otaErrorNotice(st, job);
     if (boot && boot.rolledBack === false) {
@@ -1449,7 +1489,7 @@
       return { kind: '', text: '发现新版本 v' + latest.version + '。应用会重启服务，通常中断数秒。' };
     }
     if (st.lastError) {
-      return { kind: 'warn', text: '检查更新失败：' + st.lastError + '。可重试、改用镜像线路，或设置 UPDATE_GITHUB_TOKEN 提高 GitHub 配额。' };
+      return { kind: 'warn', text: '检查更新失败：' + st.lastError + '。可重试、改用镜像线路、设置 UPDATE_GITHUB_TOKEN 提高 GitHub 配额，或使用下方「手动离线更新」。' };
     }
     return { kind: '', text: '' };
   }
@@ -1560,6 +1600,17 @@
     $('btnOtaCheck').disabled = !configured || busy || !!st.pending;
     $('btnOtaApply').disabled = !configured || busy || !!st.pending || !!st.restartRequired || !(latest && latest.available);
     $('btnOtaRollback').disabled = busy || !!st.pending || !(st.applied && st.applied.length);
+    // 手动离线更新不依赖 configured；有链接时优先用状态里的发布页，其次由已配置仓库推导。
+    var manualLink = '';
+    var latestHtml = (latest && latest.htmlUrl) || '';
+    if (/^https?:\/\//i.test(latestHtml)) manualLink = latestHtml;
+    else if (configured && /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(String(st.repo || ''))) manualLink = 'https://github.com/' + st.repo + '/releases/latest';
+    var dl = $('otaManualDownload');
+    if (manualLink) { dl.href = manualLink; dl.classList.remove('hidden'); }
+    else { dl.removeAttribute('href'); dl.classList.add('hidden'); }
+    var manualLocked = busy || !!state.ota.busy || !!st.pending || !!st.restartRequired;
+    $('btnOtaUpload').disabled = manualLocked;
+    ['otaManifestFile', 'otaArchiveFile'].forEach(function (id) { $(id).disabled = manualLocked; });
 
     var notice = otaNoticeForStatus(st);
     otaSetNotice(notice.text, notice.kind);
@@ -1672,7 +1723,7 @@
   function otaPost(path, body) {
     if (state.ota.busy) return Promise.resolve(null);
     state.ota.busy = true;
-    var buttons = ['btnOtaCheck', 'btnOtaApply', 'btnOtaRollback', 'btnOtaFactory'];
+    var buttons = ['btnOtaCheck', 'btnOtaApply', 'btnOtaRollback', 'btnOtaFactory', 'btnOtaUpload', 'otaManifestFile', 'otaArchiveFile'];
     buttons.forEach(function (id) { var b = $(id); if (b) b.disabled = true; });
     return postJson(path, body || {}).then(function (r) {
       state.ota.busy = false;
@@ -1707,6 +1758,38 @@
     otaSetNotice('正在下载并校验补丁…');
     otaPost('/api/update/apply').then(function (r) {
       if (r) { toast('补丁已开始应用'); loadOtaStatus(true); startOtaPoll(); }
+    });
+  }
+  // 手动离线更新：把两个本地文件作为同一 multipart 请求上传，服务端验签/哈希后进入与在线更新相同的应用链路。
+  function otaUpload() {
+    if (state.ota.busy) return;
+    var st = state.ota.status || {};
+    if (st.pending || st.restartRequired) { otaSetNotice('已有补丁等待重启确认，暂不能再上传更新包。', 'warn'); return; }
+    var mf = $('otaManifestFile');
+    var af = $('otaArchiveFile');
+    var manifestFile = mf && mf.files && mf.files[0];
+    var archiveFile = af && af.files && af.files[0];
+    if (!manifestFile || !archiveFile) { otaSetNotice('请同时选择更新清单（update-manifest.json）和补丁包（.tar.gz）。', 'err'); return; }
+    if (manifestFile.size === 0) { otaSetNotice('更新清单不能为空。', 'err'); return; }
+    if (manifestFile.size > 2 * 1024 * 1024) { otaSetNotice('更新清单不能超过 2 MB。', 'err'); return; }
+    if (archiveFile.size === 0) { otaSetNotice('补丁包不能为空。', 'err'); return; }
+    if (archiveFile.size > 64 * 1024 * 1024) { otaSetNotice('补丁包不能超过 64 MB。', 'err'); return; }
+    if (!window.confirm('上传并校验更新包后，服务会重启一次，播放会短暂中断。\n\n仍需签名与内容校验，继续？')) return;
+    var form = new FormData();
+    form.append('manifest', manifestFile, manifestFile.name || 'update-manifest.json');
+    form.append('archive', archiveFile, archiveFile.name || 'patch.tar.gz');
+    state.ota.busy = true;
+    ['btnOtaCheck', 'btnOtaApply', 'btnOtaRollback', 'btnOtaFactory', 'btnOtaUpload', 'otaManifestFile', 'otaArchiveFile'].forEach(function (id) { var b = $(id); if (b) b.disabled = true; });
+    otaSetNotice('正在上传并校验更新包…');
+    request('/api/update/upload', null, { method: 'POST', body: form, timeoutMs: 300000 }).then(function () {
+      state.ota.busy = false;
+      mf.value = ''; af.value = '';
+      toast('更新包已上传，正在校验');
+      loadOtaStatus(true).then(function () { startOtaPoll(); });
+    }).catch(function (e) {
+      state.ota.busy = false;
+      loadOtaHint();
+      return loadOtaStatus(true).then(function () { otaSetNotice((e && e.message) || '上传更新包失败', 'err'); });
     });
   }
   function otaRollback() {
@@ -5097,6 +5180,7 @@
   $('btnLogout').addEventListener('click', function () {
     if (window.confirm('退出登录？本机观看记录会保留。')) logout();
   });
+  $('btnDeleteAccount').addEventListener('click', openDeleteAccount);
   $('btnFavs').addEventListener('click', openFavs);
   $('btnFollows').addEventListener('click', openFollows);
   $('btnDownloads').addEventListener('click', openDownloads);
@@ -5121,6 +5205,9 @@
   $('gateInput').addEventListener('keydown', function (e) { if (e.key === 'Enter') submitGate(); });
   $('btnAuthCancel').addEventListener('click', closeAuth);
   $('btnAuthOk').addEventListener('click', doAuth);
+  $('btnDelAccountCancel').addEventListener('click', closeDeleteAccount);
+  $('btnDelAccountOk').addEventListener('click', confirmDeleteAccount);
+  $('delAccountPass').addEventListener('keydown', function (e) { if (e.key === 'Enter') confirmDeleteAccount(); });
   $('authPass').addEventListener('keydown', function (e) { if (e.key === 'Enter') doAuth(); });
   $('dFav').addEventListener('click', function () { if (state.detail) toggleFav(detailItem()); });
   $('dFollow').addEventListener('click', function () { if (state.detail) toggleFollow(detailItem()); });
@@ -5238,6 +5325,8 @@
   if (btnOtaRollback) btnOtaRollback.addEventListener('click', otaRollback);
   var btnOtaFactory = $('btnOtaFactory');
   if (btnOtaFactory) btnOtaFactory.addEventListener('click', otaFactory);
+  var btnOtaUpload = $('btnOtaUpload');
+  if (btnOtaUpload) btnOtaUpload.addEventListener('click', otaUpload);
   var otaLineGroup = $('otaLineGroup');
   if (otaLineGroup) otaLineGroup.addEventListener('click', function (e) {
     var item = e.target && e.target.closest ? e.target.closest('[data-line]') : null;

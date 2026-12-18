@@ -29,10 +29,10 @@ const PUBLIC_UPDATE_MIRROR_PREFIXES = [
   "https://gh-proxy.org/",
   "https://ghproxy.imciel.com/",
 ];
-const MAX_MANIFEST_BYTES = 2 * 1024 * 1024;
-const MAX_ARCHIVE_BYTES = 64 * 1024 * 1024;
-const MAX_UNPACKED_BYTES = 128 * 1024 * 1024;
-const MAX_FILES = 1000;
+export const MAX_MANIFEST_BYTES = 2 * 1024 * 1024;
+export const MAX_ARCHIVE_BYTES = 64 * 1024 * 1024;
+export const MAX_UNPACKED_BYTES = 128 * 1024 * 1024;
+export const MAX_FILES = 1000;
 const SCHEMA = 1;
 export const UPDATE_SIGNING_KEY_ID = "hongguo-ota-2026-12";
 export const UPDATE_SIGNING_PUBLIC_KEY = "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEA3EivKM642hvG2DvQNu5Xn/Dppud6yBoVJsh4QUBnLYA=\n-----END PUBLIC KEY-----\n";
@@ -1222,26 +1222,42 @@ export function createUpdater(options = {}) {
     return beginOp("apply");
   }
   // 令牌在进入时同步领取，并跨越 check 与下载/写入全程；其他 check/apply/rollback/tick 都不能插入。
-  async function runApply(token) {
+  async function runApply(token, supplied = null) {
     try {
-      // 先检查再进入 preparing：check() 自身也用 isBusy() 防重入，若先设 preparing 会被自己拦下。
-      if (!release || !latestAvailable()) await checkInternal({ force: true });
-      setJob({ phase: "preparing", startedAt: now(), finishedAt: 0, progress: 0, total: 0, message: "准备更新", error: "" });
-      const found = release;
-      if (!found || !latestAvailable()) {
-        throw err("UPDATE_NO_UPDATE", "当前已是最新版本");
+      let found;
+      let manifest;
+      let archive;
+      let staging;
+      if (supplied) {
+        // 手动上传的补丁已在 startUploadedApply 同步完成验签、哈希和版本检查，不再访问更新源。
+        setJob({ phase: "preparing", startedAt: now(), finishedAt: 0, progress: 0, total: 0, message: "准备更新", error: "" });
+        manifest = supplied.manifest;
+        archive = supplied.archive;
+        found = supplied.found || { manifest, tag: "manual", htmlUrl: manifest.htmlUrl || "" };
+        staging = path.join(updatesDir, "staging", manifest.version);
+        removeQuiet(staging);
+        fs.mkdirSync(path.join(staging, "payload"), { recursive: true });
+      } else {
+        // 先检查再进入 preparing：check() 自身也用 isBusy() 防重入，若先设 preparing 会被自己拦下。
+        if (!release || !latestAvailable()) await checkInternal({ force: true });
+        setJob({ phase: "preparing", startedAt: now(), finishedAt: 0, progress: 0, total: 0, message: "准备更新", error: "" });
+        found = release;
+        if (!found || !latestAvailable()) {
+          throw err("UPDATE_NO_UPDATE", "当前已是最新版本");
+        }
+        manifest = found.manifest;
+        staging = path.join(updatesDir, "staging", manifest.version);
+        removeQuiet(staging);
+        fs.mkdirSync(path.join(staging, "payload"), { recursive: true });
+        const archivePath = path.join(staging, "patch.tar.gz");
+        setJob({ phase: "downloading", message: "正在下载补丁 " + manifest.version, progress: 0, total: manifest.archive.size });
+        await downloadArchive(found, archivePath);
+        archive = fs.readFileSync(archivePath);
+        if (archive.length !== manifest.archive.size || sha256(archive) !== manifest.archive.sha256) {
+          throw err("UPDATE_DOWNLOAD", "补丁包完整性校验失败");
+        }
       }
-      const manifest = found.manifest;
-      const staging = path.join(updatesDir, "staging", manifest.version);
-      removeQuiet(staging);
-      fs.mkdirSync(path.join(staging, "payload"), { recursive: true });
-      const archivePath = path.join(staging, "patch.tar.gz");
-      setJob({ phase: "downloading", message: "正在下载补丁 " + manifest.version, progress: 0, total: manifest.archive.size });
-      await downloadArchive(found, archivePath);
-      const archive = fs.readFileSync(archivePath);
-      if (archive.length !== manifest.archive.size || sha256(archive) !== manifest.archive.sha256) {
-        throw err("UPDATE_DOWNLOAD", "补丁包完整性校验失败");
-      }
+      // 无论来源，后续都走同一套归档解包、白名单/哈希、语法、备份、回滚链路。
       setJob({ phase: "verifying", message: "正在校验补丁内容" });
       const entries = extractTarGz(archive);
       const expected = new Map(manifest.files.map((f) => [f.path, f]));
@@ -1332,6 +1348,30 @@ export function createUpdater(options = {}) {
     const promise = runApply(token);
     promise.catch(() => {});
     return { ok: true, started: true };
+  }
+  // 手动上传更新包：不依赖配置好的更新源，因此可以离线使用；但发布者签名、原始字节哈希、
+  // 路径白名单、语法检查与回滚仍全部复用在线更新的同一条链路。验证在领取任务前同步完成。
+  function startUploadedApply(input = {}) {
+    if (!input || typeof input !== "object" || Array.isArray(input)) throw err("UPDATE_BAD_MANIFEST", "更新清单格式错误");
+    let raw;
+    try { raw = JSON.parse(JSON.stringify(input.manifest)); }
+    catch { throw err("UPDATE_BAD_MANIFEST", "更新清单格式错误"); }
+    const manifest = trustedManifest(raw);
+    const archive = input.archive;
+    if (!Buffer.isBuffer(archive) || archive.length === 0) throw err("UPDATE_BAD_PATCH", "补丁包为空或格式错误");
+    if (archive.length !== manifest.archive.size || sha256(archive) !== manifest.archive.sha256) {
+      throw err("UPDATE_BAD_PATCH", "补丁包大小或 sha256 校验失败");
+    }
+    if (!isNewer(manifest.version, effectiveVersion())) {
+      throw err("UPDATE_NO_UPDATE", "上传的更新包版本必须高于当前版本（当前 " + effectiveVersion() + "）");
+    }
+    if (pending) throw err("UPDATE_PENDING", "已有补丁等待重启确认，暂不能再次更新");
+    if (isBusy()) throw err("UPDATE_BUSY", "更新任务正在进行中");
+    const token = beginOp("apply");
+    const found = { manifest, tag: "manual", htmlUrl: manifest.htmlUrl || "" };
+    const promise = runApply(token, { manifest, archive, found });
+    promise.catch(() => {});
+    return { ok: true, started: true, version: manifest.version };
   }
 
   async function rollback() {
@@ -1603,6 +1643,7 @@ export function createUpdater(options = {}) {
     updateInfo,
     check,
     startApply,
+    startUploadedApply,
     applyNow,
     rollback,
     restoreFactory,

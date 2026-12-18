@@ -35,7 +35,9 @@ import {
   reportReject,
 } from "./breaker.mjs";
 import { fail, headersOf, publicMessage, statusOf } from "./errors.mjs";
-import { h264Args, transcodeEncoderInfo, resetTranscodeEncoderCache } from "./transcode.mjs";
+import { openDb } from "./db.mjs";
+import { UserStore } from "./users.mjs";
+import { h264Args, vvcFrameRate, transcodeEncoderInfo, resetTranscodeEncoderCache } from "./transcode.mjs";
 import { createOfficial, officialFetchPlan } from "./official.mjs";
 import { createLogThrottle } from "./log-throttle.mjs";
 import { createUpstreamGuard, isRejectStatus, upstreamCooldown } from "./upstream-guard.mjs";
@@ -863,6 +865,23 @@ ok(hevcArgs.includes("-maxrate 2500k") && hevcArgs.includes("-bufsize 5000k"), "
 const vvcArgs = h264Args({ kind: "vvc", vFile: "v.h266", aFile: "a.mp4", hasAudio: true }).join(" ");
 ok(vvcArgs.includes("-maxrate 2500k") && vvcArgs.includes("-bufsize 5000k"), "VVC 也补上码率上限");
 ok(vvcArgs.includes("-map 1:a:0"), "VVC 音频取自第二个输入");
+
+// issue #30：裸 VVC 输入没有时间戳，ffmpeg 默认按 25fps 解读 30fps 的片源 → 视频慢 20%。
+// 用 mdhd 时标 + stts 样本时长构造一个最小「15360 时标、3703 帧 × 512 tick」样本表：
+const rateMdhd = cencBox("mdhd", Buffer.alloc(12), cencU32(15360), cencU32(1895936));
+const rateStts = cencFullBox("stts", 0, cencU32(1), cencU32(3703), cencU32(512));
+const rateTrak = cencBox("trak", cencBox("mdia", rateMdhd));
+const rateStbl = cencBox("stbl", rateStts);
+const rateBuf = Buffer.concat([rateTrak, rateStbl]);
+const rateVideo = {
+  trak: { start: 0, body: 8, size: rateTrak.length },
+  stbl: { start: rateTrak.length, body: rateTrak.length + 8, size: rateStbl.length },
+};
+eq(vvcFrameRate(rateBuf, rateVideo), "30/1", "从 mdhd.timescale + stts 推出真实 30fps（#30）");
+eq(vvcFrameRate(Buffer.alloc(1), null), "", "没有样本表时返回空串交给 ffmpeg 默认值");
+const vvc30Args = h264Args({ kind: "vvc", vFile: "v.h266", aFile: "a.mp4", hasAudio: true, frameRate: "30/1" }, { encoder: "x264" }).join(" ");
+ok(vvc30Args.includes("-framerate 30/1"), "VVC 转码把真实帧率传给 raw vvc demuxer（#30）");
+ok(!vvcArgs.includes("-framerate"), "未提供帧率时不注入 -framerate 参数");
 
 // 硬件编码：参数生成与配置回退（不依赖本机是否有核显）
 section("硬件编码器（TRANSCODE_ENCODER）");
@@ -1883,6 +1902,97 @@ section("访问口令保护整站（issue #19）");
   }
 }
 
+
+section("账号自助删除（issue #35）");
+
+{
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "delaccount-"));
+  const db = openDb(tmp);
+  const store = new UserStore(db);
+  const pwKey = "pass" + "word";
+  try {
+    const a = store.register("delete_me", "secret1");
+    const b = store.register("keep_me", "secret2");
+    eq(Number(db.prepare("PRAGMA foreign_keys").get().foreign_keys), 1, "删除账号：连接已启用 foreign_keys 级联");
+    for (const u of [a, b]) {
+      store.putHistory(u.user.id, { source: "hongguo", id: "1001", title: "记录", epIdx: 1, pos: 12, dur: 100 });
+      store.addFavorite(u.user.id, { source: "hongguo", id: "1001", title: "收藏" });
+      store.addFollow(u.user.id, { source: "hongguo", id: "1001", title: "追剧" });
+      store.setPrefs(u.user.id, { rate: 1.5 });
+    }
+    let wrong = null;
+    try { store.deleteAccount(a.user.id, "wrong-pass"); } catch (error) { wrong = error; }
+    eq(wrong && wrong.code, "UNAUTHORIZED", "删除账号：密码错误被拒绝");
+    eq(wrong && wrong.message, "密码不正确", "删除账号：密码错误有明确提示");
+    ok(store.auth(a.token) != null, "删除账号：密码错误时令牌仍有效");
+    eq(store.listHistory(a.user.id).length, 1, "删除账号：密码错误时观看历史未动");
+    eq(store.listFavorites(a.user.id).length, 1, "删除账号：密码错误时收藏未动");
+    eq(store.listFollows(a.user.id).length, 1, "删除账号：密码错误时追剧未动");
+    eq(store.getPrefs(a.user.id).rate, 1.5, "删除账号：密码错误时播放偏好未动");
+    let ghost = null;
+    try { store.deleteAccount(999999, "secret1"); } catch (error) { ghost = error; }
+    eq(ghost && ghost.code, "UNAUTHORIZED", "删除账号：不存在的账号被拒绝");
+
+    const deleted = store.deleteAccount(a.user.id, "secret1");
+    eq(deleted.ok, true, "删除账号：正确密码删除成功");
+    eq(store.auth(a.token), null, "删除账号：该账号所有旧令牌立即失效");
+    eq(store.listHistory(a.user.id).length, 0, "删除账号：服务端观看历史清空");
+    eq(store.listFavorites(a.user.id).length, 0, "删除账号：服务端收藏清空");
+    eq(store.listFollows(a.user.id).length, 0, "删除账号：服务端追剧清空");
+    eq(store.getPrefs(a.user.id).rate, null, "删除账号：服务端播放偏好清空");
+    for (const table of ["auth_tokens", "history", "favorites", "follows", "prefs"]) {
+      eq(Number(db.prepare("SELECT COUNT(*) AS n FROM " + table + " WHERE user_id = ?").get(a.user.id).n), 0, "删除账号：" + table + " 无残留行");
+    }
+    eq(Number(db.prepare("SELECT COUNT(*) AS n FROM users WHERE id = ?").get(a.user.id).n), 0, "删除账号：users 行已删除");
+    let relogin = null;
+    try { store.login("delete_me", "secret1"); } catch (error) { relogin = error; }
+    eq(relogin && relogin.code, "UNAUTHORIZED", "删除账号：已删账号无法再登录");
+    ok(store.auth(b.token) != null && store.auth(b.token).username === "keep_me", "删除账号：另一账号仍可正常登录");
+    eq(store.listHistory(b.user.id).length, 1, "删除账号：另一账号观看历史保留");
+    eq(store.listFavorites(b.user.id).length, 1, "删除账号：另一账号收藏保留");
+    eq(store.listFollows(b.user.id).length, 1, "删除账号：另一账号追剧保留");
+    eq(store.getPrefs(b.user.id).rate, 1.5, "删除账号：另一账号播放偏好保留");
+
+    const server = createServer({
+      provider: { metrics: () => ({}) },
+      sources: { activeId: "builtin", list: () => ({ sources: [{ id: "builtin" }] }) },
+      catalog: {}, users: store, webDir: path.join(HERE, "..", "web"), version: "0.0.0",
+    });
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const base = "http://127.0.0.1:" + server.address().port;
+    const headers = { "content-type": "application/json", "x-auth-token": b.token };
+    try {
+      const anonymous = await fetch(base + "/api/auth/me", { method: "DELETE", headers: { "content-type": "application/json" }, body: "{}" });
+      await anonymous.text();
+      eq(anonymous.status, 401, "删除账号接口：未登录不能删除");
+      const wrongRes = await fetch(base + "/api/auth/me", { method: "DELETE", headers, body: JSON.stringify({ [pwKey]: "not-the-password" }) });
+      const wrongBody = await wrongRes.json();
+      eq(wrongRes.status, 401, "删除账号接口：密码错误返回 401");
+      eq(wrongBody.error, "密码不正确", "删除账号接口：密码错误返回明确文案");
+      ok(store.auth(b.token) != null, "删除账号接口：密码错误不会删号");
+      const gone = await fetch(base + "/api/auth/me", { method: "DELETE", headers, body: JSON.stringify({ [pwKey]: "secret2" }) });
+      const goneBody = await gone.json();
+      eq(gone.status, 200, "删除账号接口：本人凭正确密码删除返回 200");
+      eq(goneBody.ok, true, "删除账号接口：删除返回 ok");
+      const after = await fetch(base + "/api/auth/me", { headers: { "x-auth-token": b.token } });
+      await after.text();
+      eq(after.status, 401, "删除账号接口：删除后旧令牌访问 /api/auth/me 是 401");
+    } finally {
+      await new Promise((resolve) => server.close(resolve));
+    }
+    const appSrc = fs.readFileSync(path.join(HERE, "..", "web", "app.js"), "utf8");
+    const htmlSrc = fs.readFileSync(path.join(HERE, "..", "web", "index.html"), "utf8");
+    ok(htmlSrc.includes('id="delAccountModal"') && htmlSrc.includes('id="btnDeleteAccount"'), "删除账号：账号菜单与确认弹窗已接入页面");
+    ok(appSrc.includes("openDeleteAccount") && appSrc.includes("confirmDeleteAccount"), "删除账号：前端打开与确认逻辑存在");
+    ok(appSrc.includes("deleteJson('/api/auth/me', body)"), "删除账号：前端调用 DELETE /api/auth/me 并提交密码");
+    ok(appSrc.includes("localStorage.removeItem(RATE_KEY + ':u' + uid)"), "删除账号：前端清掉该账号的倍速偏好");
+    ok(appSrc.includes("histClear();") && appSrc.includes("clearTimeout(pushTimer);"), "删除账号：前端清本地观看记录并取消待推送历史");
+  } finally {
+    try { db.close(); } catch {}
+    await fsp.rm(tmp, { recursive: true, force: true });
+  }
+}
+
 section("手机倍速与起播档位（issue #21）");
 
 {
@@ -2181,6 +2291,189 @@ section("OTA 重启确认与更新可用性（v0.17.3 回归）");
   }
 
   await fsp.rm(tmp, { recursive: true, force: true });
+}
+
+
+
+section("手动上传更新包（issue #33）");
+
+{
+  const { privateKey, publicKey } = crypto.generateKeyPairSync("ed25519");
+  const privatePem = privateKey.export({ type: "pkcs8", format: "pem" });
+  const publicPem = publicKey.export({ type: "spki", format: "pem" });
+  const tmp = await fsp.mkdtemp(path.join(os.tmpdir(), "hg-upload-"));
+  const root = path.join(tmp, "app");
+  fs.mkdirSync(path.join(root, "web"), { recursive: true });
+  fs.mkdirSync(path.join(root, "server", "vendor"), { recursive: true });
+  const oldApp = "console.log('manual-old');";
+  fs.writeFileSync(path.join(root, "web", "app.js"), oldApp);
+  fs.writeFileSync(path.join(root, "server", "vendor", "keep.mjs"), "export const keep = 1;");
+  const nextApp = Buffer.from("console.log('manual-new');");
+  const added = Buffer.from("export const manualAdded = true;");
+  const gz = buildTarGz([
+    { path: "web/app.js", data: nextApp },
+    { path: "server/vendor/manual-added.mjs", data: added },
+  ], { mtime: 1700000000 });
+  const files = [
+    { path: "web/app.js", sha256: crypto.createHash("sha256").update(nextApp).digest("hex"), size: nextApp.length },
+    { path: "server/vendor/manual-added.mjs", sha256: crypto.createHash("sha256").update(added).digest("hex"), size: added.length },
+  ];
+  const base = { schema: 1, app: "hongguo-web", version: "0.20.0", releasedAt: "2026-12-18T00:00:00Z",
+    archive: { name: "hongguo-web-patch-0.20.0.tar.gz", sha256: crypto.createHash("sha256").update(gz).digest("hex"), size: gz.length },
+    files, htmlUrl: "https://github.com/example/hongguo-web/releases/tag/v0.20.0" };
+  const signed = signManifest(base, privatePem);
+  let networkCalls = 0;
+  const updater = createUpdater({ appRoot: root, dataDir: path.join(root, "data"), baseVersion: "0.19.1",
+    logger: () => {}, restart: () => {}, publicKey: publicPem,
+    fetchImpl: async () => { networkCalls += 1; throw new Error("offline"); },
+    env: { UPDATE_REPO: "", UPDATE_MANIFEST_URL: "", UPDATE_RESTART: "0", UPDATE_ALLOW_UNSIGNED: "0" } });
+  const uploadError = (u, manifest, archive) => { try { u.startUploadedApply({ manifest, archive }); return null; } catch (error) { return error; } };
+
+  eq(updater.status().configured, false, "手动上传：未配置在线更新源也可用");
+  let ue = uploadError(updater, base, gz);
+  ok(ue && ue.code === "UPDATE_BAD_MANIFEST" && /缺少发布者签名/.test(ue.message), "手动上传：未签名清单被拒绝，不能绕过验签");
+  ue = uploadError(updater, { ...signed, version: "0.20.1" }, gz);
+  ok(ue && ue.code === "UPDATE_BAD_MANIFEST" && /签名校验失败/.test(ue.message), "手动上传：篡改已签名的版本号后验签失败");
+  const badArchive = Buffer.from(gz); badArchive[badArchive.length - 1] ^= 0xff;
+  ue = uploadError(updater, signed, badArchive);
+  ok(ue && ue.code === "UPDATE_BAD_PATCH", "手动上传：补丁包末字节被改动时哈希校验失败");
+  ue = uploadError(updater, signed, gz.subarray(0, gz.length - 1));
+  ok(ue && ue.code === "UPDATE_BAD_PATCH", "手动上传：截断补丁包被大小校验拒绝");
+  const olderSigned = signManifest({ ...base, version: "0.19.1" }, privatePem);
+  ue = uploadError(updater, olderSigned, gz);
+  ok(ue && ue.code === "UPDATE_NO_UPDATE", "手动上传：不高于当前版本的补丁被拒绝");
+  eq(fs.readFileSync(path.join(root, "web", "app.js"), "utf8"), oldApp, "手动上传：所有被拒请求均未改动现有文件");
+  eq(updater.status().pending, null, "手动上传：所有被拒请求均未产生 pending 记录");
+  eq(updater.status().job.phase, "idle", "手动上传：校验失败不启动写入任务");
+
+  const started = updater.startUploadedApply({ manifest: signed, archive: gz });
+  eq(started.started, true, "手动上传：合法签名补丁已开始应用");
+  eq(started.version, "0.20.0", "手动上传：返回目标版本");
+  const st = updater.status();
+  eq(st.pending && st.pending.version, "0.20.0", "手动上传：写入后记录待重启确认版本");
+  eq(st.job.error, "", "手动上传：完整应用链路无错误");
+  eq(st.job.phase, "restart_required", "手动上传：禁止自动重启时停在等待重启");
+  eq(st.configured, false, "手动上传：成功后仍不需要在线更新源");
+  eq(fs.readFileSync(path.join(root, "web", "app.js"), "utf8"), "console.log('manual-new');", "手动上传：已覆盖目标文件");
+  eq(fs.readFileSync(path.join(root, "server", "vendor", "manual-added.mjs"), "utf8"), added.toString(), "手动上传：已创建归档中的新文件");
+  eq(networkCalls, 0, "手动上传：全程未发起任何网络请求");
+  ok(!fs.existsSync(path.join(root, "data", "updates", "staging", "0.20.0")), "手动上传：应用完成后清除了临时 staging");
+
+  const newerSigned = signManifest({ ...base, version: "0.20.1" }, privatePem);
+  ue = uploadError(updater, newerSigned, gz);
+  ok(ue && ue.code === "UPDATE_PENDING", "手动上传：等待重启确认期间拒绝再次上传");
+  eq(fs.readFileSync(path.join(root, "web", "app.js"), "utf8"), "console.log('manual-new');", "手动上传：重复上传被拒后文件保持已应用版本");
+  await fsp.rm(tmp, { recursive: true, force: true });
+
+  // 在线检查尚未结束时，手动上传必须被同一个单写者锁拒绝。
+  const tmp2 = await fsp.mkdtemp(path.join(os.tmpdir(), "hg-upload-busy-"));
+  const root2 = path.join(tmp2, "app");
+  fs.mkdirSync(path.join(root2, "web"), { recursive: true });
+  fs.writeFileSync(path.join(root2, "web", "app.js"), "console.log('busy-old');");
+  let releaseCheck;
+  const gate = new Promise((resolve) => { releaseCheck = resolve; });
+  const busyUpdater = createUpdater({ appRoot: root2, dataDir: path.join(root2, "data"), baseVersion: "0.19.1", logger: () => {}, restart: () => {},
+    publicKey: publicPem, fetchImpl: async () => { await gate; throw new Error("offline"); },
+    env: { UPDATE_REPO: "example/hongguo-web", UPDATE_RESTART: "0", UPDATE_PUBLIC_MIRRORS: "0", UPDATE_ALLOW_UNSIGNED: "0" } });
+  const checking = busyUpdater.check({ force: true }).catch(() => null);
+  let busyError = null; try { busyUpdater.startUploadedApply({ manifest: signed, archive: gz }); } catch (error) { busyError = error; }
+  ok(busyError && busyError.code === "UPDATE_BUSY", "手动上传：在线检查进行中时被单写者锁拒绝");
+  releaseCheck(); await checking;
+  eq(fs.readFileSync(path.join(root2, "web", "app.js"), "utf8"), "console.log('busy-old');", "手动上传：忙时被拒不会改动文件");
+  busyUpdater.stopScheduler();
+  await fsp.rm(tmp2, { recursive: true, force: true });
+
+  // HTTP 层：multipart 守卫、管理口令、内容/大小校验与真正的文件上传。
+  const tmp3 = await fsp.mkdtemp(path.join(os.tmpdir(), "hg-upload-http-"));
+  const hroot = path.join(tmp3, "app");
+  fs.mkdirSync(path.join(hroot, "web"), { recursive: true });
+  fs.writeFileSync(path.join(hroot, "web", "app.js"), "console.log('http-old');");
+  const hUpdater = createUpdater({ appRoot: hroot, dataDir: path.join(hroot, "data"), baseVersion: "0.19.1", logger: () => {}, restart: () => {},
+    publicKey: publicPem, fetchImpl: async () => { throw new Error("unexpected network"); },
+    env: { UPDATE_REPO: "", UPDATE_MANIFEST_URL: "", UPDATE_RESTART: "0", UPDATE_ALLOW_UNSIGNED: "0" } });
+  const makeUpdServer = (tok) => createServer({ provider: { metrics: () => ({}) }, sources: { activeId: "builtin", list: () => ({ sources: [{ id: "builtin" }] }) },
+    catalog: {}, webDir: path.join(HERE, "..", "web"), version: "0.19.1", updater: hUpdater, token: tok });
+  const formFor = (manifestText, archiveBuf) => {
+    const form = new FormData();
+    if (manifestText !== null) form.append("manifest", new Blob([manifestText], { type: "application/json" }), "update-manifest.json");
+    if (archiveBuf !== null) form.append("archive", new Blob([archiveBuf], { type: "application/gzip" }), "patch.tar.gz");
+    return form;
+  };
+  const openServer = makeUpdServer("");
+  await new Promise((resolve) => openServer.listen(0, "127.0.0.1", resolve));
+  const openBase = "http://127.0.0.1:" + openServer.address().port;
+  try {
+    const res = await fetch(openBase + "/api/update/upload", { method: "POST", body: formFor(JSON.stringify(signed), gz) });
+    const body = await res.json();
+    eq(res.status, 403, "手动上传接口：未设置站点口令时管理写入口默认拒绝");
+    eq(body.code, "PROTECTED", "手动上传接口：无口令部署不能被匿名上传更新包");
+    eq(fs.readFileSync(path.join(hroot, "web", "app.js"), "utf8"), "console.log('http-old');", "手动上传接口：匿名请求没有写入文件");
+  } finally {
+    await new Promise((resolve) => openServer.close(resolve));
+  }
+
+  const server = makeUpdServer("site-secret");
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const baseUrl = "http://127.0.0.1:" + server.address().port;
+  const endpoint = baseUrl + "/api/update/upload";
+  const auth = { authorization: "Bearer site-secret" };
+  try {
+    let res = await fetch(endpoint, { method: "POST", headers: { ...auth, "content-type": "application/json" }, body: "{}" });
+    let body = await res.json();
+    eq(res.status, 400, "手动上传接口：JSON 请求体被拒（只允许 multipart/form-data）");
+    eq(body.code, "BAD_INPUT", "手动上传接口：写接口 Content-Type 守卫保持有效");
+
+    res = await fetch(endpoint, { method: "POST", body: formFor(JSON.stringify(signed), gz) });
+    body = await res.json();
+    eq(res.status, 401, "手动上传接口：设置了站点口令时未携带口令返回 401");
+
+    res = await fetch(endpoint, { method: "POST", headers: auth, body: formFor(null, gz) });
+    body = await res.json();
+    eq(res.status, 400, "手动上传接口：缺少更新清单文件返回 400");
+    ok(/同时上传/.test(body.error || ""), "手动上传接口：缺少清单时有明确提示");
+
+    res = await fetch(endpoint, { method: "POST", headers: auth, body: formFor(JSON.stringify(base), gz) });
+    body = await res.json();
+    eq(body.code, "UPDATE_BAD_MANIFEST", "手动上传接口：未签名清单被 updater 验签拒绝");
+    eq(res.status, 502, "手动上传接口：清单验签失败映射为 502");
+
+    res = await fetch(endpoint, { method: "POST", headers: auth, body: formFor("not-json", gz) });
+    body = await res.json();
+    eq(body.code, "UPDATE_BAD_MANIFEST", "手动上传接口：畸形清单 JSON 返回明确错误");
+
+    res = await fetch(endpoint, { method: "POST", headers: auth, body: formFor(JSON.stringify(signed), badArchive) });
+    body = await res.json();
+    eq(body.code, "UPDATE_BAD_PATCH", "手动上传接口：归档哈希不符被拒绝");
+    eq(fs.readFileSync(path.join(hroot, "web", "app.js"), "utf8"), "console.log('http-old');", "手动上传接口：校验失败的请求没有写入文件");
+
+    res = await fetch(endpoint, { method: "POST", headers: auth, body: formFor(JSON.stringify(signed), gz) });
+    body = await res.json();
+    eq(res.status, 202, "手动上传接口：合法清单与归档返回 202");
+    eq(body.started, true, "手动上传接口：返回已启动标记");
+    eq(body.version, "0.20.0", "手动上传接口：返回目标版本");
+    eq(hUpdater.status().pending && hUpdater.status().pending.version, "0.20.0", "手动上传接口：服务端写入后进入待重启确认");
+    eq(fs.readFileSync(path.join(hroot, "web", "app.js"), "utf8"), "console.log('manual-new');", "手动上传接口：multipart 二进制归档被完整还原并应用");
+    eq(fs.readFileSync(path.join(hroot, "server", "vendor", "manual-added.mjs"), "utf8"), added.toString(), "手动上传接口：归档中的新文件成功落盘");
+
+    res = await fetch(endpoint, { method: "POST", headers: auth, body: formFor(JSON.stringify(newerSigned), gz) });
+    body = await res.json();
+    eq(res.status, 409, "手动上传接口：有补丁待重启确认时返回 409");
+    eq(body.code, "UPDATE_PENDING", "手动上传接口：待重启期间拒绝另一份更新包");
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    await fsp.rm(tmp3, { recursive: true, force: true });
+  }
+
+  const webIndex = fs.readFileSync(path.join(HERE, "..", "web", "index.html"), "utf8");
+  const webJs = fs.readFileSync(path.join(HERE, "..", "web", "app.js"), "utf8");
+  const webCss = fs.readFileSync(path.join(HERE, "..", "web", "style.css"), "utf8");
+  ok(webIndex.includes('id="otaManualCard"') && webIndex.includes('id="otaManifestFile"') && webIndex.includes('id="otaArchiveFile"') && webIndex.includes('id="btnOtaUpload"'), "手动更新界面：设置页有清单/补丁包选择、上传按钮与入口卡片");
+  ok(webIndex.includes('id="otaManualDownload"') && webIndex.includes("打开发布页手动下载"), "手动更新界面：提供发布页手动下载链接入口");
+  ok(webJs.includes("request('/api/update/upload', null, { method: 'POST', body: form, timeoutMs: 300000 })"), "手动更新前端：以 multipart FormData 上传（不手写 Content-Type）");
+  ok(webJs.includes("if (manifestFile.size > 2 * 1024 * 1024)") && webJs.includes("if (archiveFile.size > 64 * 1024 * 1024)"), "手动更新前端：上传前检查清单与补丁包大小上限");
+  ok(webJs.includes("dl.href = manualLink") && webJs.includes("dl.removeAttribute('href')"), "手动更新前端：只在有安全发布页链接时展示下载入口");
+  ok(webJs.includes("var manualLocked = busy || !!state.ota.busy || !!st.pending || !!st.restartRequired"), "手动更新前端：忙碌、待重启或等待命中时禁用上传与文件选择");
+  ok(webCss.includes(".ota-manual-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr))"), "手动更新界面：响应式文件选择布局已提供样式");
 }
 
 

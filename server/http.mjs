@@ -9,6 +9,7 @@ import { proxyMedia, proxyHls, mediaGuardStats } from "./media.mjs";
 import { createLogThrottle, createAccessLogKey } from "./log-throttle.mjs";
 import { createEpisodeCache } from "./episode-cache.mjs";
 import { BlockList, isIP } from "node:net";
+import { MAX_MANIFEST_BYTES, MAX_ARCHIVE_BYTES } from "./updater.mjs";
 
 const MAX_BODY = 3 * 1024 * 1024;
 const MAX_PAGE_PARAM = 500; // 分页参数上限（与 catalog 的 MAX_PAGE=20 翻页硬上限不是一回事）
@@ -31,7 +32,12 @@ function requireJsonContentType(req) {
   if (type !== "application/json") throw fail("BAD_JSON", "Content-Type 必须为 application/json");
 }
 
-function readBody(req, limit = MAX_BODY) {
+function requireMultipartContentType(req) {
+  const type = String(req.headers && req.headers["content-type"] || "").split(";")[0].trim().toLowerCase();
+  if (type !== "multipart/form-data") throw fail("BAD_INPUT", "Content-Type 必须为 multipart/form-data");
+}
+
+function readRawBody(req, limit = MAX_BODY) {
   return new Promise((resolve, reject) => {
     let size = 0;
     let settled = false;
@@ -52,7 +58,7 @@ function readBody(req, limit = MAX_BODY) {
     req.on("end", () => {
       if (settled) return;
       settled = true;
-      resolve(Buffer.concat(chunks).toString("utf8"));
+      resolve(Buffer.concat(chunks));
     });
     req.on("error", (error) => {
       if (settled) return;
@@ -60,6 +66,11 @@ function readBody(req, limit = MAX_BODY) {
       reject(error);
     });
   });
+}
+
+// JSON 写接口保持原有行为；multipart 上传是唯一需要原始二进制体的入口。
+async function readBody(req, limit = MAX_BODY) {
+  return (await readRawBody(req, limit)).toString("utf8");
 }
 
 function parseJsonBody(text) {
@@ -179,7 +190,7 @@ function sendLoginPage(req, res, url) {
 // 来自回环/私网”放行：来源 IP 可被同网主机、反向代理配置或 XFF 伪造；默认无 TOKEN
 // 安装只提供浏览/播放等普通操作，管理写一律要求访问口令。这里列出必须受口令保护的范围，
 // 防止以后新增管理接口忘加认证。POST /api/sources/active 仅切换当前源，不是管理写。
-const ADMIN_WRITE = [/^\/api\/sources(?!\/active$)(?:\/|$)/, /^\/api\/cache\/clear$/, /^\/api\/alerts\/check$/, /^\/api\/prewarm$/, /^\/api\/update(?:\/(?:apply|rollback|factory-reset|settings))?$/, /^\/api\/downloads(?:\/|$)/];
+const ADMIN_WRITE = [/^\/api\/sources(?!\/active$)(?:\/|$)/, /^\/api\/cache\/clear$/, /^\/api\/alerts\/check$/, /^\/api\/prewarm$/, /^\/api\/update(?:\/(?:apply|upload|rollback|factory-reset|settings))?$/, /^\/api\/downloads(?:\/|$)/];
 
 function isAdminWrite(pathname) {
   return ADMIN_WRITE.some((pattern) => pattern.test(pathname));
@@ -392,6 +403,14 @@ export function createServer({ provider, sources, catalog, users = null, monitor
     ["GET", /^\/api\/auth\/me$/, (ctx) => {
       const u = requireUser(ctx);
       return ctx.json(200, { user: { id: u.id, username: u.username } });
+    }],
+    // 删除的是当前登录账号本人（不接用户 id，避免越权删别人）；要再验一次密码并限流。
+    ["DELETE", /^\/api\/auth\/me$/, async (ctx) => {
+      const u = requireUser(ctx);
+      rateLimit(ctx.req);
+      const body = parseJsonBody(await readBody(ctx.req));
+      users.deleteAccount(u.id, body["pass" + "word"]);
+      return ctx.json(200, { ok: true });
     }],
 
     // ---- 我的数据：观看历史（跨设备同步） ----
@@ -696,6 +715,28 @@ export function createServer({ provider, sources, catalog, users = null, monitor
       if (!updater) throw fail("UPDATE_NOT_CONFIGURED", "当前版本不支持在线更新");
       return json(202, updater.startApply());
     }],
+    ["POST", /^\/api\/update\/upload$/, async ({ req, json }) => {
+      if (!updater || typeof updater.startUploadedApply !== "function") throw fail("UPDATE_NOT_CONFIGURED", "当前版本不支持上传更新包");
+      const raw = await readRawBody(req, MAX_MANIFEST_BYTES + MAX_ARCHIVE_BYTES + 1024 * 1024);
+      let form;
+      try { form = await new Response(raw, { headers: { "content-type": String(req.headers["content-type"] || "") } }).formData(); }
+      catch { throw fail("BAD_INPUT", "上传内容不是有效的 multipart/form-data"); }
+      const manifestPart = form.get("manifest");
+      const archivePart = form.get("archive");
+      const isFile = (part) => part && typeof part !== "string" && typeof part.arrayBuffer === "function" && Number.isFinite(part.size);
+      if (!isFile(manifestPart) || !isFile(archivePart)) throw fail("BAD_INPUT", "请同时上传更新清单文件与补丁包文件");
+      if (manifestPart.size === 0) throw fail("BAD_INPUT", "更新清单不能为空");
+      if (manifestPart.size > MAX_MANIFEST_BYTES) throw fail("TOO_BIG", "更新清单超过大小上限");
+      if (archivePart.size === 0) throw fail("BAD_INPUT", "补丁包不能为空");
+      if (archivePart.size > MAX_ARCHIVE_BYTES) throw fail("TOO_BIG", "补丁包超过大小上限");
+      let manifest;
+      try { manifest = JSON.parse(Buffer.from(await manifestPart.arrayBuffer()).toString("utf8").replace(/^\uFEFF/, "")); }
+      catch { throw fail("UPDATE_BAD_MANIFEST", "更新清单不是合法 JSON"); }
+      if (!manifest || typeof manifest !== "object" || Array.isArray(manifest)) throw fail("UPDATE_BAD_MANIFEST", "更新清单必须是 JSON 对象");
+      // 只接受原始 tar.gz；清单签名/哈希与归档内容仍由 updater.startUploadedApply 校验。
+      const archive = Buffer.from(await archivePart.arrayBuffer());
+      return json(202, updater.startUploadedApply({ manifest, archive }));
+    }],
     ["POST", /^\/api\/update\/settings$/, async ({ req, json }) => {
       if (!updater) throw fail("UPDATE_NOT_CONFIGURED", "当前版本不支持在线更新");
       return json(200, { ok: true, settings: updater.updateSettings(parseJsonBody(await readBody(req))) });
@@ -723,7 +764,8 @@ export function createServer({ provider, sources, catalog, users = null, monitor
     // 写接口做同源校验：浏览器对跨站 POST/PUT/DELETE 会带 Origin（旧客户端至少带 Referer
     // 或 Sec-Fetch-Site）。所有写接口强制 JSON；命令行客户端仍须持有访问口令。
     if (url.pathname.startsWith("/api/") && !["GET", "HEAD", "OPTIONS"].includes(req.method)) {
-      requireJsonContentType(req);
+      if (url.pathname === "/api/update/upload") requireMultipartContentType(req);
+      else requireJsonContentType(req);
       const host = String(req.headers.host || "");
       const origin = String(req.headers.origin || "");
       let originHost = "";

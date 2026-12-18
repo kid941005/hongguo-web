@@ -55,6 +55,7 @@
           <button id="btnAccount" class="menuitem" type="button" title="登录（多设备同步）">👤 登录</button>
           <button id="btnRegister" class="menuitem" type="button" title="注册新账号">注册</button>
           <button id="btnLogout" class="menuitem hidden" type="button" title="退出登录">退出</button>
+          <button id="btnDeleteAccount" class="menuitem hidden" type="button" title="删除当前账号与相关数据">删除账号</button>
           <button id="btnAccessToken" class="menuitem hidden" type="button" title="设置站点访问口令">🔑 口令</button>
           <button id="btnSettings" class="menuitem" type="button" title="系统设置：轻量热更新、更新线路与策略">⚙ 系统设置</button>
         </div>
@@ -227,6 +228,20 @@
           <button id="btnOtaApply" class="btn" type="button" disabled>立即应用</button>
         </div>
         <p class="ota-hint">应用后服务会自动重启，期间播放会短暂中断（通常数秒）。重启并监听成功后约 20 秒记为生效；期间再次重启不会回滚，只有新版本启动失败才会自动还原。</p>
+      </section>
+
+      <section id="otaManualCard" class="ota-card ota-card-wide">
+        <div class="ota-card-head"><h2>手动离线更新</h2><span class="ota-mini">无需在线更新源</span></div>
+        <p class="ota-hint">在线更新失败时，可从发布页手动下载 <code>update-manifest.json</code> 和同版本的 <code>.tar.gz</code> 补丁包，一起选择上传。仍需通过发布者签名、SHA-256 与路径白名单校验，写入前会备份旧文件。</p>
+        <div class="ota-manual-grid">
+          <label class="ota-file" for="otaManifestFile"><span>1. 更新清单（update-manifest.json）</span><input id="otaManifestFile" type="file" accept=".json,application/json"></label>
+          <label class="ota-file" for="otaArchiveFile"><span>2. 补丁包（hongguo-web-patch-*.tar.gz）</span><input id="otaArchiveFile" type="file" accept=".tar.gz,.tgz,application/gzip,application/x-gzip"></label>
+        </div>
+        <div class="ota-actions">
+          <a id="otaManualDownload" class="btn ghost hidden" target="_blank" rel="noopener noreferrer">打开发布页手动下载</a>
+          <button id="btnOtaUpload" class="btn" type="button" disabled>上传并校验更新包</button>
+        </div>
+        <p id="otaManualHint" class="ota-hint">请选择同一版本的清单与补丁包。上传成功后服务会自动重启；若新版本启动失败，将自动回滚。</p>
       </section>
 
       <section class="ota-card">
@@ -455,6 +470,21 @@
       <button id="btnAuthOk" class="btn">登录</button>
     </div>
     <div id="authMsg" class="impmsg"></div>
+  </div>
+</div>
+
+
+<div id="delAccountModal" class="modal hidden">
+  <div class="modal-box narrow">
+    <h3>删除账号</h3>
+    <p class="hint">将永久删除当前账号 <b id="delAccountName"></b>，并清除服务端的观看历史、收藏、追剧和播放偏好，以及本机观看记录与倍速偏好。此操作不可恢复。</p>
+    <label class="lbl">当前账号密码</label>
+    <input id="delAccountPass" class="input" type="password" maxlength="64" autocomplete="current-password" placeholder="输入当前密码确认" />
+    <div class="modal-actions">
+      <button id="btnDelAccountCancel" class="btn ghost" type="button">取消</button>
+      <button id="btnDelAccountOk" class="btn ghost danger" type="button">确认删除</button>
+    </div>
+    <div id="delAccountMsg" class="impmsg"></div>
   </div>
 </div>
 
