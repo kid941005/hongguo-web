@@ -10,3 +10,4 @@ data-test/
 server/.venv/
 __pycache__/
 *.pyc
+*.py[cod]

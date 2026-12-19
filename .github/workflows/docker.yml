@@ -7,7 +7,8 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  # contents: write 用于在 tag 构建时创建/更新 GitHub Release 并上传 OTA 补丁资产。
+  contents: write
   packages: write
 
 jobs:
@@ -87,6 +88,11 @@ jobs:
           context: .
           platforms: linux/amd64,linux/arm64
           push: true
+          # APP_VERSION 写进镜像并作为 OTA 的出厂版本；UPDATE_REPO 让镜像默认知道
+          # 该去哪个 GitHub 仓库的 Releases 查更新（系统设置里可再改线路/策略）。
+          build-args: |
+            APP_VERSION=${{ steps.meta.outputs.version }}
+            UPDATE_REPO=${{ github.repository }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: |
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
@@ -94,3 +100,29 @@ jobs:
             org.opencontainers.image.licenses=GPL-3.0-only
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+      # tag 构建额外产出「轻量热更新补丁」：web/ 与 server/ 运行文件的 tar.gz + 清单，
+      # 客户端在「系统设置 → 轻量热更新」里检查、下载、校验并应用。edge 构建不发补丁。
+      - name: Build update patch
+        if: startsWith(github.ref, 'refs/tags/v')
+        id: patch
+        run: |
+          set -eu
+          version="${GITHUB_REF_NAME#v}"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          node scripts/make-update-manifest.mjs --version "${version}" --out dist
+
+      - name: Publish update assets to release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -eu
+          version="${{ steps.patch.outputs.version }}"
+          tag="v${version}"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" dist/hongguo-web-patch-*.tar.gz dist/update-manifest.json --clobber
+          else
+            gh release create "$tag" dist/hongguo-web-patch-*.tar.gz dist/update-manifest.json \
+              --title "v${version}" --generate-notes
+          fi

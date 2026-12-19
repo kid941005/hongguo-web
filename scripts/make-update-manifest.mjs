@@ -1,0 +1,83 @@
+#!/usr/bin/env node
+// 生成轻量热更新补丁：把 web/ 与 server/ 的运行文件打成 tar.gz，并写出 update-manifest.json。
+// 发布流程（GitHub Actions 里自动执行）：
+//   node scripts/make-update-manifest.mjs --version 0.14.42 --out dist
+// 产物：
+//   dist/hongguo-web-patch-0.14.42.tar.gz
+//   dist/update-manifest.json   ← 作为 Release 资产上传，客户端据此校验与下载
+//
+// 只打包「允许热更」的文件（见 server/updater.mjs 的 isAllowedPath）：
+//   web/**（静态资源）、server/**/*.mjs|cjs（含 sources/sign/scripts/vendor 子目录）
+// 永不打包 bootstrap 文件（server/updater.mjs、server/start.mjs），否则失败时无法回滚。
+import fs from "node:fs";
+import path from "node:path";
+import crypto from "node:crypto";
+import { fileURLToPath } from "node:url";
+import { buildTarGz, listPayloadFiles, validateManifest } from "../server/updater.mjs";
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const APP_ROOT = path.resolve(HERE, "..");
+
+function arg(name, fallback = "") {
+  const i = process.argv.indexOf("--" + name);
+  if (i < 0) return fallback;
+  const v = process.argv[i + 1];
+  return v && !v.startsWith("--") ? v : fallback;
+}
+
+const version = String(arg("version", "")).replace(/^v/, "").trim();
+if (!version) {
+  console.error("用法：node scripts/make-update-manifest.mjs --version <x.y.z> [--out dist] [--notes 文本]");
+  process.exit(1);
+}
+if (!/^[0-9A-Za-z][0-9A-Za-z._+-]{0,63}$/.test(version)) {
+  console.error("版本号不合法：" + version);
+  process.exit(1);
+}
+const outDir = path.resolve(APP_ROOT, arg("out", "dist"));
+const notes = arg("notes", "");
+
+const files = listPayloadFiles(APP_ROOT);
+if (!files.length) {
+  console.error("没有找到可打包的运行文件（web/ 与 server/）");
+  process.exit(1);
+}
+
+const entries = files.map((rel) => ({
+  path: rel,
+  data: fs.readFileSync(path.join(APP_ROOT, rel.split("/").join(path.sep))),
+}));
+const archive = buildTarGz(entries);
+const archiveName = "hongguo-web-patch-" + version + ".tar.gz";
+const manifest = {
+  schema: 1,
+  app: "hongguo-web",
+  version,
+  releasedAt: new Date().toISOString(),
+  notes,
+  archive: {
+    name: archiveName,
+    sha256: crypto.createHash("sha256").update(archive).digest("hex"),
+    size: archive.length,
+  },
+  files: entries.map((entry) => ({
+    path: entry.path,
+    sha256: crypto.createHash("sha256").update(entry.data).digest("hex"),
+    size: entry.data.length,
+  })),
+};
+// 自校验：生成出来的清单必须能通过客户端同一套校验，否则发出去就是坏补丁。
+validateManifest(manifest);
+
+fs.mkdirSync(outDir, { recursive: true });
+fs.writeFileSync(path.join(outDir, archiveName), archive);
+fs.writeFileSync(path.join(outDir, "update-manifest.json"), JSON.stringify(manifest, null, 2) + "\n");
+
+console.log(JSON.stringify({
+  event: "update_manifest_created",
+  version,
+  files: manifest.files.length,
+  bytes: archive.length,
+  archive: path.join(outDir, archiveName),
+  manifest: path.join(outDir, "update-manifest.json"),
+}));

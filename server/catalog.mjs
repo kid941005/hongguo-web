@@ -13,8 +13,6 @@ const HOME_STALE_MS = 6 * 60 * 60 * 1000;
 const HOME_CACHE_MAX = 16;
 const TIMEOUT_SEARCH = 60000;
 const TIMEOUT_AGGREGATE = 12000; // 聚合搜索单源上限：慢源不拖住整体
-// 模板/示例源不参与聚合，避免「示例剧」和 example.com 404 污染结果。
-const AGGREGATE_SKIP = new Set(["template", "maccms"]);
 const RECOMMEND_PER_PAGE = 24;
 // 翻页硬上限：任何列表翻到第 MAX_PAGE 页一律视为「没有下一页」。
 // 「本页有数据/本页条数 >= 24 就算还有下一页」这类恒真启发式是无限滚动的根源，统一在这里兜住。
@@ -24,8 +22,7 @@ const SEARCH_FALLBACK_REASON = "该源未按关键词检索，以下为源返回
 // 翻页记忆：同一「源 + 列表 + 关键词」记住各页 id，用来判断本页是否真的在推进。
 const PAGE_MEMORY_MAX = 64;
 const PAGE_MEMORY_PAGES = 8;
-// 跨源降级：主源取不到流时按剧名去其它源找同一部剧（模板/示例源不参与）。
-const FALLBACK_SKIP = new Set(["template", "maccms"]);
+// 跨源降级：主源取不到流时按剧名去其它源找同一部剧。
 const FALLBACK_TIMEOUT = 12000;
 const FALLBACK_MAX = 3;
 const FALLBACK_MIN_SCORE = 0.62;
@@ -576,6 +573,16 @@ export function createCatalog({ provider, sources }) {
     }
   }
 
+  // 完结判定：红果 badge（「全69集」/「更新至N集」）与 JS 源 remarks 同一套文案习惯。
+  // 返回 null 表示无法判断——前端仍允许逐集下载，只是不把按钮叫「下载全集」。
+  function finishedOf(...texts) {
+    const text = texts.filter(Boolean).join(" ");
+    if (!text) return null;
+    if (/更新至|更新到|连载|未完结|未完|每周/.test(text)) return false;
+    if (/全\s*\d+\s*集|全集|完结|已完/.test(text)) return true;
+    return null;
+  }
+
   async function detail(sourceId, id) {
     const entry = entryOf(sourceId);
     if (entry.type === "builtin") {
@@ -616,6 +623,8 @@ export function createCatalog({ provider, sources }) {
         lines: episodes.length ? [{ flag: "hg", name: "红果（服务端解密）", episodes }] : [],
         episodes,
         seasons,
+        builtin: true,
+        finished: finishedOf(data.badge),
       };
     }
 
@@ -640,15 +649,18 @@ export function createCatalog({ provider, sources }) {
       tags: norm.tags,
       lines,
       episodes: lines.length ? lines[0].episodes : [],
+      builtin: false,
+      finished: finishedOf(norm.remarks, norm.title, norm.desc),
     };
   }
 
-  async function play(sourceId, { flag, id }) {
+  async function play(sourceId, { flag, id, direct = false }) {
     const entry = entryOf(sourceId);
     if (!id) throw fail("BAD_INPUT", "缺少剧集 id");
     if (entry.type === "builtin") {
       // 这里的 id 是「分集 id」（前端传 ep.id），不是剧集 id：
       // 上游 2026-11 起分集 id 是 v1_<base64url> token，不再是纯数字。
+      // isEpisodeId 同时接受数字 vid 与 v1_ token 两种形态。
       if (!isEpisodeId(id)) throw fail("BAD_INPUT", "剧集 id 无效");
       // 官方接口能取到真实多档（360P–1080P，全部 HEVC + CENC），服务端解密后按 Range 转发。
       // 菜单要如实反映可用档位：查不到档位时只列 360P 兼容档，不伪造点不开的高清项。
@@ -792,14 +804,18 @@ export function createCatalog({ provider, sources }) {
     const userAgent = headerValue(headers, "user-agent").replace(/[\r\n]/g, "").slice(0, 300);
     const encoded = encodeURIComponent(url);
     const proxyBase = type === "hls" ? "/api/hls?u=" : "/api/media?u=";
-    // 只回本站代理地址：源侧 headers（可能含源自己的 Authorization/Cookie）与上游直链
+    const proxyUrl =
+      proxyBase + encoded +
+      (referer ? "&r=" + encodeURIComponent(referer) : "") +
+      (userAgent ? "&ua=" + encodeURIComponent(userAgent) : "");
+    // 默认只回本站代理地址：源侧 headers（可能含源自己的 Authorization/Cookie）与上游直链
     // 都不该出现在 API 响应里，代理需要的信息已经编码进 url 的 r/ua 参数。
-    return {
-      type,
-      url: proxyBase + encoded +
-        (referer ? "&r=" + encodeURIComponent(referer) : "") +
-        (userAgent ? "&ua=" + encodeURIComponent(userAgent) : ""),
-    };
+    // 用户显式选择「直连优先」时（direct=1）才额外回上游直链与代理兜底地址：
+    // 前端先试直连，失败/跨域被拦时再自动切回 proxyUrl，NAS 上行只在那时产生。
+    if (direct && (type === "hls" || type === "mp4")) {
+      return { type, url, proxyUrl, direct: true };
+    }
+    return { type, url: proxyUrl };
   }
 
   // 播放降级：主源取不到流时，用剧名到其它源找同一部剧，返回可直接跳转的候选（含对应集序号）。
@@ -812,7 +828,7 @@ export function createCatalog({ provider, sources }) {
     const base = await withTimeout(detail(entry.id, targetId), 30000, "详情加载超时");
     const title = String(base.title || "").trim();
     if (!title) throw fail("EMPTY", "无法确定剧名，不能自动换源");
-    const others = sources.list().sources.filter((item) => item.id !== entry.id && !FALLBACK_SKIP.has(item.id));
+    const others = sources.list().sources.filter((item) => item.id !== entry.id);
     const found = await Promise.all(
       others.map(async (item) => {
         try {
@@ -853,7 +869,7 @@ export function createCatalog({ provider, sources }) {
   async function searchAll(keyword, page = 1) {
     const pageNo = Number(page) || 1;
     const groups = await Promise.all(
-      sources.list().sources.filter((source) => !AGGREGATE_SKIP.has(source.id)).map(async (source) => {
+      sources.list().sources.map(async (source) => {
         const started = Date.now();
         const kw = String(keyword == null ? "" : keyword);
         try {

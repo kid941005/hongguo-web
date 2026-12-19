@@ -11,9 +11,11 @@ import path from "node:path";
 import { fail } from "./errors.mjs";
 import { isEpisodeId } from "./util.mjs";
 import { QUALITIES } from "./stream.mjs";
-import { transcodeAvailable, stageVvcInput, stageHevcInput, stageHevcStream, pumpHevcStream, hevcTranscodeEnabled, dropStage, h264Args } from "./transcode.mjs";
+import { transcodeAvailable, transcodeEncoderInfo, stageVvcInput, stageHevcInput, stageHevcStream, pumpHevcStream, hevcTranscodeEnabled, dropStage, h264Args } from "./transcode.mjs";
 
 const FFMPEG = process.env.FFMPEG_PATH || "ffmpeg";
+// 2 秒一个分片：转码慢于播放时等待粒度更小，2× 倍速下的卡顿更短、起播也更快。
+const SEGMENT_SEC = 2;
 // 并发上限按 CPU 核数自适应：官方 5 档全是 HEVC/VVC，浏览器都解不了，
 // **每一档都必须服务端转码**，没有免转码的兜底档位 —— 槽位就是硬瓶颈。
 // 原来固定 2 路（8 核机器只跑 2 路），用户连续切集/降档时槽位立刻打满，
@@ -37,7 +39,7 @@ const SEGMENT_RE = /^seg_\d{5}\.m4s$/;
 const INIT_NAME = "init.mp4";
 const jobs = new Map();
 let running = 0;
-const STATS = { started: 0, done: 0, failed: 0, cancelled: 0, lastError: "", lastAt: 0 };
+const STATS = { started: 0, done: 0, failed: 0, cancelled: 0, encoderFallbacks: 0, lastError: "", lastAt: 0 };
 
 export function hlsTranscodeStats() {
   return { available: transcodeAvailable(), active: running, jobs: jobs.size, limit: MAX_CONCURRENT, queueWaitMs: QUEUE_WAIT_MS, ttlMs: TTL_MS, jobTimeoutMs: JOB_TIMEOUT_MS, idleMs: IDLE_MS, ...STATS };
@@ -80,7 +82,7 @@ function evictStaleRunning() {
   return true;
 }
 
-async function createJob({ provider, epId, quality, logger }) {
+async function createJob({ provider, epId, quality, logger, cache = null }) {
   const key = jobKey(epId, quality);
   const existing = jobs.get(key);
   if (existing) {
@@ -131,19 +133,24 @@ async function createJob({ provider, epId, quality, logger }) {
     cancelled: false,
   };
   jobs.set(key, job);
+  const encInfo = transcodeEncoderInfo();
+  job.encoder = encInfo.active;
+  if (encInfo.configured !== encInfo.active) STATS.encoderFallbacks += 1;
   running += 1;
   STATS.started += 1;
-  job.promise = runJob(job, { provider, logger }).finally(() => {
+  job.promise = runJob(job, { provider, logger, cache }).finally(() => {
     running -= 1;
     job.touched = Date.now();
   });
   return job;
 }
 
-async function runJob(job, { provider, logger }) {
+async function runJob(job, { provider, logger, cache = null }) {
   let staged = null;
   try {
-    const stream = await provider.stream(job.epId, { quality: job.quality });
+    // 解密缓存里已经有完整文件时，转码直接读本地，不再重复取址/解密；没有才回上游。
+    let stream = cache ? await cache.open(job.epId, job.quality).catch(() => null) : null;
+    if (!stream) stream = await provider.stream(job.epId, { quality: job.quality });
     const codec = String(stream.codec || "").toLowerCase();
     // 官方高清通道不可用（限流/熔断）时，provider 会静默回落成 360P 的 H.264 兼容流。
     // 那不是 VVC/HEVC，硬拿去转码只会在 mp4 解析处报「找不到视频轨」，对用户毫无意义；
@@ -168,12 +175,12 @@ async function runJob(job, { provider, logger }) {
     return;
   }
   job.state = "running";
-  // 每 4 秒一个分片，并强制在 4 秒整数倍处插关键帧——否则 x264 默认 GOP 会让分片忽长忽短，
+  // 每 SEGMENT_SEC 秒一个分片，并强制在同样整数倍处插关键帧——否则 x264 默认 GOP 会让分片忽长忽短，
   // hls.js 的起播/拖动都会变慢。EVENT 类型清单允许播放中继续追加分片。
-  const args = h264Args(staged).concat([
-    "-force_key_frames", "expr:gte(t,n_forced*4)",
+  const args = h264Args(staged, { encoder: job.encoder }).concat([
+    "-force_key_frames", `expr:gte(t,n_forced*${SEGMENT_SEC})`,
     "-f", "hls",
-    "-hls_time", "4",
+    "-hls_time", String(SEGMENT_SEC),
     "-hls_list_size", "0",
     "-hls_playlist_type", "event",
     "-hls_segment_type", "fmp4",
@@ -201,7 +208,7 @@ async function runJob(job, { provider, logger }) {
         job.error = "";
         STATS.done += 1;
         STATS.lastAt = Date.now();
-        if (logger) logger({ event: "hls_transcode_done", epId: job.epId, quality: job.quality });
+        if (logger) logger({ event: "hls_transcode_done", epId: job.epId, quality: job.quality, encoder: job.encoder });
       } else if (job.cancelled) {
         job.state = "failed";
         job.error = String(message || "无人观看，已自动取消转码");
@@ -214,7 +221,7 @@ async function runJob(job, { provider, logger }) {
         STATS.failed += 1;
         STATS.lastError = job.error;
         STATS.lastAt = Date.now();
-        if (logger) logger({ event: "hls_transcode_failed", epId: job.epId, quality: job.quality, error: job.error });
+        if (logger) logger({ event: "hls_transcode_failed", epId: job.epId, quality: job.quality, encoder: job.encoder, error: job.error });
       }
       resolve();
     };
@@ -287,10 +294,10 @@ function checkParams(req, quality) {
 }
 
 // GET /api/tc/:epId/:q/index.m3u8 —— 返回（并在需要时启动）该档位的转码清单。
-export async function serveTranscodePlaylist({ provider, epId, quality, req, res, logger, authSuffix = "" }) {
+export async function serveTranscodePlaylist({ provider, epId, quality, req, res, logger, authSuffix = "", cache = null }) {
   checkParams(req, quality);
   if (!isEpisodeId(epId)) throw fail("BAD_INPUT", "剧集 id 无效");
-  const job = await createJob({ provider, epId, quality, logger });
+  const job = await createJob({ provider, epId, quality, logger, cache });
   job.lastAccess = Date.now();
   const ok = await waitForPlaylist(job, job.state === "done" ? 2000 : 25000);
   if (!ok) {

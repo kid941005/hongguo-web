@@ -1,9 +1,18 @@
 import { Readable } from "node:stream";
 import { fail } from "./errors.mjs";
 import { safeFetch } from "./net.mjs";
+import { createUpstreamGuard, isRejectStatus, upstreamCooldown } from "./upstream-guard.mjs";
 
 const UA =
   "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
+
+// 浏览器只连本站、服务端转发时，才有机会在上游连续 403/429/5xx 后主动停手。
+// 按 origin 分桶：一个图床挂了不能连累另一个 CDN；/api/media 与 /api/hls 共用同一桶。
+const UPSTREAM = createUpstreamGuard({ name: "media" });
+
+export function mediaGuardStats() {
+  return UPSTREAM.stats();
+}
 
 function cleanUa(value) {
   return String(value || "").replace(/[\r\n]/g, "").trim().slice(0, 300);
@@ -76,6 +85,8 @@ function sendFallbackImage(res, reason) {
 // 透传 Range 的视频代理：浏览器只连本站，避免 CORS 与防盗链。
 export async function proxyMedia(req, res, { url, referer, ua }) {
   const image = wantsImage(req, url);
+  const gate = UPSTREAM.acquire(url, "proxy");
+  if (gate.wait) throw upstreamCooldown(gate.wait, "媒体上游");
   // HEAD 必须也用 HEAD 打上游：否则上游返回的 body 没人消费，连接会一直挂到超时。
   const method = req.method === "HEAD" ? "HEAD" : "GET";
   const userAgent = cleanUa(ua);
@@ -93,6 +104,7 @@ export async function proxyMedia(req, res, { url, referer, ua }) {
       message: "不允许代理内网地址（如确需内网媒体服务器，设置 ALLOW_PRIVATE_MEDIA=1）",
     });
   } catch (error) {
+    UPSTREAM.transient(gate);
     if (error && error.code === "BAD_URL") throw error;
     // 图片请求连不上上游时回占位图，别让整排海报因为一个图床挂掉而全红。
     if (image) return sendFallbackImage(res, "error");
@@ -102,9 +114,12 @@ export async function proxyMedia(req, res, { url, referer, ua }) {
   // 上游 4xx/5xx（416 除外）不是可透传的媒体内容，直接按代理失败处理，避免浏览器把错误页当视频。
   if (!upstream.ok && upstream.status !== 416) {
     try { upstream.discard(); } catch {}
+    if (isRejectStatus(upstream.status)) UPSTREAM.reject(gate, "媒体上游 HTTP " + upstream.status);
+    else UPSTREAM.transient(gate);
     if (image) return sendFallbackImage(res, "http-" + upstream.status);
     throw fail("UPSTREAM", "媒体上游返回 HTTP " + upstream.status);
   }
+  UPSTREAM.success(gate);
 
   const out = {};
   for (const key of ["content-length", "accept-ranges", "content-range", "etag", "last-modified"]) {
@@ -161,6 +176,8 @@ function classifyManifest(abs, hint) {
 
 export async function proxyHls(req, res, { url, referer, token, ua, auth = "" }) {
   const userAgent = cleanUa(ua);
+  const gate = UPSTREAM.acquire(url, "proxy");
+  if (gate.wait) throw upstreamCooldown(gate.wait, "媒体上游");
   let upstream;
   try {
     upstream = await safeFetch(url, {
@@ -170,20 +187,31 @@ export async function proxyHls(req, res, { url, referer, token, ua, auth = "" })
       message: "不允许代理内网地址（如确需内网媒体服务器，设置 ALLOW_PRIVATE_MEDIA=1）",
     });
   } catch (error) {
+    UPSTREAM.transient(gate);
     if (error && error.code === "BAD_URL") throw error;
     throw fail(error && error.code === "TIMEOUT" ? "TIMEOUT" : "UPSTREAM", "清单拉取失败");
   }
   if (!upstream.ok) {
     upstream.discard();
+    if (isRejectStatus(upstream.status)) UPSTREAM.reject(gate, "清单上游 HTTP " + upstream.status);
+    else UPSTREAM.transient(gate);
     throw fail("UPSTREAM", "清单拉取失败: HTTP " + upstream.status);
   }
 
   const base = upstream.url || url;
-  const text = await upstream.text();
+  let text;
+  try {
+    text = await upstream.text();
+  } catch (error) {
+    UPSTREAM.transient(gate);
+    throw fail("UPSTREAM", "清单读取失败");
+  }
   // 上游把错误页（HTML/JSON）当清单返回时直接报错，别重写后喂给播放器。
   if (!/^\uFEFF?\s*#EXTM3U/.test(text)) {
+    UPSTREAM.reject(gate, "上游返回的不是 HLS 清单");
     throw fail("UPSTREAM", "上游返回的不是 HLS 清单");
   }
+  UPSTREAM.success(gate);
 
   // auth 是本站的访问口令（at），只写回本站代理地址，不会进入上游 target（u 是编码后的整条上游地址）。
   const suffix =

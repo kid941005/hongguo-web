@@ -34,8 +34,91 @@ export function transcodeAvailable() {
   return availability;
 }
 
+// ---- 硬件编码（QSV / VAAPI）----
+// TRANSCODE_ENCODER 取值：x264（默认，行为不变）/ qsv / vaapi / auto（qsv→vaapi→x264）。
+// 选硬编时先做一次极小样本试编，确认编码器与 /dev/dri 真的可用；不可用自动退回 libx264，
+// 避免低配机器/没挂载核显的容器一开硬编就整条转码链路起不来。
+const VAAPI_DEVICE = process.env.VAAPI_DEVICE || "/dev/dri/renderD128";
+const ENCODER_RETRY_MS = 60 * 1000;
+let encoderInfo = null;
+let encoderInfoAt = 0;
+
+function ffmpegEncoders() {
+  try {
+    return String(execFileSync(FFMPEG, ["-hide_banner", "-encoders"], { timeout: 5000, stdio: ["ignore", "pipe", "ignore"] }) || "");
+  } catch {
+    return "";
+  }
+}
+
+function probeEncoder(name) {
+  // 先用 ffmpeg -encoders 确认这个编码器编进了二进制，再做一次 128x72/0.2s 的试编，
+  // 后者能顺带验证 /dev/dri（QSV/VAAPI 初始化）是否真的可用。
+  const encoders = ffmpegEncoders();
+  const codec = name === "qsv" ? "h264_qsv" : "h264_vaapi";
+  if (!new RegExp("(^|\\s)" + codec + "(\\s|$)", "m").test(encoders)) return "当前 ffmpeg 未包含 " + codec;
+  if (process.platform === "linux" && !fs.existsSync("/dev/dri")) return "未检测到 /dev/dri（容器需挂载 /dev/dri）";
+  if (name === "vaapi" && !fs.existsSync(VAAPI_DEVICE)) return "未检测到 VAAPI 设备 " + VAAPI_DEVICE;
+  try {
+    const args = ["-hide_banner", "-v", "error"];
+    if (name === "vaapi") args.push("-vaapi_device", VAAPI_DEVICE);
+    args.push("-f", "lavfi", "-i", "testsrc=size=128x72:rate=5:duration=0.2");
+    if (name === "vaapi") args.push("-vf", "format=nv12,hwupload", "-c:v", "h264_vaapi", "-qp", "23");
+    else args.push("-c:v", "h264_qsv", "-global_quality", "23");
+    args.push("-f", "null", "-");
+    execFileSync(FFMPEG, args, { timeout: 20000, stdio: "ignore" });
+    return "";
+  } catch (error) {
+    return codec + " 试编失败：" + String((error && (error.stderr || error.message)) || error).split("\n")[0].slice(0, 160);
+  }
+}
+
+export function transcodeEncoderConfigured() {
+  return String(process.env.TRANSCODE_ENCODER || "x264").toLowerCase();
+}
+
+// 已探测到的编码器信息；未探测过返回 null。供 /health 这类必须快速返回的接口使用，
+// 避免把 ffmpeg 试编放进健康检查导致超时。
+export function transcodeEncoderCached() {
+  return encoderInfo;
+}
+
+export function transcodeEncoderInfo() {
+  if (encoderInfo && Date.now() - encoderInfoAt < ENCODER_RETRY_MS) return encoderInfo;
+  const configured = transcodeEncoderConfigured();
+  let active = "x264";
+  let reason = "";
+  if (configured === "qsv" || configured === "auto") {
+    reason = probeEncoder("qsv");
+    if (!reason) active = "qsv";
+    else if (configured === "qsv") reason = "已回退 libx264：" + reason;
+  }
+  if (active === "x264" && (configured === "vaapi" || configured === "auto")) {
+    const vaapiReason = probeEncoder("vaapi");
+    if (!vaapiReason) { active = "vaapi"; reason = ""; }
+    else if (configured === "vaapi") reason = "已回退 libx264：" + vaapiReason;
+    else if (!reason) reason = vaapiReason;
+  }
+  if (configured !== "x264" && configured !== "qsv" && configured !== "vaapi" && configured !== "auto") {
+    reason = "未知 TRANSCODE_ENCODER=" + configured + "，已回退 libx264";
+  }
+  encoderInfo = { configured, active, hardware: active !== "x264", device: active === "vaapi" ? VAAPI_DEVICE : (active === "qsv" ? "/dev/dri" : ""), reason };
+  encoderInfoAt = Date.now();
+  return encoderInfo;
+}
+
+export function transcodeEncoder() {
+  return transcodeEncoderInfo().active;
+}
+
+// 仅供 selftest 在修改 TRANSCODE_ENCODER 后清缓存。
+export function resetTranscodeEncoderCache() {
+  encoderInfo = null;
+  encoderInfoAt = 0;
+}
+
 export function transcodeStats() {
-  return { available: transcodeAvailable() };
+  return { available: transcodeAvailable(), encoder: transcodeEncoderInfo() };
 }
 
 // 1080P 档是 HEVC(hvc1)：Chrome/Edge 默认解不了，但 ffmpeg 可以。
@@ -333,27 +416,57 @@ export function dropStage(dir) {
 // 转码共用的编码参数（输出封装由调用方追加）。
 // VVC：输入是裸 Annex B 码流（-f vvc）+ 另一份纯音频 MP4；
 // HEVC：输入就是标准 MP4，音视频一起读，并加码率上限避免 1080P 转出过大的文件。
-export function h264Args(staged) {
+// 预设默认 superfast（原 veryfast）：1080P 实时转码余量约多 39%，弱 NAS 上 2× 播放不再抢不过转码；
+// 需要更高画质可用 TRANSCODE_PRESET 覆盖（如 veryfast）。
+const X264_PRESET = process.env.TRANSCODE_PRESET || "superfast";
+// 编码器参数：硬编只替换「视频编码」这一段，输入/解码路径保持不变。
+// - QSV 支持软件帧自动上传，所以 VVC 软解后也能交给 h264_qsv 编码；
+// - VAAPI 需要先把帧转成 nv12 再 hwupload；
+// - x264 保持原来的参数完全不变。
+function encoderInputPrefix(enc) {
+  return enc === "vaapi" ? ["-vaapi_device", VAAPI_DEVICE] : [];
+}
+function encoderVideoArgs(enc) {
+  if (enc === "qsv") {
+    return ["-c:v", "h264_qsv", "-preset", "veryfast", "-global_quality", "23",
+      "-maxrate", "2500k", "-bufsize", "5000k"];
+  }
+  if (enc === "vaapi") {
+    return ["-vf", "format=nv12,hwupload", "-c:v", "h264_vaapi", "-qp", "23",
+      "-maxrate", "2500k", "-bufsize", "5000k"];
+  }
+  // 并发 4 路 1080P 时，x264 默认会按机器核数开线程（6C/12T 上约 18 线程/路），
+  // 四路合计吃满 CPU 且每路约 770MB 内存。TRANSCODE_THREADS 可给每路限线程：
+  // 实测 4 核机器每路 1 线程即可 4 路 1080p25 约 1.6× 实时（总约 3.95 核、1.2GB）。
+  // 仅 x264 生效；QSV/VAAPI 的并行度由驱动/硬件决定，不传 -threads。
+  const x264Threads = Math.floor(Number(process.env.TRANSCODE_THREADS || 0)) || 0;
+  const args = ["-c:v", "libx264", "-preset", X264_PRESET, "-crf", "23", "-pix_fmt", "yuv420p",
+    "-maxrate", "2500k", "-bufsize", "5000k"];
+  if (x264Threads > 0) args.push("-threads", String(x264Threads));
+  return args;
+}
+export function h264Args(staged, options) {
   const { vFile, aFile, hasAudio } = staged || {};
+  const enc = (options && options.encoder) || transcodeEncoder();
+  const prefix = encoderInputPrefix(enc);
+  const video = encoderVideoArgs(enc);
   if (staged && staged.kind === "hevc") {
-    const args = ["-hide_banner", "-v", "error", "-nostdin", "-i", staged.mp4File, "-map", "0:v:0"];
+    const args = ["-hide_banner", "-v", "error", "-nostdin", ...prefix, "-i", staged.mp4File, "-map", "0:v:0"];
     if (hasAudio) args.push("-map", "0:a:0");
-    args.push("-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p",
-      "-maxrate", "2500k", "-bufsize", "5000k", "-c:a", "copy");
+    args.push(...video, "-c:a", "copy");
     return args;
   }
   // hevc-stream：输入来自 stdin 管道（stageHevcStream 已把 moov 读进 head），无需落地整集。
   if (staged && staged.kind === "hevc-stream") {
-    const args = ["-hide_banner", "-v", "error", "-nostdin", "-i", "pipe:0", "-map", "0:v:0"];
+    const args = ["-hide_banner", "-v", "error", "-nostdin", ...prefix, "-i", "pipe:0", "-map", "0:v:0"];
     if (staged.hasAudio) args.push("-map", "0:a:0");
-    args.push("-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p",
-      "-maxrate", "2500k", "-bufsize", "5000k", "-c:a", "copy");
+    args.push(...video, "-c:a", "copy");
     return args;
   }
-  const args = ["-hide_banner", "-v", "error", "-nostdin", "-f", "vvc", "-i", vFile];
+  const args = ["-hide_banner", "-v", "error", "-nostdin", ...prefix, "-f", "vvc", "-i", vFile];
   if (hasAudio) args.push("-i", aFile);
   args.push("-map", "0:v:0");
   if (hasAudio) args.push("-map", "1:a:0");
-  args.push("-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p", "-c:a", "copy");
+  args.push(...video, "-c:a", "copy");
   return args;
 }

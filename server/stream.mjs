@@ -1,6 +1,8 @@
+import { pipeline } from "node:stream/promises";
 import { fail } from "./errors.mjs";
 import { probeMp4Head } from "./mp4.mjs";
 import { withTimeout, isEpisodeId } from "./util.mjs";
+import { createLogThrottle } from "./log-throttle.mjs";
 
 const CHUNK = 1024 * 1024;
 // 同一集同一档位的取址去重计数（只统计，供 /api/metrics 观察效果）。
@@ -23,8 +25,10 @@ export function byteRange(value, total) {
 }
 
 // 内置红果分集流：服务端分块解密后按 Range 吐出，浏览器只连本站。
-export function createStreamHandler({ provider, limit = 6 }) {
+export function createStreamHandler({ provider, limit = 6, cache = null, log = console.log }) {
   let active = 0;
+  // 首块结构异常通常是整批节点/签名一起失效，按 epId 节流后每个剧集每 30s 只留一行。
+  const warnLog = createLogThrottle({ intervalMs: 30000, logger: (line) => log(line) });
   // 取址结果（含首块解密所需的 key/prepared）按 epId+档位复用：一集被多人同时点开时，
   // 只有第一个请求去打上游取址，其余共享同一个 Promise / 同一条上游流，不再各自触发一次风控。
   const inflight = new Map();
@@ -105,6 +109,36 @@ export function createStreamHandler({ provider, limit = 6 }) {
 
     active++;
     try {
+      // 解密缓存命中：文件已经是完整 MP4，直接按 Range 从磁盘吐，不再逐块解密/打上游。
+      if (cache) {
+        const cached = await cache.open(epId, wanted).catch(() => null);
+        if (cached && cached.total > 0) {
+          const range = byteRange(req.headers.range, cached.total);
+          if (!range) {
+            res.writeHead(416, { "content-range": "bytes */" + cached.total });
+            return res.end();
+          }
+          const [start, end] = range;
+          const headers = {
+            "content-type": "video/mp4",
+            "accept-ranges": "bytes",
+            "content-length": end - start + 1,
+            "cache-control": "no-store",
+            "x-stream-quality": String(cached.quality || wanted),
+            "x-stream-codec": String(cached.codec || ""),
+            "x-episode-cache": "hit",
+          };
+          if (req.headers.range) headers["content-range"] = "bytes " + start + "-" + end + "/" + cached.total;
+          res.writeHead(req.headers.range ? 206 : 200, headers);
+          try {
+            await pipeline(cached.createReadStream(start, end), res);
+          } catch {
+            if (!res.destroyed) res.destroy();
+          }
+          return;
+        }
+      }
+
       let attempt = await resolveOnce(epId, wanted, req.headers.range, false);
       if (!attempt.range) {
         res.writeHead(416, { "content-range": "bytes */" + attempt.stream.total });
@@ -117,17 +151,15 @@ export function createStreamHandler({ provider, limit = 6 }) {
       if (attempt.range[0] === 0 && attempt.first && attempt.first.length >= 8) {
         const probe = probeMp4Head(attempt.first);
         if (!probe.ok) {
-          console.warn(
-            JSON.stringify({
-              event: "stream_head_invalid",
-              epId,
-              quality: wanted,
-              box: probe.box,
-              size: probe.size,
-              bytes: probe.bytes,
-              reason: probe.reason,
-            })
-          );
+          warnLog("stream_head_invalid|" + epId + "|" + wanted, {
+            event: "stream_head_invalid",
+            epId,
+            quality: wanted,
+            box: probe.box,
+            size: probe.size,
+            bytes: probe.bytes,
+            reason: probe.reason,
+          });
           headRetried = true;
           if (typeof provider.invalidate === "function") provider.invalidate(epId);
           attempt = await resolveOnce(epId, wanted, req.headers.range, true);
@@ -198,5 +230,7 @@ export function createStreamHandler({ provider, limit = 6 }) {
 
   // 供 /api/metrics 观察去重效果：shared 越多说明并发同集请求被合并得越多。
   serveStream.dedupe = () => ({ ...DEDUPE });
+  // 活跃内置流数量：OTA 安全闸门据此判断能否自动重启（不暴露给前端）。
+  serveStream.active = () => active;
   return serveStream;
 }

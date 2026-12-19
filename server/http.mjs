@@ -3,10 +3,12 @@ import { timingSafeEqual } from "node:crypto";
 import { fail, statusOf, publicMessage, headersOf } from "./errors.mjs";
 import { EPISODE_ID_SOURCE } from "./util.mjs";
 import { createStaticHandler } from "./static.mjs";
-import { createStreamHandler } from "./stream.mjs";
+import { createStreamHandler, QUALITIES } from "./stream.mjs";
 import { serveTranscodePlaylist, serveTranscodeFile, hlsTranscodeStats } from "./hls-tc.mjs";
-import { transcodeStats } from "./transcode.mjs";
-import { proxyMedia, proxyHls } from "./media.mjs";
+import { transcodeStats, transcodeEncoderConfigured, transcodeEncoderCached } from "./transcode.mjs";
+import { proxyMedia, proxyHls, mediaGuardStats } from "./media.mjs";
+import { createLogThrottle } from "./log-throttle.mjs";
+import { createEpisodeCache } from "./episode-cache.mjs";
 import { isPrivateHost } from "./net.mjs";
 
 const MAX_BODY = 3 * 1024 * 1024;
@@ -73,19 +75,98 @@ function pageOf(q) {
   return page;
 }
 
-function requireToken(req, token, url) {
+// 口令只保护「数据与页面外壳」，界面必需的静态资源要能匿名取到：
+// 浏览器拿 index.html 之后，/style.css、/app.js 这些子请求不带 ?at=（表单提交只给文档加参数），
+// 一旦一律 401，页面就是「无样式 + 卡在加载中」（issue #23）。
+// 只按扩展名放行、且不碰 /api/：index.html 本身仍要口令，外人不带口令照样看不到外壳与数据。
+const PUBLIC_ASSET_EXT = new Set([
+  ".css", ".js", ".mjs", ".map", ".png", ".jpg", ".jpeg", ".webp", ".svg", ".ico", ".woff2", ".webmanifest",
+]);
+
+function isPublicAsset(pathname) {
+  if (pathname.startsWith("/api/")) return false;
+  const ext = /\.([a-z0-9]+)$/i.exec(pathname);
+  return !!ext && PUBLIC_ASSET_EXT.has("." + ext[1].toLowerCase());
+}
+
+// 访问口令 cookie（issue #26/#29）：页面刷新/新标签页导航带不上 Authorization 头，
+// 只存 localStorage 时服务端只看到「没口令」，每次刷新都会退回登录页。
+// 前端拿到口令后同步写一份到 cookie；服务端只认它作为「页面文档」的凭据，
+// /api/* 仍只收 Authorization 头或 ?at=，跨站表单不能借 cookie 顺带调用接口。
+const ACCESS_COOKIE = "hg_access";
+function cookieToken(req) {
+  const raw = String(req.headers.cookie || "");
+  for (const part of raw.split(";")) {
+    const eq = part.indexOf("=");
+    if (eq < 0) continue;
+    if (part.slice(0, eq).trim() !== ACCESS_COOKIE) continue;
+    try { return decodeURIComponent(part.slice(eq + 1).trim()); } catch { return ""; }
+  }
+  return "";
+}
+function tokenEquals(value, token) {
   const expected = Buffer.from("Bearer " + token);
+  const actual = Buffer.from(value);
+  return actual.length === expected.length && timingSafeEqual(actual, expected);
+}
+function tokenMatches(req, token, url) {
   const candidates = [req.headers.authorization || ""];
   // 查询参数鉴权只为「浏览器媒体请求带不了自定义头」这条路径存在：
   // at 是前端自己的参数名，token 仅作老链接兼容（两者都不再被当作上游 token 转发）。
   const queryToken = url && (url.searchParams.get("at") || url.searchParams.get("token"));
   if (queryToken) candidates.push("Bearer " + queryToken);
-  const ok = candidates.some((value) => {
-    const actual = Buffer.from(value);
-    return actual.length === expected.length && timingSafeEqual(actual, expected);
+  // 定长比较，避免按响应时间猜口令。
+  return candidates.some((value) => tokenEquals(value, token));
+}
+function pageCookieMatches(req, token) {
+  const value = cookieToken(req);
+  return !!value && tokenEquals("Bearer " + value, token);
+}
+
+// 设了 TOKEN 时，未带口令的浏览器请求连页面本身都不给：否则陌生人能拿到界面外壳，
+// 只是数据接口报 401。这里直接回一张极简登录页（不加载 app.js，不暴露任何影剧数据），
+// 提交后以 ?at=<口令> 回到首页，前端读入口令并写进 localStorage。
+function sendLoginPage(req, res, url) {
+  const wrong = url && (url.searchParams.get("at") || url.searchParams.get("token"));
+  const body =
+    '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">' +
+    '<meta name="viewport" content="width=device-width,initial-scale=1">' +
+    '<title>需要访问口令</title><style>' +
+    'html,body{height:100%;margin:0}body{display:flex;align-items:center;justify-content:center;' +
+    'background:#0f1115;color:#e8eaed;font:15px/1.6 system-ui,-apple-system,"Segoe UI",sans-serif}' +
+    'main{width:min(92vw,340px);background:#1a1d23;border:1px solid #2c313a;border-radius:14px;padding:22px}' +
+    'h1{margin:0 0 6px;font-size:17px}p{margin:0 0 16px;color:#9aa0a6;font-size:13px}' +
+    'input{width:100%;box-sizing:border-box;padding:10px 12px;border-radius:9px;border:1px solid #3a4049;' +
+    'background:#12151a;color:#e8eaed;font-size:15px}button{margin-top:12px;width:100%;padding:10px;border:0;' +
+    'border-radius:9px;background:#4f8cff;color:#fff;font-size:15px;cursor:pointer}' +
+    '.err{color:#ff8a80;font-size:13px;margin:10px 0 0}</style></head><body><main>' +
+    '<h1>需要访问口令</h1><p>这个站点启用了访问口令，输入后即可进入。</p>' +
+    '<form method="get" action="/"><input name="at" type="password" autocomplete="current-password" ' +
+    'autofocus placeholder="访问口令" aria-label="访问口令"><button type="submit">进入</button></form>' +
+    (wrong ? '<p class="err">口令不正确，请重试。</p>' : "") +
+    // issue #29：多个标签页同时停在登录页时，其中一个登录成功后，其余页面在切回/收到
+    // storage 事件时探一下文档还能不能拿到（口令 cookie 已随浏览器共享），能就自动重载，
+    // 不再让用户逐个标签页重复输入口令。探不到就保持原样，不会循环刷新。
+    '<script>(function(){' +
+    'var busy=false;' +
+    'function check(){if(busy||document.visibilityState==="hidden")return;busy=true;' +
+    'fetch("/",{cache:"no-store",credentials:"same-origin"}).then(function(r){' +
+    'if(r.ok){location.reload();return;}busy=false;' +
+    '}).catch(function(){busy=false;});}' +
+    'document.addEventListener("visibilitychange",function(){if(document.visibilityState==="visible")check();});' +
+    'window.addEventListener("focus",check);' +
+    'window.addEventListener("storage",check);' +
+    '})();</script>' +
+    '</main></body></html>';
+  const buf = Buffer.from(body);
+  res.writeHead(401, {
+    "Content-Type": "text/html; charset=utf-8",
+    "Content-Length": buf.length,
+    "Cache-Control": "no-store",
   });
-  // 用独立业务码：前端据此弹「访问口令」输入框（PWA 无地址栏，只能靠界面填）。
-  if (!ok) throw fail("TOKEN_REQUIRED", "服务访问口令不正确");
+  if (req.method === "HEAD") { res.end(); return undefined; }
+  res.end(buf);
+  return undefined;
 }
 
 // 未设 TOKEN 的部署（本机自用最常见）不能让管理接口裸奔到公网：
@@ -95,7 +176,8 @@ function requireToken(req, token, url) {
 // 例外：POST /api/sources/active 只是「选择当前源」（顶栏下拉框的普通操作），不执行任何
 // 脚本，因此不算管理写——否则未设 TOKEN 的公网反代部署下，前端一切源就被 403 拦掉。
 // 源导入/删除/更新/自检/日志这些会跑代码或改源包的接口仍然只对内网开放。
-const ADMIN_WRITE = [/^\/api\/sources(?!\/active$)(?:\/|$)/, /^\/api\/cache\/clear$/, /^\/api\/alerts\/check$/];
+// 下载任务会往数据卷写文件，未设 TOKEN 时同样只允许内网触发。
+const ADMIN_WRITE = [/^\/api\/sources(?!\/active$)(?:\/|$)/, /^\/api\/cache\/clear$/, /^\/api\/alerts\/check$/, /^\/api\/prewarm$/, /^\/api\/update(?:\/(?:apply|rollback|factory-reset|settings))?$/, /^\/api\/downloads(?:\/|$)/];
 
 function isAdminWrite(pathname) {
   return ADMIN_WRITE.some((pattern) => pattern.test(pathname));
@@ -146,10 +228,21 @@ function rateLimit(req) {
 const FORCE_COOLDOWN_MS = 60 * 1000;
 const FOLLOW_DUE_MAX = 20;
 
-export function createServer({ provider, sources, catalog, users = null, monitor = null, recommend = null, webDir, token = "", version = "0.0.0", maxStreams = 6 }) {
+export function createServer({ provider, sources, catalog, users = null, monitor = null, recommend = null, webDir, token = "", version = "0.0.0", maxStreams = 6, updater = null, downloads = null }) {
   const forceCheckedAt = new Map();
   const serveStatic = createStaticHandler(webDir);
-  const serveStream = createStreamHandler({ provider, limit: maxStreams });
+  const episodeCache = createEpisodeCache({ provider });
+  const serveStream = createStreamHandler({ provider, limit: maxStreams, cache: episodeCache });
+  // 访问日志按「方法+路径+状态」节流：播放一集会产生几十条 Range 请求，
+  // 全部原样打出来只会淹没真正的错误；窗口内的重复请求汇总成一条带 suppressed 的记录。
+  const accessLog = createLogThrottle({ intervalMs: 30 * 1000, logger: (line) => console.log(line) });
+  // 转码/分片请求的路径里带集号与分片号：不归一化的话每个分片都是新 key，节流等于没开。
+  // 只把 /api/tc/<id>/<q>/<file> 收成一条，其它路径（如具体剧集流）保留原样便于定位。
+  function accessLogKey(method, pathname, status) {
+    const tc = /^\/api\/tc\/[^/]+\/([^/]+)\//.exec(pathname);
+    const path = tc ? "/api/tc/:id/" + tc[1] + "/:file" : pathname;
+    return method + "|" + path + "|" + status;
+  }
 
   function currentUser(ctx) {
     const t = ctx.req.headers["x-auth-token"];
@@ -174,8 +267,19 @@ export function createServer({ provider, sources, catalog, users = null, monitor
         active: sources.activeId,
         sources: sources.list().sources.length,
         accounts: Boolean(users),
+        // 转码编码器：x264（软编）或 qsv/vaapi（硬编）；detail 里带配置值与回退原因，便于排查。
+        // /health 必须快速返回：只用已探测到的结果；首次转码时才会真正试编并缓存，
+        // 未探测时 detail.pending=true，active 暂报配置值，避免把 ffmpeg 试编放进健康检查造成超时。
+        transcodeEncoder: (transcodeEncoderCached() || {}).active || transcodeEncoderConfigured(),
+        transcodeEncoderDetail: transcodeEncoderCached() || {
+          configured: transcodeEncoderConfigured(), active: "pending", hardware: false, device: "",
+          reason: "尚未进行转码检测（首次转码时自动确认）", pending: true,
+        },
         // 只暴露「要不要口令」，不暴露口令本身；前端据此在启动时决定是否弹口令框。
         tokenRequired: Boolean(token),
+        // 轻量热更新（OTA）：前端据此在顶栏/设置页显示「有新版本」。
+        // 未配置更新源时 update.configured=false，前端不显示任何更新入口。
+        update: updater ? updater.updateInfo() : { available: false, version: "" },
       })],
 
     ["GET", /^\/api\/metrics$/, ({ json }) =>
@@ -186,19 +290,37 @@ export function createServer({ provider, sources, catalog, users = null, monitor
         ...(typeof serveStream.dedupe === "function" ? { dedupe: serveStream.dedupe() } : {}),
         transcode: transcodeStats(),
         hlsTranscode: hlsTranscodeStats(),
+        upstream: mediaGuardStats(),
+        episodeCache: episodeCache.stats(),
+        accessLog: accessLog.stats(),
         playback: monitor ? monitor.snapshot() : null,
       })],
 
     // ---- 运维：一键清缓存 ----
     // 上游风控/签名变化时的第一步动作：清掉首页 SWR、推荐池、vendor 四层缓存与播放模型缓存。
     // 鉴权沿用全局 TOKEN（dispatch 里对 /api/ 已统一校验），未设 TOKEN 的部署即本机自用。
-    ["POST", /^\/api\/cache\/clear$/, ({ json }) => {
+    ["POST", /^\/api\/cache\/clear$/, async ({ json }) => {
       const cleared = {
         catalog: typeof catalog.clearCache === "function" ? catalog.clearCache() : null,
         provider: typeof provider.clearCache === "function" ? provider.clearCache() : null,
+        episode: await episodeCache.clear(),
       };
       console.log(JSON.stringify({ event: "cache_clear", cleared }));
       return json(200, { ok: true, cleared });
+    }],
+
+    // ---- 预热下一集：只对内置红果生效，前端在播放器起播后静默调用 ----
+    ["POST", /^\/api\/prewarm$/, async ({ req, json }) => {
+      const body = parseJsonBody(await readBody(req));
+      const entry = sources.get(String(body.source || ""));
+      if (!entry || entry.type !== "builtin") throw fail("BAD_INPUT", "只支持内置源预热");
+      const id = String(body.id || "");
+      if (!/^(?:\d{1,30}|v1_[A-Za-z0-9_-]{20,40})$/.test(id)) throw fail("BAD_INPUT", "剧集 id 无效");
+      const quality = String(body.quality || "auto").toLowerCase();
+      if (!QUALITIES.has(quality)) throw fail("BAD_INPUT", "清晰度参数无效");
+      const task = episodeCache.prewarm(id, quality, { reason: "prefetch" });
+      // 202：已接受；队列满时 queued=false，前端无需重试（真正播放时仍会正常走上游）。
+      return json(202, { ok: true, queued: Boolean(task), busy: !task });
     }],
 
     // ---- 播放通道监控告警 ----
@@ -427,7 +549,56 @@ export function createServer({ provider, sources, catalog, users = null, monitor
     ["GET", /^\/api\/play$/, async ({ json, q }) => {
       const id = (q.get("id") || "").trim();
       if (!id) throw fail("BAD_INPUT", "缺少剧集 id");
-      return json(200, await catalog.play(q.get("source") || undefined, { flag: q.get("flag") || "", id }));
+      return json(200, await catalog.play(q.get("source") || undefined, {
+        flag: q.get("flag") || "",
+        id,
+        // 直连优先：仅第三方 JS 源生效（内置红果必须服务端解密/转码），返回上游直链 + 代理兜底地址。
+        direct: q.get("direct") === "1",
+      }));
+    }],
+
+    // ---- 下载（保存到 NAS：剧集落盘 / 合并长视频 / 直接播放已下载文件）----
+    ["GET", /^\/api\/downloads$/, async ({ json }) => {
+      if (!downloads) throw fail("NOT_FOUND", "下载功能未启用");
+      return json(200, await downloads.list());
+    }],
+    ["POST", /^\/api\/downloads$/, async ({ req, json }) => {
+      if (!downloads) throw fail("NOT_FOUND", "下载功能未启用");
+      return json(201, await downloads.create(parseJsonBody(await readBody(req))));
+    }],
+    // 保存目录设置必须排在 /:id 之前，否则 "settings" 会被当成任务 id。
+    ["GET", /^\/api\/downloads\/settings$/, async ({ json }) => {
+      if (!downloads) throw fail("NOT_FOUND", "下载功能未启用");
+      return json(200, downloads.getSettings());
+    }],
+    ["POST", /^\/api\/downloads\/settings$/, async ({ req, json }) => {
+      if (!downloads) throw fail("NOT_FOUND", "下载功能未启用");
+      return json(200, await downloads.setSettings(parseJsonBody(await readBody(req))));
+    }],
+    // 文件路由必须排在 /:id 之前（否则 "file"/"episodes" 会被当成任务 id）。
+    ["GET", /^\/api\/downloads\/([A-Za-z0-9_-]{4,40})\/episodes\/(\d+)$/, async ({ req, res, params }) => {
+      if (!downloads) throw fail("NOT_FOUND", "下载功能未启用");
+      return downloads.serveFile(req, res, params[0], params[1]);
+    }],
+    ["GET", /^\/api\/downloads\/([A-Za-z0-9_-]{4,40})\/file$/, async ({ req, res, params }) => {
+      if (!downloads) throw fail("NOT_FOUND", "下载功能未启用");
+      return downloads.serveFile(req, res, params[0], "merged");
+    }],
+    ["GET", /^\/api\/downloads\/([A-Za-z0-9_-]{4,40})$/, async ({ json, params }) => {
+      if (!downloads) throw fail("NOT_FOUND", "下载功能未启用");
+      return json(200, await downloads.get(params[0]));
+    }],
+    ["POST", /^\/api\/downloads\/([A-Za-z0-9_-]{4,40})\/cancel$/, async ({ json, params }) => {
+      if (!downloads) throw fail("NOT_FOUND", "下载功能未启用");
+      return json(200, await downloads.cancel(params[0]));
+    }],
+    ["POST", /^\/api\/downloads\/([A-Za-z0-9_-]{4,40})\/retry$/, async ({ json, params }) => {
+      if (!downloads) throw fail("NOT_FOUND", "下载功能未启用");
+      return json(200, await downloads.retry(params[0]));
+    }],
+    ["DELETE", /^\/api\/downloads\/([A-Za-z0-9_-]{4,40})$/, async ({ json, params }) => {
+      if (!downloads) throw fail("NOT_FOUND", "下载功能未启用");
+      return json(200, await downloads.remove(params[0]));
     }],
 
     // ---- 媒体 ----
@@ -469,6 +640,7 @@ export function createServer({ provider, sources, catalog, users = null, monitor
         res,
         logger: (entry) => console.log(JSON.stringify(entry)),
         authSuffix: at ? "?at=" + encodeURIComponent(at) : "",
+        cache: episodeCache,
       });
     }],
     ["GET", new RegExp("^/api/tc/(" + EPISODE_ID_SOURCE + ")/([^/]+)/([^/]+)$"), async ({ req, res, params }) => {
@@ -481,6 +653,33 @@ export function createServer({ provider, sources, catalog, users = null, monitor
         logger: (entry) => console.log(JSON.stringify(entry)),
       });
     }],
+    // ---- 轻量热更新（OTA）----
+    // 只有配置了 UPDATE_REPO / UPDATE_MANIFEST_URL 才有意义；未配置时除 status 外一律 503。
+    ["GET", /^\/api\/update$/, ({ json }) => {
+      if (!updater) throw fail("UPDATE_NOT_CONFIGURED", "当前版本不支持在线更新");
+      return json(200, updater.status());
+    }],
+    ["POST", /^\/api\/update\/check$/, async ({ json }) => {
+      if (!updater) throw fail("UPDATE_NOT_CONFIGURED", "当前版本不支持在线更新");
+      return json(200, await updater.check({ force: true }));
+    }],
+    ["POST", /^\/api\/update\/apply$/, ({ json }) => {
+      if (!updater) throw fail("UPDATE_NOT_CONFIGURED", "当前版本不支持在线更新");
+      return json(202, updater.startApply());
+    }],
+    ["POST", /^\/api\/update\/settings$/, async ({ req, json }) => {
+      if (!updater) throw fail("UPDATE_NOT_CONFIGURED", "当前版本不支持在线更新");
+      return json(200, { ok: true, settings: updater.updateSettings(parseJsonBody(await readBody(req))) });
+    }],
+    ["POST", /^\/api\/update\/rollback$/, async ({ json }) => {
+      if (!updater) throw fail("UPDATE_NOT_CONFIGURED", "当前版本不支持在线更新");
+      return json(200, await updater.rollback());
+    }],
+    ["POST", /^\/api\/update\/factory-reset$/, async ({ req, json }) => {
+      if (!updater) throw fail("UPDATE_NOT_CONFIGURED", "当前版本不支持在线更新");
+      const body = parseJsonBody(await readBody(req));
+      return json(200, await updater.restoreFactory(body.confirm));
+    }],
   ];
 
   async function dispatch(req, res) {
@@ -488,7 +687,21 @@ export function createServer({ provider, sources, catalog, users = null, monitor
     const json = (status, value) => sendJson(res, status, value);
     const ctx = { req, res, url, q: url.searchParams, json, params: [] };
 
-    if (token && url.pathname.startsWith("/api/")) requireToken(req, token, url);
+    // 口令保护整站：数据接口与页面外壳都要口令，只有 /health（容器健康检查）和界面必需的
+    // 静态资源（isPublicAsset：css/js/图标/字体/webmanifest）放行。
+    // 未带口令的 GET 给一张登录页，而不是让陌生人拿到界面外壳再一路 401。
+    // TOKEN_REQUIRED 是独立业务码：前端据此弹「访问口令」输入框（PWA 无地址栏，只能靠界面填）。
+    // 页面文档导航额外接受前端同步的 cookie（见 ACCESS_COOKIE）；API 一律不认 cookie。
+    const isPageRequest = !url.pathname.startsWith("/api/") && (req.method === "GET" || req.method === "HEAD");
+    const authed = tokenMatches(req, token, url) || (isPageRequest && pageCookieMatches(req, token));
+    if (token && url.pathname !== "/health" && !isPublicAsset(url.pathname) && !authed) {
+      // 已经出示口令但不对：按 IP 限流，避免登录页被拿来暴力猜口令；没出示过的正常放行去拿登录页。
+      if (url.searchParams.get("at") || url.searchParams.get("token") || req.headers.authorization || cookieToken(req)) rateLimit(req);
+      if (url.pathname.startsWith("/api/") || !["GET", "HEAD"].includes(req.method)) {
+        throw fail("TOKEN_REQUIRED", "服务访问口令不正确");
+      }
+      return sendLoginPage(req, res, url);
+    }
 
     // 没有口令时，管理写接口与 /api/metrics 只对内网开放（见 ADMIN_WRITE 注释）。
     // 反代部署下 remoteAddress 恒为代理私网地址，不能据此判内网：未声明信任代理却带
@@ -533,7 +746,8 @@ export function createServer({ provider, sources, catalog, users = null, monitor
     return serveStatic(req, res, url.pathname);
   }
 
-  return http.createServer((req, res) => {
+  // 供 OTA 安全闸门判断「现在能不能自动重启」：有活跃解密流就不动。
+  const server = http.createServer((req, res) => {
     const startedAt = Date.now();
     // 访问日志：只记 API 与失败的静态请求。一个页面几十个静态资源，全记会把日志刷爆，
     // 而 4xx/5xx 的静态请求（缺文件、路径拼错）恰恰是最需要看到的。
@@ -544,6 +758,8 @@ export function createServer({ provider, sources, catalog, users = null, monitor
       if (!isApi && res.statusCode < 400) {
         // 页面文档与 sw.js 单独记一条：排查「页面自动刷新循环」时需要数导航次数，
         // 以及看 service worker 是否在反复注册/更新。其它静态资源不记，避免刷爆日志。
+        // 这一条故意不走 accessLog 节流：节流会把窗口内的重复导航合并成一条，
+        // 就数不出「页面在自动刷新」了。
         if (pathname === "/" || pathname === "/index.html" || pathname === "/sw.js") {
           console.log(JSON.stringify({
             event: "doc",
@@ -555,13 +771,13 @@ export function createServer({ provider, sources, catalog, users = null, monitor
         }
         return;
       }
-      console.log(JSON.stringify({
+      accessLog(accessLogKey(req.method, pathname, res.statusCode), {
         event: "access",
         method: req.method,
         path: pathname,
         status: res.statusCode,
         ms: Date.now() - startedAt,
-      }));
+      });
     });
     // 统一安全响应头（静态页、媒体、流也覆盖）。
     res.setHeader("x-content-type-options", "nosniff");
@@ -586,4 +802,9 @@ export function createServer({ provider, sources, catalog, users = null, monitor
       );
     });
   });
+  // 供 OTA 安全闸门判断「现在能不能自动重启」：有活跃解密流就不动。
+  if (typeof serveStream.active === "function") server.activeStreams = serveStream.active;
+  // 供 OTA 安全闸门统计「有没有下载任务在跑」。
+  if (downloads) server.downloads = downloads;
+  return server;
 }

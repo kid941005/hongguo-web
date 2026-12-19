@@ -31,15 +31,40 @@ services:
       TOKEN: ""
       # TRUST_PROXY: "1"
 
+      # ---------- 轻量热更新（OTA） ----------
+      # 镜像已内置 APP_VERSION 与 UPDATE_REPO，一般无需配置。默认策略是「仅通知」：
+      # 只在「系统设置 → 轻量热更新」检查/应用补丁，不自动更新，也不替换容器镜像。
+      # 补丁只覆盖 /app/web 与 /app/server 的运行文件；server/updater.mjs、server/start.mjs
+      # 是引导层，永不热更。重启后 20 秒健康确认失败会自动还原上一版。
+      # 自定义更新源（fork / 自建发布）：
+      # UPDATE_REPO: "owner/repo"
+      # UPDATE_MANIFEST_URL: "https://example.com/update-manifest.json"
+      # UPDATE_MIRROR_URL: "https://ghproxy.example.com/{url}"
+      # 后台检查开关（默认 1；设为 0 只保留界面手动检查）：
+      # UPDATE_AUTO: "1"
+      # UPDATE_CHECK_INTERVAL_MINUTES: "360"
+      # UPDATE_HEALTHY_DELAY_SECONDS: "20"     # 重启后多久无异常就算健康，超时会自动回滚
+      # UPDATE_RESTART: "1"                    # 0=应用后不自动重启（调试用，界面会提示手动重启）
+
       # ---------- 播放 / 安全 ----------
-      MAX_STREAMS: "6"
+      MAX_STREAMS: "8"                     # 为 4 路转码 + 直连/重试留余量
       ALLOW_PRIVATE_MEDIA: "0"
       ALLOW_PRIVATE_FETCH: "0"
+
+      # ---------- 服务端转码 ----------
+      # 4 路 1080P 同时播放：默认 QSV 硬编，需透传 /dev/dri（见文件末尾 devices）。
+      # 非 Intel 核显可改 vaapi，不确定用 auto（qsv→vaapi→x264）。
+      TRANSCODE_ENCODER: "qsv"
+      TRANSCODE_MAX_CONCURRENT: "4"
+      # x264 回退时每路线程数（QSV/VAAPI 忽略）；4 核机器设 1 可 4 路约 1.6× 实时。
+      TRANSCODE_THREADS: "1"
+      TRANSCODE_PRESET: "superfast"
 
       # ---------- 官方高清（SDK v5 取址，1080P/720P）----------
       HONGGUO_SDK_PLAYBACK: "1"              # 1=启用官方 SDK v5 取址（1080P/720P 全档）；0=只用旧的纯 HTTP 签名链（会退化到 360P）
       HONGGUO_SDK_TIMEOUT_MS: "45000"        # 单集 SDK 取址超时（毫秒）；首次需下载约 5.4MB 官方 SDK 素材到 DATA_DIR/sdk-cache
       # HONGGUO_SDK_CONCURRENCY: "2"         # 同时运行多少个 Python 取址子进程（默认 2，Unicorn 模拟吃 CPU）
+      # HONGGUO_CURRENT_APP: "1"           # 1=preload 失败后单集 video_model 兜底（通常 720P）；first=优先单集；0=关闭
 
       # ---------- 播放通道监控 ----------
       PLAYBACK_MONITOR: "1"
@@ -75,6 +100,15 @@ services:
     read_only: true
     tmpfs:
       - /tmp
+    # ---------- 硬件编码（QSV / VAAPI）----------
+    # 透传宿主机核显；node 用户需补设备组。renderD128 常见 GID 107，
+    # 如仍回退 x264，用 stat -c '%g' /dev/dri/renderD128 查后在 .env 设 DRI_RENDER_GID。
+    devices:
+      - /dev/dri:/dev/dri
+    group_add:
+      - "video"
+      - "${DRI_RENDER_GID:-107}"
+
     security_opt:
       - no-new-privileges:true
     cap_drop:
