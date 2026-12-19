@@ -1,6 +1,6 @@
 import { fail } from "./errors.mjs";
 import { transcodeAvailable, hevcTranscodeEnabled } from "./transcode.mjs";
-import { withTimeout, titleKey, titleScore } from "./util.mjs";
+import { withTimeout, titleKey, titleScore, isEpisodeId } from "./util.mjs";
 
 // 统一目录层：把「内置红果解密源」与「糖葫芦 / CatPawOpen 风格 JS 源」归一成同一套接口。
 // 约定：所有对外方法都返回 { source, items|lines|episodes, ... }，字段缺失一律给空值而不是 undefined。
@@ -59,6 +59,14 @@ function normVod(vod) {
     heat: String(pick(vod.heat)),
     bang: String(pick(vod.bang)),
     rank: Number(pick(vod.rank, 0)) || 0,
+    // 榜单富字段：评分文案 / 热度数值 / 收藏 / 点赞 / 分享 / 评分人数
+    scoreText: String(pick(vod.scoreText)),
+    heatValue: Number(pick(vod.heatValue, 0)) || 0,
+    favorite: String(pick(vod.favorite)),
+    like: String(pick(vod.like)),
+    share: String(pick(vod.share)),
+    scoreCount: String(pick(vod.scoreCount)),
+    statusTags: Array.isArray(vod.statusTags) ? vod.statusTags.map((t) => String(t || "")).filter(Boolean) : [],
   };
 }
 
@@ -650,7 +658,10 @@ export function createCatalog({ provider, sources }) {
     const entry = entryOf(sourceId);
     if (!id) throw fail("BAD_INPUT", "缺少剧集 id");
     if (entry.type === "builtin") {
-      if (!/^(?:\d{1,30}|v1_[A-Za-z0-9_-]{20,40})$/.test(String(id))) throw fail("BAD_INPUT", "剧集 id 无效");
+      // 这里的 id 是「分集 id」（前端传 ep.id），不是剧集 id：
+      // 上游 2026-11 起分集 id 是 v1_<base64url> token，不再是纯数字。
+      // isEpisodeId 同时接受数字 vid 与 v1_ token 两种形态。
+      if (!isEpisodeId(id)) throw fail("BAD_INPUT", "剧集 id 无效");
       // 官方接口能取到真实多档（360P–1080P，全部 HEVC + CENC），服务端解密后按 Range 转发。
       // 菜单要如实反映可用档位：查不到档位时只列 360P 兼容档，不伪造点不开的高清项。
       // 档位信息只用于渲染菜单：它失败（超时/上游抖动/熔断）不能连累取流地址，否则本来能播的剧也 502。
@@ -692,16 +703,38 @@ export function createCatalog({ provider, sources }) {
       const needsTranscode = (tier) =>
         Boolean(tier && ((tier.codec === "vvc" && canTranscode) || (tier.codec === "hevc" && canHevcTranscode)));
       const topTranscoded = needsTranscode(topTier);
+      // 官网 360P 兼容线路只在「这一集拿得到官网 token 分集 id」时才存在：
+      // 官网 web 端只认 v1_ token，数字 vid 走 web 通道必然 503。
+      // 没有就别列死选项（官方档位的 360P 已经是同档位的 H.264 转码流）。
+      const hasCompat =
+        !(typeof provider.hasWebFallback === "function" && !provider.hasWebFallback(id));
+      const compatOption = {
+        key: "compat",
+        label: "360P 兼容",
+        height: 360,
+        codec: "h264",
+        transcode: false,
+        hls: false,
+        url: "/api/stream/" + id + "?q=compat",
+      };
+      // 「自动」= 当前能给的最高档。没有高清档时（官方 SDK 通道被上游限流），
+      // 最高可用档就是官网 360P 兼容线 —— 这时 auto 必须直接指向它：
+      // 指向 ?q=auto 必然 502，播放器会卡在黑屏而不是自动退到 compat。
+      const autoIsCompat = !topTier && hasCompat;
       const options = [
         {
           key: "auto",
-          label: "自动（最高）",
-          height: topTier ? topTier.height : 0,
-          codec: topTier ? topTier.codec : "",
+          label: autoIsCompat ? "自动（360P 兼容）" : "自动（最高）",
+          height: topTier ? topTier.height : autoIsCompat ? 360 : 0,
+          codec: topTier ? topTier.codec : autoIsCompat ? "h264" : "",
           transcode: topTranscoded,
           hls: topTranscoded,
           // 最高档需要转码（VVC / HEVC）时，「自动」也必须走转码清单：直连一定黑屏。
-          url: topTranscoded ? hlsUrl(topTier.key) : "/api/stream/" + id + "?q=auto",
+          url: topTranscoded
+            ? hlsUrl(topTier.key)
+            : autoIsCompat
+              ? compatOption.url
+              : "/api/stream/" + id + "?q=auto",
         },
         ...(tiers || []).map((tier) => {
           const transcoded = needsTranscode(tier);
@@ -715,7 +748,7 @@ export function createCatalog({ provider, sources }) {
             url: transcoded ? hlsUrl(tier.key) : "/api/stream/" + id + "?q=" + encodeURIComponent(tier.key),
           };
         }),
-        { key: "compat", label: "360P 兼容", height: 360, codec: "h264", transcode: false, hls: false, url: "/api/stream/" + id + "?q=compat" },
+        ...(hasCompat ? [compatOption] : []),
       ];
       const noteParts = [];
       if (canHevcTranscode && hevcCount)
@@ -975,6 +1008,17 @@ export function createCatalog({ provider, sources }) {
     };
   }
 
+  // 热搜词：上游没有热搜榜页面，这里从各榜单原始数据里抽题材词 + 头部剧名。
+  async function hotWords(limit = 20) {
+    if (typeof provider.hotWords !== "function") return [];
+    try {
+      const words = await withTimeout(provider.hotWords(limit), 20000, "热搜词加载超时");
+      return Array.isArray(words) ? words : [];
+    } catch {
+      return [];
+    }
+  }
+
   // 推荐页：红果各榜单按真实评分合并后的稳定列表，按页切分给前端。
   async function recommend(page = 1) {
     const pageNo = Number(page) || 1;
@@ -1016,5 +1060,5 @@ export function createCatalog({ provider, sources }) {
     };
   }
 
-  return { home, category, search, searchAll, recommend, detail, play, playFallback, health, warmup, clearCache };
+  return { home, category, search, searchAll, recommend, hotWords, detail, play, playFallback, health, warmup, clearCache };
 }

@@ -11,6 +11,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { fail } from "./errors.mjs";
+import { isEpisodeId } from "./util.mjs";
 import { QUALITIES } from "./stream.mjs";
 import { transcodeAvailable, transcodeEncoderInfo, stageVvcInput, stageHevcInput, stageHevcStream, pumpHevcStream, hevcTranscodeEnabled, dropStage, h264Args, shutdownTranscode } from "./transcode.mjs";
 
@@ -18,7 +19,15 @@ const FFMPEG = process.env.FFMPEG_PATH || "ffmpeg";
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 // 2 秒一个分片：转码慢于播放时等待粒度更小，2× 倍速下的卡顿更短、起播也更快。
 const SEGMENT_SEC = 2;
-const MAX_CONCURRENT = Math.max(1, Number(process.env.TRANSCODE_MAX_CONCURRENT || 2) || 2);
+// 并发上限按 CPU 核数自适应：官方 5 档全是 HEVC/VVC，浏览器都解不了，
+// **每一档都必须服务端转码**，没有免转码的兜底档位 —— 槽位就是硬瓶颈。
+// 原来固定 2 路（8 核机器只跑 2 路），用户连续切集/降档时槽位立刻打满，
+// 结果是 /api/tc 回 503(BUSY) → 浏览器 manifestLoadError。
+// 每个 ffmpeg 默认吃满多核，这里按「核数的一半、最多 6 路」给并发，
+// 既吃满 CPU 又留出余量给上游取流与 node 本身。
+const CPU_CORES = Math.max(1, Number(process.env.TRANSCODE_CPU_CORES || os.cpus().length) || 1);
+const AUTO_CONCURRENT = Math.max(2, Math.min(6, Math.floor(CPU_CORES / 2)));
+const MAX_CONCURRENT = Math.max(1, Number(process.env.TRANSCODE_MAX_CONCURRENT || AUTO_CONCURRENT) || AUTO_CONCURRENT);
 // 槽位满时先排队等一会儿（默认 8s），而不是立刻 503——同一个人连看/多端同看时
 // 1080P 才不会因为「刚好有 2 个转码在跑」被前端降成 540P。
 const QUEUE_WAIT_MS = Math.max(0, Number(process.env.TRANSCODE_QUEUE_WAIT_MS == null ? 8000 : process.env.TRANSCODE_QUEUE_WAIT_MS) || 0);
@@ -143,6 +152,44 @@ function raceStage(factory, signal) {
   return raceAbort(task, signal);
 }
 
+// 同一集换清晰度时，旧档位的转码还在跑 —— 它占着槽位，但用户已经不看那一档了。
+// 取消它既能立刻腾出槽位，又能省掉一路白烧 CPU 的 ffmpeg。
+// 只取消「还在转」的同集任务：已完成的任务留着，它的分片还能直接复用。
+function cancelSiblingJobs(epId, keepKey) {
+  const target = String(epId);
+  for (const [key, job] of jobs) {
+    if (key === keepKey) continue;
+    if (job.epId !== target) continue;
+    if (job.state !== "preparing" && job.state !== "running") continue;
+    if (job.controller.signal.aborted) continue;
+    job.cancelled = true;
+    job.cancelKind = "sibling";
+    job.cancelReason = "已切换到其他清晰度，转码自动取消";
+    job.error = job.cancelReason;
+    // 准备阶段由 AbortSignal 中断；ffmpeg 由 runFfmpeg 的 abort 监听 SIGKILL。
+    job.controller.abort(new Error(job.cancelReason));
+  }
+}
+
+// 槽位满时，驱逐「最久没被访问」的转码中任务，而不是直接回 503。
+// 判据是 lastAccess（最近一次取清单/分片的时间）：用户早就切走的那一路
+// 继续占着槽位毫无价值，腾给它比让新请求失败好得多。
+function evictStaleRunning() {
+  let victim = null;
+  for (const job of jobs.values()) {
+    if (job.state !== "preparing" && job.state !== "running") continue;
+    if (job.controller.signal.aborted) continue;
+    if (!victim || (job.lastAccess || 0) < (victim.lastAccess || 0)) victim = job;
+  }
+  if (!victim) return false;
+  victim.cancelled = true;
+  victim.cancelKind = "evict";
+  victim.cancelReason = "长时间无人观看，已让出转码槽位";
+  victim.error = victim.cancelReason;
+  victim.controller.abort(new Error(victim.cancelReason));
+  return true;
+}
+
 // 先同步占住 jobs[key]，再异步等槽位：等待期间同 key 的请求只会复用这个任务，不会双建、不会覆盖目录。
 async function acquireSlot(job) {
   const signal = job.controller.signal;
@@ -151,9 +198,19 @@ async function acquireSlot(job) {
     throwIfCancelled(job);
     const remaining = deadline - Date.now();
     if (remaining <= 0) {
+      // 最后一搏：驱逐一个最久未访问的转码中任务，让出槽位再等一次。
+      if (evictStaleRunning()) {
+        await sleepAbortable(Math.min(300, Math.max(remaining, 0)), signal);
+        continue;
+      }
       const error = fail("BUSY", "同时转码数已达上限（" + MAX_CONCURRENT + "），请稍后重试");
       error.retryAfter = 3;
       throw error;
+    }
+    // 排队期间先试着腾一个槽位：把「用户早就切走的那一路」杀掉，比干等到超时有用。
+    if (evictStaleRunning()) {
+      await sleepAbortable(Math.min(300, remaining), signal);
+      continue;
     }
     await sleepAbortable(Math.min(150, remaining), signal);
   }
@@ -196,6 +253,7 @@ async function createJob({ provider, epId, quality, logger, cache = null, spawnI
     } else {
       existing.touched = Date.now();
       existing.lastAccess = Date.now();
+      cancelSiblingJobs(epId, key);
       return existing;
     }
   }
@@ -231,6 +289,7 @@ async function createJob({ provider, epId, quality, logger, cache = null, spawnI
   if (encInfo.configured !== encInfo.active) STATS.encoderFallbacks += 1;
   // 到此为止全部是同步操作；原子占位后其他请求只会拿到同一个 job。
   jobs.set(key, job);
+  cancelSiblingJobs(epId, key);
   job.promise = runJob(job, { provider, logger, cache });
   return job;
 }
@@ -446,11 +505,11 @@ function servePlaylistHead({ epId, quality, res }) {
 export async function serveTranscodePlaylist({ provider, epId, quality, req, res, logger, authSuffix = "", cache = null, spawnImpl = null, transcodeReady = false }) {
   if (req.method === "HEAD") {
     if (!QUALITIES.has(String(quality))) throw fail("BAD_INPUT", "清晰度参数无效");
-    if (!/^\d{1,30}$/.test(String(epId))) throw fail("BAD_INPUT", "剧集 id 无效");
+    if (!isEpisodeId(epId)) throw fail("BAD_INPUT", "剧集 id 无效");
     return servePlaylistHead({ epId, quality, res });
   }
   checkParams(req, quality, transcodeReady);
-  if (!/^\d{1,30}$/.test(String(epId))) throw fail("BAD_INPUT", "剧集 id 无效");
+  if (!isEpisodeId(epId)) throw fail("BAD_INPUT", "剧集 id 无效");
   const job = await createJob({ provider, epId, quality, logger, cache, spawnImpl });
   job.lastAccess = Date.now();
   const ok = await waitForPlaylist(job, job.state === "done" ? 2000 : 25000);

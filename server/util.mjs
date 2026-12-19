@@ -10,6 +10,28 @@ export function withTimeout(promise, ms, message, code = "TIMEOUT") {
   return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
 }
 
+// 分集 id 的形态随上游变过：
+//   早期官网 SSR 直接下发纯数字（7710503618658454553 这种 19 位数字）；
+//   2026-11 起改发 v<版本>_<base64url> 的 vid token（实测 v1_OrVn8y1MeMEceiaS9W_vEwgRLqA）。
+// 两边都要放行——2026-11-28 全站报「分集数据异常」就是因为各处写死 /^\d+$/。
+// 仍然拒绝的：空值、畸形值、含 | 的 id（会和播放缓存键 playKey(vid, quality) 撞车）、
+// 含路径分隔符的 id（分集 id 会拼进 /api/stream/… 这类 URL 路径）。
+export const EPISODE_ID_SOURCE = "(?:\\d{1,30}|[A-Za-z0-9]{1,8}_[A-Za-z0-9_-]{1,128})";
+export const EPISODE_ID_RE = new RegExp("^" + EPISODE_ID_SOURCE + "$");
+
+export function isEpisodeId(value) {
+  return EPISODE_ID_RE.test(String(value == null ? "" : value));
+}
+
+// 官网分集 token 形态（v1_xxx）：官网 web 通道（fallback-play-info）只认这种 id，
+// 官方 App 通道给的数字 vid 打过去必然 public_fallback_unavailable。
+// 判定「这一集能不能走官网 360P 兼容线路」时用它，避免拿必然失败的请求去试上游。
+export const TOKEN_EPISODE_ID_RE = /^[A-Za-z0-9]{1,8}_[A-Za-z0-9_-]{1,128}$/;
+
+export function isTokenEpisodeId(value) {
+  return TOKEN_EPISODE_ID_RE.test(String(value == null ? "" : value));
+}
+
 // 标题归一：去掉空白/标点/「短剧」「全集」这类营销后缀，避免同一部剧在不同源写法不同而匹配不上。
 export function titleKey(value) {
   return String(value || "")
