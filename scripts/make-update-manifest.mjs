@@ -13,7 +13,7 @@ import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
 import { fileURLToPath } from "node:url";
-import { buildTarGz, listPayloadFiles, validateManifest } from "../server/updater.mjs";
+import { buildTarGz, listPayloadFiles, validateManifest, verifyManifestSignature, signManifest, UPDATE_SIGNING_KEY_ID } from "../server/updater.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const APP_ROOT = path.resolve(HERE, "..");
@@ -27,7 +27,7 @@ function arg(name, fallback = "") {
 
 const version = String(arg("version", "")).replace(/^v/, "").trim();
 if (!version) {
-  console.error("用法：node scripts/make-update-manifest.mjs --version <x.y.z> [--out dist] [--notes 文本]");
+  console.error("用法：ota-signing-key 经环境变量 OTA_SIGNING_KEY 提供；node scripts/make-update-manifest.mjs --version <x.y.z> [--out dist] [--notes 文本]");
   process.exit(1);
 }
 if (!/^[0-9A-Za-z][0-9A-Za-z._+-]{0,63}$/.test(version)) {
@@ -49,7 +49,7 @@ const entries = files.map((rel) => ({
 }));
 const archive = buildTarGz(entries);
 const archiveName = "hongguo-web-patch-" + version + ".tar.gz";
-const manifest = {
+let manifest = {
   schema: 1,
   app: "hongguo-web",
   version,
@@ -66,8 +66,19 @@ const manifest = {
     size: entry.data.length,
   })),
 };
-// 自校验：生成出来的清单必须能通过客户端同一套校验，否则发出去就是坏补丁。
+// 发布清单必须由发布者私钥签名；CI 缺失密钥直接失败，禁止静默发出未签名补丁。
+const signingKey = String(process.env.OTA_SIGNING_KEY || "").replace(/\\n/g, "\n");
+if (signingKey) {
+  manifest = signManifest(manifest, signingKey);
+  verifyManifestSignature(manifest);
+} else if (process.argv.includes("--unsigned") && !process.env.GITHUB_ACTIONS) {
+  console.warn("仅本地开发：生成未签名清单，禁止用于正式发布");
+} else {
+  console.error("缺少 OTA_SIGNING_KEY：无法签名更新清单，已拒绝生成正式发布资产");
+  process.exit(1);
+}
 validateManifest(manifest);
+if (signingKey) verifyManifestSignature(manifest);
 
 fs.mkdirSync(outDir, { recursive: true });
 fs.writeFileSync(path.join(outDir, archiveName), archive);
@@ -76,6 +87,8 @@ fs.writeFileSync(path.join(outDir, "update-manifest.json"), JSON.stringify(manif
 console.log(JSON.stringify({
   event: "update_manifest_created",
   version,
+  signed: Boolean(signingKey),
+  keyId: signingKey ? UPDATE_SIGNING_KEY_ID : "",
   files: manifest.files.length,
   bytes: archive.length,
   archive: path.join(outDir, archiveName),

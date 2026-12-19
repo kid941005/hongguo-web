@@ -30,10 +30,12 @@ services:
       # 口令保护整站：页面与 /api/* 都要口令，未带口令时只返回一张登录页（连界面外壳都拿不到）；
       # 浏览器首次打开 http://<host>:8787/ 输入一次，或用 ?at=<TOKEN>（?token= 兼容旧链接）打开，前端会记住口令，
       # 并自动给媒体/流地址追加 at=。公网 / NAS 部署务必设置，例如 TOKEN: "换成你自己的长口令"。
-      # 留空=不校验，任何人打开就能看；此时源导入/清缓存等管理接口仅接受内网来源。
+      # 留空=只读浏览无需口令；源导入/清缓存/更新等管理写与 /api/metrics 一律拒绝，设置 TOKEN 后才可管理。
       TOKEN: ""
-      # 前面有反向代理/网关时设为 "1"，登录限流才会按真实客户端 IP 计数（默认不采信 X-Forwarded-For）。
+      # 前面有反向代理/网关时同时设 TRUST_PROXY=1 并用 TRUSTED_PROXIES 列出代理的 IP/CIDR；
+      # 未显式列出的来源一律使用 TCP 对端地址，不默认信任私网。
       # TRUST_PROXY: "1"
+      # TRUSTED_PROXIES: "172.18.0.0/16,127.0.0.1"
 
       # ---------- 轻量热更新（OTA） ----------
       # 镜像已内置 APP_VERSION 与 UPDATE_REPO，一般无需配置。默认策略是「仅通知」：
@@ -44,6 +46,8 @@ services:
       # UPDATE_REPO: "owner/repo"
       # UPDATE_MANIFEST_URL: "https://example.com/update-manifest.json"
       # UPDATE_MIRROR_URL: "https://ghproxy.example.com/{url}"
+      # 更新清单默认必须带内置公钥可验的 Ed25519 发布者签名；仅自建源可显式设置 UPDATE_ALLOW_UNSIGNED=1。
+      # 公共加速默认关闭；仅当 UPDATE_PUBLIC_MIRRORS=1 时才回退转发官方已签名资产，不能替代验签。
       # 后台检查开关（默认 1；设为 0 只保留界面手动检查）：
       # UPDATE_AUTO: "1"
       # UPDATE_CHECK_INTERVAL_MINUTES: "360"
@@ -130,4 +134,3 @@ services:
       - no-new-privileges:true
     cap_drop:
       - ALL
-

@@ -96,6 +96,25 @@ export class UserStore {
     return { ok: true };
   }
 
+  // 自助删除账号（issue #35）：先校验当前密码，再删除 users 行。
+  // auth_tokens/history/favorites/follows/prefs 都是 ON DELETE CASCADE，openDb 已开启 foreign_keys，
+  // 一次删除会同时清掉该账号的全部服务端数据，其它账号不受影响。
+  deleteAccount(userId, pw) {
+    const row = this.db.prepare("SELECT phash, salt FROM users WHERE id = ?").get(userId);
+    if (!row) throw fail("UNAUTHORIZED", "请先登录");
+    if (!safeEqualHex(row.phash, hashPassword(String(pw || ""), row.salt)))
+      throw fail("UNAUTHORIZED", "密码不正确");
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      this.db.prepare("DELETE FROM users WHERE id = ?").run(userId);
+      this.db.exec("COMMIT");
+    } catch (error) {
+      try { this.db.exec("ROLLBACK"); } catch { /* 事务已经结束 */ }
+      throw error;
+    }
+    return { ok: true };
+  }
+
   // ---- 观看历史 ----
   listHistory(userId, limit = 100) {
     const rows = this.db

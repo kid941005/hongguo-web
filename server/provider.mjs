@@ -6,6 +6,7 @@ import zlib from "node:zlib";
 import sm3Fallback from "./sign/sm3.cjs";
 import axios from "axios";
 import { fail } from "./errors.mjs";
+import { createCardMetaStore, mergeCardMetadata, normalizeCoverUrl } from "./card-meta.mjs";
 import { createOfficial, dataDir } from "./official.mjs";
 import { createDeviceStore } from "./device.mjs";
 import { withTimeout, isEpisodeId, isTokenEpisodeId } from "./util.mjs";
@@ -33,6 +34,312 @@ const VENDOR_PATCHES = [
   new URL("./vendor/hongguo.series.patch.js", import.meta.url),
   new URL("./vendor/hongguo.cenc.patch.js", import.meta.url),
 ];
+
+// 运行期最小补丁：不属于上游源本体，也不改 vendor 文件（保持其字节/哈希不变）。
+// 仅覆盖四个内部函数，见补丁内注释。
+const VENDOR_RUNTIME_PATCH = String.raw`
+// ---- 运行时最小补丁（P2-06/07/08）----
+// 不改 vendor 源文件本体，在 vm 同一作用域内覆盖 4 个内部函数：
+//   markChannel      通道诊断只记分类，不再保存含签名 URL/token 的原始错误
+//   tabVideoModelOnce / modelForVideo  仅接受 key 与请求 vid 一致且结构合法的模型
+//   remoteRange      强制 206+Content-Range 校验；200 回退改为有上限的流式前缀读取并在够数后主动 destroy
+var __HG_RANGE_MAX_BYTES = 16 * 1024 * 1024;
+
+function __hgErrCategory(message) {
+  var text = String(message || '');
+  if (/101000|不存在|无效|404|下架|not found/i.test(text)) return 'not_found';
+  if (/风控|HTTP 40[13]|HTTP 429|限流|冷却/.test(text)) return 'rate_limited';
+  if (/空响应|video_model|video_tab|device_register|web 播放|错误码|缺少条目|没有 video_model|video_list|fallback_api|播放片源/.test(text)) return 'rejected';
+  if (/TIMEOUT|ETIMEDOUT|超时|timeout/i.test(text)) return 'timeout';
+  if (/EAI_AGAIN|ENOTFOUND|ECONNRESET|ECONNABORTED|EPIPE|socket hang up|TLS|Client network socket|getaddrinfo|网络|ENETUNREACH|ECONNREFUSED/.test(text)) return 'network';
+  if (/Range|Content-Range|206|媒体|超限|上限|分片|长度/.test(text)) return 'range';
+  if (/解析|JSON|格式|结构|字段|没有对应视频|内容为空|视频标识/.test(text)) return 'format';
+  if (/HTTP 5\d\d/.test(text)) return 'http_5xx';
+  if (/HTTP 4\d\d/.test(text)) return 'http_4xx';
+  return 'other';
+}
+
+markChannel = function markChannel(name, ok, message) {
+    var bucket = channelStats[name];
+    if (!bucket) return;
+    if (ok) { bucket.ok += 1; bucket.lastOkAt = Date.now(); return; }
+    bucket.fail += 1; bucket.lastError = __hgErrCategory(message); bucket.lastErrorAt = Date.now();
+};
+
+function __hgPlainObject(value) {
+    return !!value && typeof value === 'object' && !Array.isArray(value);
+}
+
+function __hgEntryMatchesVid(entry, vid) {
+    if (!__hgPlainObject(entry)) return false;
+    var expected = str(vid);
+    var keys = ['video_id', 'vid'];
+    for (var i = 0; i < keys.length; i += 1) {
+        var key = keys[i];
+        if (!Object.prototype.hasOwnProperty.call(entry, key)) continue;
+        var value = entry[key];
+        if (value === undefined || value === null || value === '') continue;
+        if (str(value) !== expected) return false;
+    }
+    return true;
+}
+
+function __hgValidModelShape(model) {
+    if (!__hgPlainObject(model)) return false;
+    if (model.video_list !== undefined && model.video_list !== null && !Array.isArray(model.video_list) && !__hgPlainObject(model.video_list)) return false;
+    if (model.video_meta !== undefined && model.video_meta !== null && !__hgPlainObject(model.video_meta)) return false;
+    var list = Array.isArray(model.video_list) ? model.video_list : (__hgPlainObject(model.video_list) ? Object.values(model.video_list) : []);
+    var playable = false;
+    for (var i = 0; i < list.length; i += 1) {
+        var item = list[i];
+        if (!__hgPlainObject(item)) continue;
+        var main = typeof item.main_url === 'string' && item.main_url.trim().length > 0;
+        var backup = typeof item.backup_url === 'string' && item.backup_url.trim().length > 0;
+        if (main || backup) { playable = true; break; }
+    }
+    if (!playable) {
+        var fallback = parseFallback(model.fallback_api);
+        if (typeof fallback !== 'string' || !/^https?:\/\//i.test(fallback.trim())) return false;
+    }
+    return true;
+}
+
+function __hgParseModel(entry) {
+    if (!__hgPlainObject(entry)) return null;
+    var model = entry.video_model;
+    if (typeof model === 'string') {
+        try { model = jsonBody(model); } catch (error) { return null; }
+    }
+    return __hgPlainObject(model) ? model : null;
+}
+
+tabVideoModelOnce = async function tabVideoModelOnce(vid, identity) {
+    var device = {
+        ...PLAYBACK_DEVICE_PARAMS,
+        device_id: identity.device_id, iid: identity.iid,
+        video_id: str(vid), video_id_type: '0', device_level: '1',
+        need_all_video_definition: '1', need_mp4_align: '0', use_os_player: '0',
+        video_platform: '1024', source: '0', from_video_id: '',
+    };
+    var body = null;
+    var khronos = Math.floor(Date.now() / 1000);
+    var ticketBase = Date.now();
+    var hosts = [PLAYBACK_HOST, PLAYBACK_HOST_ALT];
+    var expectedKey = str(vid);
+    var lastInvalid = '';
+    for (var hi = 0; hi < hosts.length; hi += 1) {
+        var host = hosts[hi];
+        var query = ''; var url = ''; var requestTicket = ticketBase;
+        for (var n = 0; n < 128; n += 1) {
+            requestTicket = ticketBase + n;
+            query = playbackEncode({ ...device, ts: String(khronos), _rticket: String(requestTicket) });
+            url = 'https://' + host + PLAYBACK_TAB_PATH + '?' + query;
+            if (branchOf(url, body, khronos) === 0) break;
+            if (n === 127) throw new Error('无法生成播放请求签名');
+        }
+        var headers = {
+            'User-Agent': VIDEO_UA, Accept: 'application/json; charset=utf-8,application/x-protobuf',
+            'x-ss-req-ticket': String(requestTicket), 'sdk-version': '2', 'x-xs-from-web': '0', 'x-khronos': String(khronos),
+            'x-gorgon': xGorgon(query, body, khronos, Math.floor(Math.random() * 65536)),
+            'x-ladon': be32(khronos).toString('base64'), 'x-argus': le32(khronos).toString('base64'),
+            'x-helios': helios(khronos), 'x-medusa': buildMedusa(url, body, khronos, device), 'x-tt-dt': '',
+        };
+        var resp = await axios.get(url, { headers: headers, timeout: 20000, responseType: 'text' });
+        var text = typeof resp.data === 'string' ? resp.data : (resp.data == null ? '' : JSON.stringify(resp.data));
+        if (resp.status !== 200 || !text.trim()) continue;
+        var root = jsonBody(text);
+        if (!root) continue;
+        var code = Number(root.Code != null ? root.Code : (root.code != null ? root.code : 0));
+        if (code !== 0) continue;
+        var data = root.data || {};
+        var rows = data.video_model_data || data;
+        if (!__hgPlainObject(rows)) { lastInvalid = 'video_model 结构无效'; continue; }
+        // 只接受 key 与请求 vid 完全一致的条目：不再拿 map 的第一项/任意项顶替。
+        if (!Object.prototype.hasOwnProperty.call(rows, expectedKey)) { lastInvalid = 'video_model 缺少对应视频'; continue; }
+        var entry = rows[expectedKey];
+        if (!__hgPlainObject(entry) || !__hgEntryMatchesVid(entry, expectedKey)) { lastInvalid = 'video_model 视频标识不匹配'; continue; }
+        var model = __hgParseModel(entry);
+        if (!model || !__hgValidModelShape(model)) { lastInvalid = 'video_model 结构无效'; continue; }
+        return model;
+    }
+    if (lastInvalid) throw new Error(lastInvalid);
+    return null;
+};
+
+modelForVideo = function modelForVideo(data, vid) {
+    var key = str(vid);
+    var map = data && data.data;
+    if (!__hgPlainObject(map) || !Object.prototype.hasOwnProperty.call(map, key)) throw new Error('video_model 缺少对应视频');
+    var entry = map[key];
+    if (!__hgPlainObject(entry) || !__hgEntryMatchesVid(entry, key)) throw new Error('video_model 视频标识不匹配');
+    var model = __hgParseModel(entry);
+    if (!model || !__hgValidModelShape(model)) throw new Error('video_model 结构无效');
+    return model;
+};
+
+function __hgDestroyBody(body) {
+    try { if (body && typeof body.destroy === 'function' && !body.destroyed) body.destroy(); } catch (error) { /* 已中止 */ }
+}
+
+function __hgHeader(headers, name) {
+    if (!headers || typeof headers !== 'object') return undefined;
+    var wanted = String(name).toLowerCase();
+    if (typeof headers.get === 'function') {
+        try { var got = headers.get(wanted); if (got !== undefined && got !== null) return Array.isArray(got) ? got.join(', ') : got; } catch (error) { /* 回落遍历 */ }
+    }
+    var keys = Object.keys(headers);
+    for (var i = 0; i < keys.length; i += 1) {
+        if (keys[i].toLowerCase() !== wanted) continue;
+        var value = headers[keys[i]];
+        if (Array.isArray(value)) return value.join(', ');
+        if (value !== undefined && value !== null) return String(value);
+    }
+    return undefined;
+}
+
+// 严格解析 Content-Length：缺失返回 null，非法返回 NaN。
+function __hgHeaderInt(raw) {
+    if (raw === undefined || raw === null) return null;
+    var text = String(raw).trim();
+    if (!/^\d+$/.test(text)) return NaN;
+    var value = Number(text);
+    return Number.isSafeInteger(value) ? value : NaN;
+}
+
+// 只读取响应体的前 wanted 字节；够数立刻摘除监听并 destroy，剩余响应不再进入内存。
+// strict=true（206）时响应体必须恰好 wanted 字节；false（200 回退）时允许更长但只读 wanted。
+function __hgReadPrefix(body, wanted, strict) {
+    return new Promise(function (resolve, reject) {
+        var binary = null;
+        if (Buffer.isBuffer(body)) binary = body;
+        else if (body instanceof ArrayBuffer) binary = Buffer.from(new Uint8Array(body));
+        else if (ArrayBuffer.isView(body)) binary = Buffer.from(body.buffer, body.byteOffset, body.byteLength);
+        if (binary) {
+            if (strict && binary.length !== wanted) { reject(new Error('媒体 Range 长度异常')); return; }
+            if (binary.length < wanted) { reject(new Error('媒体 Range 响应不完整')); return; }
+            resolve(Buffer.from(binary.subarray(0, wanted)));
+            return;
+        }
+        if (!body || typeof body.on !== 'function') { reject(new Error('媒体 Range 响应体异常')); return; }
+        var chunks = []; var got = 0; var done = false;
+        var noop = function () {};
+        var finish = function (error, data) {
+            if (done) return;
+            done = true;
+            body.removeListener('data', onData);
+            body.removeListener('end', onEnd);
+            body.removeListener('close', onClose);
+            body.removeListener('error', onError);
+            body.on('error', noop);
+            if (error) { __hgDestroyBody(body); reject(error); return; }
+            __hgDestroyBody(body);
+            resolve(data);
+        };
+        var onData = function (chunk) {
+            if (done) return;
+            var buf;
+            try {
+                if (Buffer.isBuffer(chunk)) buf = chunk;
+                else if (ArrayBuffer.isView(chunk)) buf = Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+                else buf = Buffer.from(String(chunk));
+            } catch (error) { finish(new Error('媒体 Range 响应体异常')); return; }
+            if (!buf.length) return;
+            var room = wanted - got;
+            if (buf.length > room) {
+                if (strict) { finish(new Error('媒体 Range 长度异常')); return; }
+                // 只复制所需前缀，避免把超大 chunk 整体留在内存里。
+                chunks.push(Buffer.from(buf.subarray(0, room)));
+                got += room;
+                finish(null, Buffer.concat(chunks, wanted));
+                return;
+            }
+            chunks.push(buf);
+            got += buf.length;
+            if (got === wanted) finish(null, Buffer.concat(chunks, wanted));
+        };
+        var onEnd = function () {
+            if (done) return;
+            if (got === wanted) finish(null, Buffer.concat(chunks, wanted));
+            else finish(new Error('媒体 Range 响应不完整'));
+        };
+        var onClose = function () {
+            if (done) return;
+            if (got === wanted) finish(null, Buffer.concat(chunks, wanted));
+            else finish(new Error('媒体 Range 响应不完整'));
+        };
+        var onError = function () { finish(new Error('媒体 Range 响应读取失败')); };
+        if (body.errored) { finish(new Error('媒体 Range 响应读取失败')); return; }
+        body.on('data', onData);
+        body.on('end', onEnd);
+        body.on('close', onClose);
+        body.on('error', onError);
+    });
+}
+
+remoteRange = async function remoteRange(stream, start, end) {
+    if (!stream || typeof stream !== 'object' || typeof stream.url !== 'string' || !stream.url) throw new Error('媒体 Range 请求参数无效');
+    if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || end < start) throw new Error('媒体 Range 参数非法');
+    var expected = end - start + 1;
+    if (!Number.isSafeInteger(expected) || expected <= 0 || expected > __HG_RANGE_MAX_BYTES) throw new Error('媒体 Range 请求超限');
+    var resp;
+    try {
+        resp = await axios(stream.url, {
+            headers: { 'User-Agent': stream.ua || VIDEO_UA, Referer: stream.referer || 'https://novel.snssdk.com/', Range: 'bytes=' + start + '-' + end },
+            timeout: 30000, responseType: 'stream', maxContentLength: -1, maxBodyLength: -1,
+            validateStatus: function () { return true; },
+        });
+    } catch (error) {
+        throw new Error('媒体 Range 请求失败');
+    }
+    if (!resp || typeof resp !== 'object') throw new Error('媒体 Range 响应异常');
+    var status = Number(resp.status);
+    var headers = resp.headers;
+    if (status === 206) {
+        var crRaw = __hgHeader(headers, 'content-range');
+        var match = typeof crRaw === 'string' ? crRaw.trim().match(/^bytes\s+(\d+)-(\d+)\/(\d+)$/i) : null;
+        if (!match) { __hgDestroyBody(resp.data); throw new Error('媒体 Range 响应缺少合法 Content-Range'); }
+        var crStart = Number(match[1]); var crEnd = Number(match[2]); var total = Number(match[3]);
+        if (!Number.isSafeInteger(crStart) || !Number.isSafeInteger(crEnd) || !Number.isSafeInteger(total) || total <= 0 || crEnd < crStart || crEnd >= total || crStart !== start || crEnd !== end) {
+            __hgDestroyBody(resp.data);
+            throw new Error('媒体 Range 响应范围与请求不一致');
+        }
+        var clRaw = __hgHeader(headers, 'content-length');
+        var cl = __hgHeaderInt(clRaw);
+        if (clRaw !== undefined && clRaw !== null && (!Number.isSafeInteger(cl) || cl !== expected)) {
+            __hgDestroyBody(resp.data);
+            throw new Error('媒体 Range 响应长度与 Content-Range 不一致');
+        }
+        var data206;
+        try { data206 = await __hgReadPrefix(resp.data, expected, true); }
+        catch (error) { throw new Error(error && error.message || '媒体 Range 响应读取失败'); }
+        return { data: data206, total: total };
+    }
+    if (status === 200) {
+        var need = end + 1;
+        if (!Number.isSafeInteger(need) || need <= 0 || need > __HG_RANGE_MAX_BYTES) {
+            __hgDestroyBody(resp.data);
+            throw new Error('媒体 Range 回退读取超限');
+        }
+        var lenRaw = __hgHeader(headers, 'content-length');
+        var length = __hgHeaderInt(lenRaw);
+        if (lenRaw !== undefined && lenRaw !== null && !Number.isSafeInteger(length)) {
+            __hgDestroyBody(resp.data);
+            throw new Error('媒体 Range 响应长度非法');
+        }
+        if (Number.isSafeInteger(length) && length < need) {
+            __hgDestroyBody(resp.data);
+            throw new Error('媒体 Range 响应范围不足');
+        }
+        var prefix;
+        try { prefix = await __hgReadPrefix(resp.data, need, false); }
+        catch (error) { throw new Error(error && error.message || '媒体 Range 响应读取失败'); }
+        return { data: prefix.subarray(start, end + 1), total: Number.isSafeInteger(length) ? length : 0 };
+    }
+    __hgDestroyBody(resp.data);
+    throw new Error('媒体 Range 响应状态异常: HTTP ' + (Number.isFinite(status) ? status : 'invalid'));
+};
+`;
+
 
 const VENDOR_EXPORTS = [
   "categoryPage",
@@ -93,7 +400,7 @@ export function loadVendor() {
     }),
   });
   vm.runInContext(
-    source + "\n" + patchSource + "\nthis.api = {" + VENDOR_EXPORTS.join(", ") + "};",
+    source + "\n" + patchSource + "\n" + VENDOR_RUNTIME_PATCH + "\nthis.api = {" + VENDOR_EXPORTS.join(", ") + "};",
     context,
     { timeout: 5000 }
   );
@@ -133,6 +440,7 @@ const devices = createDeviceStore({
   envIid: process.env.HONGGUO_INSTALL_ID,
   register: () => api.registerPlaybackDevice(),
 });
+const cardMeta = createCardMetaStore({ file: path.join(dataDir(), "card-meta.json") });
 
 const official = createOfficial({
   devices,
@@ -424,16 +732,26 @@ async function appSeriesDirectory(rawId) {
 const SITE = "https://hongguoduanju.com";
 const card = (row) => ({
   id: String(row.url),
-  title: row.title,
-  cover: row.img || "",
+  title: String(row.title || "").trim(),
+  cover: normalizeCoverUrl(row.img || ""),
   description: row.content || "",
   badge: row.desc || "",
   tags: row.tname || "",
 });
-const cards = (rows) =>
-  Array.from(rows)
+const cards = (rows) => {
+  const items = Array.from(rows)
     .filter((r) => /^\d+$/.test(String(r.url)) && r.title)
     .map(card);
+  // 首页/分类/搜索的卡片是详情缺元数据时唯一可靠的标题、封面和简介来源。
+  cardMeta.rememberMany(items);
+  return items;
+};
+// 详情（官网或 App）可能拿不到元数据：用卡片缓存按 id 回填非空字段，并记住新拿到的字段。
+function withCardMeta(base) {
+  const merged = mergeCardMetadata(base, cardMeta.get(String(base.id || "")));
+  if (merged.title || merged.cover) cardMeta.remember(merged);
+  return merged;
+}
 
 // ---- 推荐页数据源：红果四条榜单（真实评分） ----
 const RANK_ROUTES = ["hot-drama", "hot-real-drama", "hot-comic-drama", "hot-ai-drama"];
@@ -446,7 +764,7 @@ let recommendPoolPending = null;
 const rankCard = (row) => ({
   id: String(row.url || ""),
   title: String(row.title || ""),
-  cover: row.img || "",
+  cover: normalizeCoverUrl(row.img || ""),
   remarks: row.desc || "",
   description: row.content || "",
   tags: row.tname || "",
@@ -619,6 +937,7 @@ async function buildRecommendPool() {
     .sort((a, b) => b.score - a.score || b.heatValue - a.heatValue || a.rank - b.rank)
     .map(rankCard);
   if (!list.length) throw new Error("推荐榜单暂不可用");
+  cardMeta.rememberMany(list);
   return list;
 }
 
@@ -729,9 +1048,21 @@ export const provider = {
     } catch {
       /* 搜索页已 CSR 化，SSR 兜底通常不可用 */
     }
-    throw new Error(
-      `红果搜索暂不可用：${(webError && webError.message) || "所有通道均失败"}`
+    // 搜索失败统一收口成带业务码的上游错误：原始 message 只用于内存内分类，
+    // 不进日志、不进响应（webError 可能带签名 URL / token）。
+    const errorId = newErrorId();
+    const category = classifyUpstreamError((webError && webError.message) || "");
+    console.warn(
+      JSON.stringify({
+        event: "upstream_failure",
+        stage: "search",
+        errorId,
+        category,
+      })
     );
+    const error = fail("UPSTREAM_ERROR", "红果搜索暂不可用，请稍后重试");
+    error.errorId = errorId;
+    throw error;
   },
   // 官方季表（多季选择）：失败由调用方按「无季信息」处理，不影响详情主流程。
   seriesSeasons,
@@ -811,87 +1142,135 @@ export const provider = {
         throw fail("SERVER_ERROR", "分集数据异常");
       return episodes;
     };
-    // 官网详情页仍提供标题/封面等元数据（匿名态只剩几条不透明 v1_ 预览，不能当分集）。
-    // 与分集通道并行抓取；官网失败不影响 App 通道出结果。
-    const seriesTask = api
-      .routerData(`${SITE}/detail?series_id=${sid}`)
-      .then((data) => data?.loaderData?.detail_page?.seriesDetail || null)
-      .catch(() => null);
-    // 分集来源按可靠度依次尝试：
-    //   1) 上游 App 浏览态目录（普通签名，返回完整纯数字 id）
-    //   2) 本地 App 全量分集（video_tab/multi_video_detail，带时长）
-    //   3) 上游 App 单集详情（video_detail/v1）
-    //   4) 官网匿名 vid_list（通常只剩前几集）
-    let episodes = null;
-    let appMeta = null;
-    let detailError = null;
-    const directoryIds = await appSeriesDirectory(sid).catch((error) => {
-      detailError = error;
-      return null;
-    });
+    // 官网详情页仍提供标题/封面等元数据（匿名态只剩 3 条不透明 v1_ 预览，不能当分集）。
+    // 与 App 浏览态目录并行抓取；任一失败都不影响另一条通道出结果。
+    const [directoryResult, seriesResult] = await Promise.allSettled([
+      appSeriesDirectory(sid),
+      api.routerData(`${SITE}/detail?series_id=${sid}`),
+    ]);
+    const directoryIds = directoryResult.status === "fulfilled" ? directoryResult.value : null;
+    const directoryError = directoryResult.status === "rejected" ? directoryResult.reason : null;
+    const series =
+      (seriesResult.status === "fulfilled" &&
+        seriesResult.value?.loaderData?.detail_page?.seriesDetail) ||
+      null;
+    const websiteCard = series ? { ...card(api.itemToCard(series)), id: sid } : null;
+    if (websiteCard) cardMeta.remember(websiteCard);
+    // 集数徽标必须与实际能选到的集数一致：官网写「全150集」但只给 3 集时，
+    // 页面就会自相矛盾（用户反馈「剧情数量不对」）。分集不全时如实写「可看 N 集 · 共 M 集」。
+    const badgeOf = (episodes, total) => {
+      const known = Number(total) || episodes.length;
+      if (known > episodes.length) return `可看 ${episodes.length} 集 · 共 ${known} 集`;
+      return `全${known}集`;
+    };
+    // 官网 SSR 的 vid_list 与 App 分集列表同序（都是第 1 集起），据此把官网的 v1_ token
+    // 对齐记下来：官方高清通道失效时，这些集仍能退到 360P 兼容线路。
+    const alignWebTokens = (episodes) => {
+      if (series && Array.isArray(series.vid_list)) rememberWebTokens(series.vid_list, episodes);
+    };
+    // 第一优先：App 浏览态完整目录（普通签名，不依赖播放设备；返回完整纯数字 id）。
     if (directoryIds && directoryIds.length) {
-      episodes = checkEpisodes(buildEpisodes(directoryIds));
-    }
-    if (!episodes) {
-      const appResult = await seriesEpisodes(sid).catch((error) => {
-        detailError = error;
-        return null;
+      const episodes = checkEpisodes(buildEpisodes(directoryIds));
+      await rememberWebEpisodes(sid, episodes);
+      alignWebTokens(episodes);
+      const badge = badgeOf(episodes, series && series.episode_cnt);
+      if (websiteCard) return withCardMeta({ ...websiteCard, id: sid, badge, episodes });
+      return withCardMeta({
+        id: sid,
+        title: "",
+        cover: "",
+        description: "",
+        badge,
+        tags: "",
+        episodes,
       });
-      if (appResult && Array.isArray(appResult.episodes) && appResult.episodes.length) {
-        episodes = appResult.episodes;
-        appMeta = appResult;
+    }
+    // 第二优先：本地 App 全量分集（video_tab/multi_video_detail，带时长）。
+    // 上游目录接口对新匿名身份回空正文时，这条本地通道才是全量分集的来源。
+    let appError = null;
+    try {
+      const local = await seriesEpisodes(sid);
+      if (local && Array.isArray(local.episodes) && local.episodes.length) {
+        const episodes = checkEpisodes(local.episodes);
+        alignWebTokens(episodes);
+        await rememberWebEpisodes(sid, episodes);
+        const badge = badgeOf(episodes, series && series.episode_cnt);
+        const base = websiteCard || {
+          id: sid,
+          title: local.title || "",
+          cover: local.cover || "",
+          description: local.intro || local.description || "",
+          tags: local.tags || "",
+        };
+        return withCardMeta({ ...base, id: sid, badge, episodes });
       }
+    } catch (error) {
+      appError = error;
     }
-    if (!episodes) {
-      const appDetail = await appSeriesDetail(sid).catch((error) => {
-        detailError = error;
-        return null;
-      });
+    // 第三优先：App video_detail（可能给出更完整元数据；新匿名身份常返回 200 空正文）。
+    try {
+      const appDetail = await appSeriesDetail(sid);
       if (appDetail && Array.isArray(appDetail.episodes) && appDetail.episodes.length) {
-        episodes = checkEpisodes(
+        const episodes = checkEpisodes(
           appDetail.episodes.map((ep, index) => ({
             id: String(ep.id),
             title: ep.title || `第 ${index + 1} 集`,
             number: Number(ep.number) || index + 1,
           }))
         );
-        appMeta = appDetail;
+        await rememberWebEpisodes(sid, episodes);
+        alignWebTokens(episodes);
+        const total = Number(appDetail.episode_count) || episodes.length;
+        return withCardMeta({
+          id: sid,
+          title: appDetail.title || "",
+          cover: appDetail.cover || "",
+          description: appDetail.description || "",
+          badge: badgeOf(episodes, total),
+          tags: "",
+          episodes,
+        });
       }
+    } catch (error) {
+      appError = error;
     }
-    const series = await seriesTask;
-    if (!episodes && series && Array.isArray(series.vid_list) && series.vid_list.length) {
-      episodes = checkEpisodes(buildEpisodes(series.vid_list));
-    }
-    if (!episodes) {
-      const detailMessage = detailError && detailError.message;
-      throw fail(
-        "SERVER_ERROR",
-        `分集数据异常${detailMessage ? "：" + String(detailMessage) : ""}`
-      );
-    }
-    // 官网 SSR 的 vid_list 与 App 分集列表同序（都是第 1 集起），据此把官网的 v1_ token
-    // 对齐记下来：官方高清通道失效时，这些集仍能退到 360P 兼容线路。
-    if (series) {
-      await rememberWebEpisodes(sid, episodes);
-      rememberWebTokens(series.vid_list, episodes);
-    }
-    // 集数徽标必须与实际能选到的集数一致：官网写「全150集」但只给 3 集时，
-    // 页面就会自相矛盾（用户反馈「剧情数量不对」）。分集不全时如实写「可看 N 集 · 共 M 集」。
-    const total = Number(series && series.episode_cnt) || episodes.length;
-    const badge = total > episodes.length ? `可看 ${episodes.length} 集 · 共 ${total} 集` : `全${total}集`;
-    if (series) return { ...card(api.itemToCard(series)), id: sid, badge, episodes };
-    if (appMeta) {
-      return {
+    // 最后兜底：官网匿名 vid_list（通常只剩前几集）。
+    const sourceIds = series && Array.isArray(series.vid_list) ? series.vid_list : [];
+    if (sourceIds.length) {
+      const episodes = checkEpisodes(buildEpisodes(sourceIds));
+      if (websiteCard) {
+        return withCardMeta({ ...websiteCard, id: sid, badge: badgeOf(episodes, series.episode_cnt), episodes });
+      }
+      return withCardMeta({
         id: sid,
-        title: appMeta.title || "",
-        cover: appMeta.cover || "",
-        description: appMeta.intro || appMeta.description || "",
-        badge,
-        tags: appMeta.tags || "",
+        title: "",
+        cover: "",
+        description: "",
+        badge: badgeOf(episodes, series.episode_cnt),
+        tags: "",
         episodes,
-      };
+      });
     }
-    return { id: sid, title: "", cover: "", description: "", badge, tags: "", episodes };
+    // 只记录分类与关联 ID；目录/详情接口的原始异常可能带签名 URL，不能拼进响应或日志。
+    const detailMessage = String(
+      (directoryError && directoryError.message) || (appError && appError.message) || ""
+    );
+    const errorId = newErrorId();
+    const category = classifyUpstreamError(detailMessage);
+    console.warn(
+      JSON.stringify({
+        event: "upstream_failure",
+        stage: "detail",
+        errorId,
+        category,
+      })
+    );
+    const error = fail(
+      "SERVER_ERROR",
+      `分集数据异常，请稍后重试（错误 ID：${errorId}）`
+    );
+    error.errorId = errorId;
+    throw error;
   },
   async recommendPool() {
     if (recommendPool && Date.now() - recommendPoolAt < RECOMMEND_TTL) return recommendPool;
@@ -924,8 +1303,8 @@ export const provider = {
     }
     if (wanted !== "compat") {
       // 熔断器在这里只约束「旧签名链」（每次白等 12s 模型超时），**不再**挡住 SDK 通道：
-      // 官方通道唯一还能用的路径就是 SDK（上游 2026-11-20 起已关闭旧链），
-      // SDK 的失败是随机的（会话交换被限流），熔断期直接失败等于让用户几十秒看不了。
+      // 官方通道唯一还能用的路径是 player 签名 / SDK，SDK 的失败是随机的（会话交换被限流），
+      // 熔断期直接失败等于让用户几十秒看不了。
       const legacySkip = acquire(BREAKERS.official) > 0;
       if (legacySkip) METRICS.officialSkipped += 1;
       try {
@@ -975,18 +1354,28 @@ export const provider = {
           releaseProbe(BREAKERS.official); // 确定结论也要释放半开探测，别让熔断卡在 probe 状态
           throw error;
         }
-        // 高清通道失败只降级（360P 兜底通常仍可用），但要按同一套判据喂官方通道熔断：
-        // 被风控时连续失败到阈值就拉闸，之后一段时间直接走 360P，不再白等模型超时。
         const message = String((error && error.message) || error).slice(0, 300);
+        const category = classifyUpstreamError(message);
+        const errorId = newErrorId();
         METRICS.officialFails += 1;
         METRICS.lastOfficialError = message;
+        METRICS.lastOfficialErrorCategory = category;
+        METRICS.lastOfficialErrorId = errorId;
         METRICS.lastOfficialErrorAt = Date.now();
         officialFailure = error;
+        console.warn(
+          JSON.stringify({
+            event: "upstream_failure",
+            stage: "official_stream",
+            errorId,
+            category,
+          })
+        );
         // 只有旧签名链的失败才熔断：旧链被上游关闭是常态，用它拉闸会把唯一可用的
-        // SDK 通道一起封死（实测熔断期间 /api/tc 转码线路全线 502 → manifestLoadError）。
+        // player 签名 / SDK 通道一起封死（实测熔断期 /api/tc 转码线路全线 502）。
         // SDK 失败带 sdkChannel 标记，属瞬态，靠重试与短失败缓存恢复，不进熔断统计。
         if (isUpstreamRejection(message) && !(error && error.sdkChannel))
-          reportReject(BREAKERS.official, message);
+          reportReject(BREAKERS.official, "upstream_" + category);
         else releaseProbe(BREAKERS.official);
       }
     }
@@ -1048,23 +1437,45 @@ export const provider = {
           ),
       };
     } catch (error) {
-      const message = String((error && error.message) || error);
+      // 加密方案不支持是确定的业务结论，原样保留业务码与安全文案（由 errors.mjs 固定）。
+      if (error && error.code === "CENC_UNSUPPORTED") {
+        releaseProbe(BREAKERS.compat);
+        throw error;
+      }
+      const message = String((error && error.message) || error).slice(0, 300);
+      const category = classifyUpstreamError(message);
+      const errorId = newErrorId();
+      const rejected = isUpstreamRejection(message);
+      console.warn(
+        JSON.stringify({
+          event: "upstream_failure",
+          stage: "compat_stream",
+          errorId,
+          category,
+        })
+      );
       if (track) {
         METRICS.failures += 1;
-        METRICS.lastError = message;
+        METRICS.lastErrorCategory = category;
+        METRICS.lastErrorCode = rejected ? "UPSTREAM_EMPTY" : "UPSTREAM_ERROR";
+        METRICS.lastErrorId = errorId;
         METRICS.lastErrorAt = Date.now();
       }
-      if (isUpstreamRejection(message)) {
+      if (rejected) {
         if (track) METRICS.empty += 1;
-        const opened = reportReject(BREAKERS.compat, message);
+        const opened = reportReject(BREAKERS.compat, "upstream_" + category);
         const wait = breakerSeconds(BREAKERS.compat);
         // 刚拉闸时把「多久后自动重试」写进文案：前端不用再猜，也不用额外接口。
         const tail = opened && wait ? `（${wait} 秒后自动重试）` : "";
-        throw fail("UPSTREAM_EMPTY", "红果播放源暂不可用：" + message + tail);
+        const failure = fail("UPSTREAM_EMPTY", "红果播放源暂不可用，请稍后重试" + tail);
+        failure.errorId = errorId;
+        throw failure;
       }
       // 网络瞬态不算上游拒绝：清掉探测占位，别让熔断器卡在半开。
       releaseProbe(BREAKERS.compat);
-      throw fail("UPSTREAM_ERROR", "红果播放源异常：" + message);
+      const failure = fail("UPSTREAM_ERROR", "红果播放源异常，请稍后重试");
+      failure.errorId = errorId;
+      throw failure;
     }
   },
   // 清晰度清单：给 /api/play 用，失败不抛错（前端只显示 360P 兼容档）。
@@ -1117,13 +1528,29 @@ export const provider = {
       }
       throw lastError || new Error("清晰度查询失败");
     } catch (error) {
-      const message = String((error && error.message) || error);
-      // 与 stream() 同一套判据：旧签名链被拒绝才熔断；SDK 通道的瞬态失败不熔断
-      // （熔断它等于让唯一可用的通道也停摆）。
+      const message = String((error && error.message) || error).slice(0, 300);
+      const category = classifyUpstreamError(message);
+      const errorId = newErrorId();
+      console.warn(
+        JSON.stringify({
+          event: "upstream_failure",
+          stage: "official_quality",
+          errorId,
+          category,
+        })
+      );
+      // 与 stream() 同一套判据：被拒绝才熔断，超时/网络抖动只放掉探测；
+      // SDK 通道的瞬态失败不熔断（熔断它等于让唯一可用的通道也停摆）。
       if (isUpstreamRejection(message) && !(error && error.sdkChannel))
-        reportReject(BREAKERS.official, message);
-      else releaseProbe(BREAKERS.official);
-      return { tiers: [], expire: 0, error: message };
+        reportReject(BREAKERS.official, "upstream_" + category);      else releaseProbe(BREAKERS.official);
+      // 该字段会进 /api/play 响应，只能用固定文案 + 可关联的错误 ID。
+      return {
+        tiers: [],
+        expire: 0,
+        error: `清晰度查询暂不可用，请稍后重试（错误 ID：${errorId}）`,
+        errorId,
+        errorCategory: category,
+      };
     }
   },
   // 节点/模型失效时清掉这一集的取址缓存，下一次 stream() 会重新走上游取址（A3 首块校验失败时调用）。
@@ -1168,10 +1595,13 @@ export const provider = {
         failures: METRICS.failures,
         empty: METRICS.empty,
         retries: METRICS.retries,
-        lastError: METRICS.lastError,
+        lastErrorCategory: METRICS.lastErrorCategory,
+        lastErrorCode: METRICS.lastErrorCode,
+        lastErrorId: METRICS.lastErrorId,
         lastErrorAt: METRICS.lastErrorAt,
         officialFails: METRICS.officialFails,
-        lastOfficialError: METRICS.lastOfficialError,
+        lastOfficialErrorCategory: METRICS.lastOfficialErrorCategory,
+        lastOfficialErrorId: METRICS.lastOfficialErrorId,
         lastOfficialErrorAt: METRICS.lastOfficialErrorAt,
         invalidations: METRICS.invalidations,
         lastInvalidationAt: METRICS.lastInvalidationAt,
@@ -1181,23 +1611,155 @@ export const provider = {
         officialSkipped: METRICS.officialSkipped,
         qualityRetries: METRICS.qualityRetries,
       },
-      official: official.stats,
+      // official.stats 由另一模块维护，里面有多处原始 last*Error 文本；这里白名单重建，绝不直接回传。
+      official: sanitizeOfficialStats(official.stats),
       breakers: {
-        official: breakerSummary(BREAKERS.official),
-        compat: breakerSummary(BREAKERS.compat),
+        official: publicBreakerSummary(BREAKERS.official),
+        compat: publicBreakerSummary(BREAKERS.compat),
       },
       // 兼容旧字段（0.9 之前的 /api/metrics 消费者读 breaker.*），等价于 compat 通道。
       breaker: {
         fails: BREAKERS.compat.fails,
         open: breakerState(BREAKERS.compat) === "open",
         openUntil: BREAKERS.compat.openUntil,
-        lastError: BREAKERS.compat.lastError,
+        lastErrorCategory: breakerErrorCategory(BREAKERS.compat.lastError),
       },
       // 通道级计数：web=官网明文通道（主），app=App CENC 通道（回落）
-      channels: api.channelStats || null,
+      channels: api.channelStats ? sanitizeChannelStats(api.channelStats) : null,
     };
   },
 };
+
+// ---- 上游错误脱敏（P2-06）----
+// errorId 只用于服务端日志与客户端响应关联排障，不含任何上游内容。
+function newErrorId() {
+  return crypto.randomBytes(8).toString("hex");
+}
+
+const UPSTREAM_CATEGORIES = new Set([
+  "not_found", "rate_limited", "rejected", "timeout", "network", "range", "format",
+  "http_5xx", "http_4xx", "other",
+]);
+
+// 把任意上游原始异常（含 axios/vendor/官方通道文本）归一成有限分类。
+// 仅用于分类计数、脱敏日志和熔断统计，分类结果之外的文本一律不对外。
+export function classifyUpstreamError(raw) {
+  let text = "";
+  if (typeof raw === "string") text = raw;
+  else if (raw && typeof raw === "object") {
+    const code = typeof raw.code === "string" ? raw.code : "";
+    const message = typeof raw.message === "string" ? raw.message : "";
+    text = (code + " " + message).trim();
+  } else if (raw != null) text = String(raw);
+  text = text.slice(0, 4096);
+  if (/101000|不存在|下架|not found|HTTP\s+404/i.test(text)) return "not_found";
+  if (/风控|HTTP\s+40[13]|HTTP\s+429|限流|冷却/.test(text)) return "rate_limited";
+  if (/空响应|video_model|video_tab|device_register|web 播放|错误码|缺少条目|没有 video_model|video_list|fallback_api|播放片源/.test(text)) return "rejected";
+  if (/TIMEOUT|ETIMEDOUT|超时|timeout/i.test(text)) return "timeout";
+  if (/EAI_AGAIN|ENOTFOUND|ECONNRESET|ECONNABORTED|EPIPE|socket hang up|TLS|Client network socket|getaddrinfo|网络|ENETUNREACH|ECONNREFUSED/i.test(text)) return "network";
+  if (/Range|Content-Range|206|媒体|超限|上限|分片|长度/.test(text)) return "range";
+  if (/解析|JSON|格式|结构|字段|没有对应视频|内容为空|视频标识/.test(text)) return "format";
+  if (/HTTP\s+5\d\d/i.test(text)) return "http_5xx";
+  if (/HTTP\s+4\d\d/i.test(text)) return "http_4xx";
+  return "other";
+}
+
+// 熔断器/通道桶里只存 "upstream_<category>"（或 vendor 直接存分类）。
+function breakerErrorCategory(raw) {
+  const text = typeof raw === "string" ? raw : "";
+  if (!text) return "";
+  if (UPSTREAM_CATEGORIES.has(text)) return text;
+  const tagged = /^upstream_([a-z0-9_]+)$/.exec(text);
+  if (tagged && UPSTREAM_CATEGORIES.has(tagged[1])) return tagged[1];
+  return classifyUpstreamError(text);
+}
+
+// /api/metrics 的 breaker 视图：不直接回传 breakerSummary 里的 lastError 原文。
+export function publicBreakerSummary(breaker) {
+  const summary = breakerSummary(breaker);
+  return {
+    state: summary.state,
+    fails: summary.fails,
+    cooldownMs: summary.cooldownMs,
+    openUntil: summary.openUntil,
+    retryAfter: summary.retryAfter,
+    suppressed: summary.suppressed,
+    lastErrorCategory: breakerErrorCategory(summary.lastError),
+  };
+}
+
+const MASKED_ID_RE = /^[A-Za-z0-9*._-]{1,96}$/;
+
+function sanitizeDeviceStats(value) {
+  const safe = {};
+  for (const key of ["registers", "rotates", "throttled", "rejected", "invalidFile", "lastRotateAt", "playDeviceAt"]) {
+    if (typeof value[key] === "number" && Number.isFinite(value[key])) safe[key] = value[key];
+  }
+  if (typeof value.pinned === "boolean") safe.pinned = value.pinned;
+  const source = typeof value.source === "string" && /^[a-z_-]{1,24}$/i.test(value.source) ? value.source : "unknown";
+  safe.source = source;
+  for (const key of ["device", "lastRotatedFrom", "playDevice"]) {
+    safe[key] = typeof value[key] === "string" && MASKED_ID_RE.test(value[key]) ? value[key] : "";
+  }
+  safe.lastErrorCategory = typeof value.lastError === "string" && value.lastError
+    ? classifyUpstreamError(value.lastError)
+    : "";
+  return safe;
+}
+
+// official.stats 是外部模块的可变对象，含多处原始错误文案（lastError/lastCurrentAppError/...）。
+// 只复制安全标量、把 *Error 字符串替换为 *ErrorCategory，并重建嵌套的 device/cooldown。
+export function sanitizeOfficialStats(stats) {
+  const safe = {};
+  if (!stats || typeof stats !== "object") return safe;
+  let keys = [];
+  try { keys = Object.keys(stats); } catch { return safe; }
+  for (const key of keys) {
+    let value;
+    try { value = stats[key]; } catch { continue; }
+    if (/Error$/.test(key)) {
+      safe[key + "Category"] = typeof value === "string" && value
+        ? classifyUpstreamError(value)
+        : "";
+      continue;
+    }
+    if (typeof value === "number" && Number.isFinite(value)) { safe[key] = value; continue; }
+    if (typeof value === "boolean") { safe[key] = value; continue; }
+    if (key === "cooldown" && value && typeof value === "object") {
+      safe.cooldown = {
+        active: Boolean(value.active),
+        until: typeof value.until === "number" && Number.isFinite(value.until) ? value.until : 0,
+      };
+      continue;
+    }
+    if (key === "device" && value && typeof value === "object") {
+      safe.device = sanitizeDeviceStats(value);
+      continue;
+    }
+    // 其余字符串/对象不原样出站。
+  }
+  return safe;
+}
+
+// vendor channelStats 的 lastError 在补丁后已是分类串；这里仍白名单重建，防止旧格式原文透出。
+export function sanitizeChannelStats(stats) {
+  const out = {};
+  if (!stats || typeof stats !== "object") return out;
+  for (const name of Object.keys(stats)) {
+    if (!/^[A-Za-z0-9_-]{1,24}$/.test(name)) continue;
+    const bucket = stats[name];
+    if (!bucket || typeof bucket !== "object") continue;
+    const safe = {};
+    for (const key of ["ok", "fail", "lastOkAt", "lastErrorAt"]) {
+      if (typeof bucket[key] === "number" && Number.isFinite(bucket[key])) safe[key] = bucket[key];
+    }
+    safe.lastErrorCategory = typeof bucket.lastError === "string" && bucket.lastError
+      ? breakerErrorCategory(bucket.lastError)
+      : "";
+    out[name] = safe;
+  }
+  return out;
+}
 
 // 上游 CDN 侧的瞬时网络故障：DNS 抖动、连接被断、连接重置、读超时。
 // 与「200 空正文」这类身份/风控问题区分开，前者可以立刻重试，后者重试也没用。
@@ -1246,8 +1808,10 @@ function cooldownError(seconds) {
 }
 
 const METRICS = {
-  attempts: 0, failures: 0, empty: 0, retries: 0, lastError: "", lastErrorAt: 0,
-  officialFails: 0, lastOfficialError: "", lastOfficialErrorAt: 0,
+  attempts: 0, failures: 0, empty: 0, retries: 0,
+  // 只保留分类/稳定业务码/关联 ID，不保存原始异常文本（可能含签名 URL、token）。
+  lastErrorCategory: "", lastErrorCode: "", lastErrorId: "", lastErrorAt: 0,
+  officialFails: 0, lastOfficialErrorCategory: "", lastOfficialErrorId: "", lastOfficialErrorAt: 0,
   // 首块校验失败后清缓存重取的次数（A3）：持续增长说明上游签名/CDN 在频繁变化。
   invalidations: 0, lastInvalidationAt: 0,
   // 手动清缓存次数（A6）：排查上游风控时最常用的运维动作。

@@ -8,17 +8,94 @@
 //   2. 配置盒是 bv2C（非标准），ffmpeg 会当成 extradata 解析失败 → 只取码流，不依赖容器。
 // 音轨另存一份“去掉视频轨”的 MP4 让 ffmpeg 直接读，避免自己实现 ADTS 封装。
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { fail } from "./errors.mjs";
 
 const FFMPEG = process.env.FFMPEG_PATH || "ffmpeg";
 const MAX_INPUT = Number(process.env.TRANSCODE_MAX_INPUT_BYTES || 64 * 1024 * 1024);
 const READ_TIMEOUT_MS = Number(process.env.TRANSCODE_READ_TIMEOUT_MS || 60 * 1000);
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+// 暂存目录按 DATA_DIR 派生实例标识隔离：同机多实例/开发实例互不扫描、互不删除对方目录。
+const INSTANCE_ID = createHash("sha256")
+  .update(path.resolve(process.env.DATA_DIR || path.join(HERE, "..", "data")))
+  .digest("hex")
+  .slice(0, 12);
+const STAGE_ROOT = process.env.TRANSCODE_STAGE_ROOT
+  ? path.resolve(String(process.env.TRANSCODE_STAGE_ROOT))
+  : path.join(os.tmpdir(), "hg-tc", INSTANCE_ID);
+const STAGE_DIRS = new Set();
+const STAGE_REMOVALS = new Set();
 let availability = null;
 let availabilityAt = 0;
 const AVAILABILITY_RETRY_MS = 60 * 1000;
+
+export function transcodeStageRoot() {
+  return STAGE_ROOT;
+}
+
+function pidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return Boolean(error && error.code === "EPERM");
+  }
+}
+
+// 启动时只清本实例目录里「目录名带 pid 且该 pid 已不存在」的陈旧暂存目录；活进程目录（含当前进程）一律保留。
+export function cleanupStaleTranscodeStageDirs() {
+  let removed = 0;
+  let entries = [];
+  try {
+    entries = fs.readdirSync(STAGE_ROOT, { withFileTypes: true });
+  } catch {
+    return 0;
+  }
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue;
+    const match = /-p(\d+)-/.exec(entry.name);
+    if (!match) continue;
+    const pid = Number(match[1]);
+    if (!Number.isInteger(pid) || pid <= 0 || pid === process.pid || pidAlive(pid)) continue;
+    try {
+      fs.rmSync(path.join(STAGE_ROOT, entry.name), { recursive: true, force: true });
+      removed += 1;
+    } catch { /* 下一轮启动或系统临时目录清理会继续处理 */ }
+  }
+  return removed;
+}
+
+function mkStageDir() {
+  fs.mkdirSync(STAGE_ROOT, { recursive: true });
+  const dir = fs.mkdtempSync(path.join(STAGE_ROOT, "s-p" + process.pid + "-"));
+  STAGE_DIRS.add(dir);
+  return dir;
+}
+
+function removeStageDirSync(dir) {
+  if (!dir) return;
+  STAGE_DIRS.delete(dir);
+  try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* 临时目录清理失败不覆盖原始错误 */ }
+}
+
+// 关停/空闲清理：不再等运行中的 HLS 任务，只回收当前登记的全部暂存目录并等待删除完成。
+// 调用顺序：先 await hls-tc 的 shutdownHlsTranscode()（其内部会在任务 settle 后调用本函数）。
+export async function shutdownTranscode() {
+  const dirs = Array.from(STAGE_DIRS);
+  const tasks = dirs.map((dir) => dropStage(dir));
+  for (const pending of STAGE_REMOVALS) tasks.push(pending);
+  await Promise.allSettled(tasks);
+  return { stageDirsRemoved: dirs.length, remaining: STAGE_DIRS.size };
+}
+
+export async function stopAllTranscode() {
+  return shutdownTranscode();
+}
 
 // ffmpeg 是否存在：可用结果长期缓存；不可用时 60 秒后重探，避免运行期装上 ffmpeg 也永远被判无转码。
 export function transcodeAvailable() {
@@ -175,6 +252,47 @@ function analyse(buf) {
   return { moov, kids, video, audio };
 }
 
+function gcd(a, b) {
+  while (b) [a, b] = [b, a % b];
+  return a;
+}
+
+// 原生 VVC 是裸 Annex B 视频流，没有容器时间戳；ffmpeg 的 raw vvc demuxer 默认按 25fps
+// 计 PTS。红果片源实际多为 30fps，直接按默认值转码会把视频拉长 20%，几秒后音画就明显
+// 不同步（#30）。从视频轨的 mdhd.timescale + stts 样本时长推出原始帧率，以有理数字符串
+// 返回给 -framerate；表不完整或超出合理范围时返回空串，让调用方沿用 ffmpeg 默认值。
+export function vvcFrameRate(buf, video) {
+  try {
+    if (!video || !video.trak || !video.stbl) return "";
+    const mdia = boxes(buf, video.trak.body, video.trak.start + video.trak.size).find((b) => b.type === "mdia");
+    if (!mdia) return "";
+    const mdhd = boxes(buf, mdia.body, mdia.start + mdia.size).find((b) => b.type === "mdhd");
+    if (!mdhd) return "";
+    const version = buf[mdhd.body];
+    const timescale = version === 1 ? buf.readUInt32BE(mdhd.body + 20) : buf.readUInt32BE(mdhd.body + 12);
+    const stbl = video.stbl;
+    const stts = boxes(buf, stbl.body, stbl.start + stbl.size).find((b) => b.type === "stts");
+    if (!timescale || !stts) return "";
+    const entries = buf.readUInt32BE(stts.body + 4);
+    let samples = 0;
+    let ticks = 0;
+    for (let i = 0; i < entries; i += 1) {
+      const count = buf.readUInt32BE(stts.body + 8 + i * 8);
+      const delta = buf.readUInt32BE(stts.body + 12 + i * 8);
+      samples += count;
+      ticks += count * delta;
+    }
+    if (!samples || !ticks || !Number.isSafeInteger(ticks)) return "";
+    const fps = (samples * timescale) / ticks;
+    if (!(fps >= 1 && fps <= 240)) return "";
+    const num = samples * timescale;
+    const g = gcd(num, ticks);
+    return `${num / g}/${ticks / g}`;
+  } catch {
+    return "";
+  }
+}
+
 function audioOnlyMp4(buf, { moov, kids, audio }) {
   if (!audio) return null;
   const keep = kids.filter((k) => k.type !== "trak" || k.start === audio.trak.start);
@@ -247,7 +365,16 @@ function annexB(buf, video) {
   return Buffer.concat(parts);
 }
 
-async function readAll(stream) {
+function throwIfAborted(signal) {
+  if (!signal || !signal.aborted) return;
+  const reason = signal.reason;
+  if (reason instanceof Error) throw reason;
+  const error = new Error(reason == null ? "转码任务已取消" : String(reason));
+  error.name = "AbortError";
+  throw error;
+}
+
+async function readAll(stream, signal) {
   const CH = 1024 * 1024;
   const total = Number(stream.total) || 0;
   if (!total) throw new Error("分片总长为 0");
@@ -255,8 +382,11 @@ async function readAll(stream) {
   const parts = [];
   const startedAt = Date.now();
   for (let off = 0; off < total; off += CH) {
+    throwIfAborted(signal);
     if (Date.now() - startedAt > READ_TIMEOUT_MS) throw fail("UPSTREAM_TIMEOUT", "拉取该集分片超时，已放弃转码");
     parts.push(await stream.chunk(off, Math.min(off + CH - 1, total - 1)));
+    // 超时/无人观看可能在一次分片下载期间发生：不再继续读取剩余分片。
+    throwIfAborted(signal);
   }
   // 注意：这里会把整集读进内存（峰值约 2×MAX_INPUT），默认上限已压到 64 MB，避免并发转码把进程撑爆。
   const buf = Buffer.concat(parts);
@@ -265,8 +395,9 @@ async function readAll(stream) {
 
 // 把已解密的整集 mp4 拆成「Annex B 视频 + 纯音频 mp4」并落到临时目录，供 ffmpeg 读取。
 // 旧的分片 MP4 直推和新的 HLS 转码共用这一段（两条路都要求同样的上游预处理）。
-export async function stageVvcInput(stream) {
-  const buf = await readAll(stream);
+export async function stageVvcInput(stream, signal) {
+  throwIfAborted(signal);
+  const buf = await readAll(stream, signal);
   const layout = analyse(buf);
   // hvc1 必须放行：红果的 VVC 流在 stsd 里写的就是 hvc1，按 4CC 判断会把真正需要转码的流挡在门外。
   if (!/^(vvc1|bv2C|hvc1)$/.test(layout.video.entry)) {
@@ -274,16 +405,17 @@ export async function stageVvcInput(stream) {
   }
   const annex = annexB(buf, layout.video);
   const audio = audioOnlyMp4(buf, layout);
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "hg-tc-"));
+  const dir = mkStageDir();
   try {
     const vFile = path.join(dir, "v.h266");
     const aFile = path.join(dir, "a.mp4");
     fs.writeFileSync(vFile, annex);
     if (audio) fs.writeFileSync(aFile, audio);
-    return { dir, vFile, aFile, kind: "vvc", hasAudio: Boolean(audio), bytesIn: buf.length };
+    throwIfAborted(signal);
+    return { dir, vFile, aFile, kind: "vvc", hasAudio: Boolean(audio), bytesIn: buf.length, frameRate: vvcFrameRate(buf, layout.video) };
   } catch (error) {
     // 写临时文件失败必须清掉刚建的目录，否则每次失败都泄漏一个 hg-tc-*。
-    fs.rmSync(dir, { recursive: true, force: true });
+    removeStageDirSync(dir);
     throw error;
   }
 }
@@ -292,7 +424,8 @@ export async function stageVvcInput(stream) {
 // （够解析出 moov 即可）就启动 ffmpeg，用 stdin 把剩余字节顺序泵进去——不用等整集下载完。
 const HEAD_MAX = 8 * 1024 * 1024;
 
-export async function stageHevcStream(stream) {
+export async function stageHevcStream(stream, signal) {
+  throwIfAborted(signal);
   const CH = 1024 * 1024;
   const total = Number(stream.total) || 0;
   if (!total) throw new Error("分片总长为 0");
@@ -331,8 +464,10 @@ export async function stageHevcStream(stream) {
     return list;
   };
   while (got < total && got < HEAD_MAX) {
+    throwIfAborted(signal);
     const end = Math.min(got + CH - 1, total - 1);
     const part = await stream.chunk(got, end);
+    throwIfAborted(signal);
     parts.push(part);
     got += part.length;
     buf = Buffer.concat(parts);
@@ -364,7 +499,7 @@ export async function stageHevcStream(stream) {
 }
 
 // 把已读的 head 和剩余字节顺序写进 ffmpeg 的 stdin；ffmpeg 提前退出（EPIPE）时安静收场。
-export async function pumpHevcStream(child, staged) {
+export async function pumpHevcStream(child, staged, signal) {
   const stdin = child && child.stdin;
   if (!stdin) throw new Error("ffmpeg stdin 不可用");
   stdin.on("error", () => { /* ffmpeg 提前关管道的 EPIPE 噪音，忽略 */ });
@@ -376,12 +511,16 @@ export async function pumpHevcStream(child, staged) {
       stdin.write(data, (err) => (err ? reject(err) : resolve()));
     });
   try {
+    throwIfAborted(signal);
     if (staged.headLen) await write(staged.head);
     for (let off = staged.headLen; off < staged.total; off += CH) {
+      throwIfAborted(signal);
       const end = Math.min(off + CH - 1, staged.total - 1);
       const part = await staged.stream.chunk(off, end);
+      throwIfAborted(signal);
       await write(part);
     }
+    throwIfAborted(signal);
     if (!stdin.destroyed) stdin.end();
   } catch (error) {
     try { stdin.destroy(); } catch { /* 已关闭 */ }
@@ -391,27 +530,36 @@ export async function pumpHevcStream(child, staged) {
 
 // HEVC(hvc1) 档位：MP4 容器本身是标准的（moov/stbl 正常，ffmpeg 直接能读），
 // 不需要像 VVC 那样手工剥 NAL，只要把整集落盘后交给 ffmpeg 重编码成 H.264。
-export async function stageHevcInput(stream) {
-  const buf = await readAll(stream);
+export async function stageHevcInput(stream, signal) {
+  throwIfAborted(signal);
+  const buf = await readAll(stream, signal);
   const layout = analyse(buf);
   if (!/^(hvc1|hev1)$/.test(layout.video.entry)) {
     throw fail("CODEC_UNSUPPORTED", "该档位不是 HEVC，无需服务端转码");
   }
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "hg-tc-"));
+  const dir = mkStageDir();
   try {
     const mp4File = path.join(dir, "in.mp4");
     fs.writeFileSync(mp4File, buf);
+    throwIfAborted(signal);
     return { dir, mp4File, kind: "hevc", hasAudio: Boolean(layout.audio), bytesIn: buf.length };
   } catch (error) {
-    fs.rmSync(dir, { recursive: true, force: true });
+    removeStageDirSync(dir);
     throw error;
   }
 }
 
 export function dropStage(dir) {
-  if (!dir) return;
-  fs.rm(dir, { recursive: true, force: true }, () => {});
+  if (!dir) return Promise.resolve();
+  STAGE_DIRS.delete(dir);
+  const task = fs.promises.rm(dir, { recursive: true, force: true })
+    .catch(() => {})
+    .finally(() => { STAGE_REMOVALS.delete(task); });
+  STAGE_REMOVALS.add(task);
+  return task;
 }
+
+cleanupStaleTranscodeStageDirs();
 
 // 转码共用的编码参数（输出封装由调用方追加）。
 // VVC：输入是裸 Annex B 码流（-f vvc）+ 另一份纯音频 MP4；
@@ -463,7 +611,8 @@ export function h264Args(staged, options) {
     args.push(...video, "-c:a", "copy");
     return args;
   }
-  const args = ["-hide_banner", "-v", "error", "-nostdin", ...prefix, "-f", "vvc", "-i", vFile];
+  const rateArgs = staged && staged.frameRate ? ["-framerate", String(staged.frameRate)] : [];
+  const args = ["-hide_banner", "-v", "error", "-nostdin", ...prefix, "-f", "vvc", ...rateArgs, "-i", vFile];
   if (hasAudio) args.push("-i", aFile);
   args.push("-map", "0:v:0");
   if (hasAudio) args.push("-map", "1:a:0");

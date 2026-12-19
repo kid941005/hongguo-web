@@ -8,9 +8,90 @@ const DEFAULTS = {
   maxKeys: 500,
 };
 
+function normalizeMaxKeys(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return DEFAULTS.maxKeys;
+  return Math.max(0, Math.floor(n));
+}
+
+const KNOWN_METHODS = new Set(["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]);
+function normalizeMethod(method) {
+  const upper = String(method || "").toUpperCase();
+  return KNOWN_METHODS.has(upper) ? upper : "OTHER";
+}
+
+// 从路由正则派生稳定模板：把捕获组替换成 :paramN，保留静态路径段。
+// 路由表是唯一事实来源，以后新增路由时日志 key 自动跟随，不需要另维护一份白名单。
+function routeTemplate(pattern) {
+  let source = pattern.source;
+  if (source.startsWith("^")) source = source.slice(1);
+  if (source.endsWith("$") && !source.endsWith("\\$")) source = source.slice(0, -1);
+  let out = "";
+  let params = 0;
+  let i = 0;
+  while (i < source.length) {
+    const ch = source[i];
+    if (ch === "\\") {
+      if (i + 1 < source.length) out += source[i + 1];
+      i += 2;
+      continue;
+    }
+    if (ch === "(") {
+      let depth = 1;
+      let inClass = false;
+      let j = i + 1;
+      for (; j < source.length && depth > 0; j++) {
+        const c = source[j];
+        if (c === "\\") { j++; continue; }
+        if (c === "[") { inClass = true; continue; }
+        if (c === "]") { inClass = false; continue; }
+        if (inClass) continue;
+        if (c === "(") depth += 1;
+        else if (c === ")") depth -= 1;
+      }
+      out += ":param" + (++params);
+      i = j;
+      continue;
+    }
+    if (ch === "^" || ch === "$") { i += 1; continue; }
+    out += ch;
+    i += 1;
+  }
+  return out || "/";
+}
+
+// 访问日志 key 生成器：已知路由用模板，未知 /api/* 与静态错误分别聚合，
+// 避免匿名请求用随机 pathname 无限造 key。原始 path 仍保留在日志 entry 里供诊断。
+export function createAccessLogKey(routes = []) {
+  const compiled = [];
+  for (const route of Array.isArray(routes) ? routes : []) {
+    const pattern = Array.isArray(route) ? route[1] : route && route.pattern;
+    if (!(pattern instanceof RegExp)) continue;
+    compiled.push({ pattern, template: routeTemplate(pattern) });
+  }
+
+  function normalize(pathname, status = 0) {
+    const path = typeof pathname === "string" && pathname ? pathname : "/";
+    for (const { pattern, template } of compiled) {
+      if (pattern.global || pattern.sticky) pattern.lastIndex = 0;
+      if (pattern.test(path)) return template;
+    }
+    if (path.startsWith("/api/")) return "unknown-api";
+    return Number(status) === 404 ? "static-404" : "static-error";
+  }
+
+  function accessLogKey(method, pathname, status) {
+    // 非标准 method 聚合为 OTHER，避免用自定义 method 绕过路径归一化继续造 key。
+    return normalizeMethod(method) + "|" + normalize(pathname, status) + "|" + status;
+  }
+  accessLogKey.normalize = normalize;
+  return accessLogKey;
+}
+
 export function createLogThrottle(options = {}) {
   const config = { ...DEFAULTS, ...options };
   const logger = options.logger || ((line) => console.log(line));
+  const maxKeys = normalizeMaxKeys(config.maxKeys);
   const slots = new Map();
   let total = 0;
   let suppressed = 0;
@@ -21,13 +102,24 @@ export function createLogThrottle(options = {}) {
   }
 
   function log(key, entry, now = Date.now()) {
-    const slot = slots.get(key);
+    let slot = slots.get(key);
     total += 1;
     if (!slot) {
-      slots.set(key, { at: now, suppressed: 0 });
+      // 硬上限：插入前按 LRU（Map 迭代顺序）淘汰最久未用的 key，O(1)。
+      if (maxKeys > 0) {
+        while (slots.size >= maxKeys) {
+          const oldest = slots.keys().next().value;
+          if (oldest === undefined) break;
+          slots.delete(oldest);
+        }
+        slots.set(key, { at: now, suppressed: 0 });
+      }
       write(entry);
       return true;
     }
+    // 命中即移到队尾，活跃 key 不会在容量紧张时被最先淘汰。
+    slots.delete(key);
+    slots.set(key, slot);
     if (now - slot.at >= config.intervalMs) {
       const count = slot.suppressed;
       slot.at = now;
@@ -38,13 +130,6 @@ export function createLogThrottle(options = {}) {
     }
     slot.suppressed += 1;
     suppressed += 1;
-    if (slots.size > config.maxKeys) {
-      // 只清最久没用的那一批；正常路径的 key 数量是「路径/状态」级别，不会真到 500。
-      const stale = Array.from(slots.entries())
-        .sort((a, b) => a[1].at - b[1].at)
-        .slice(0, Math.max(1, Math.floor(config.maxKeys / 10)));
-      for (const [item] of stale) slots.delete(item);
-    }
     return false;
   }
 

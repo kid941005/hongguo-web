@@ -56,7 +56,9 @@ const IMAGE_PATH = /\.(?:jpe?g|png|webp|gif|avif|bmp|ico)$/i;
 // 只透传「确实是媒体」的 content-type。上游把错误页/登录页/JSON 当视频返回时，
 // 原样透传 text/html 会让它在本站同源下被当页面执行（review S4），也把代理变成开放网页代理。
 const MEDIA_TYPE =
-  /^(?:video\/[a-z0-9.+-]+|audio\/[a-z0-9.+-]+|image\/[a-z0-9.+-]+|application\/(?:vnd\.apple\.mpegurl|x-mpegurl|octet-stream|mp4|dash\+xml)|text\/plain)$/i;
+  /^(?:video\/[a-z0-9.+-]+|audio\/[a-z0-9.+-]+|image\/(?:jpeg|png|webp|gif|avif|bmp|x-icon|vnd\.microsoft\.icon)|application\/(?:vnd\.apple\.mpegurl|x-mpegurl|octet-stream|mp4|dash\+xml)|text\/plain)$/i;
+const ACTIVE_MEDIA_TYPE = /^(?:image\/svg\+xml|text\/html|application\/xhtml\+xml|text\/xml|application\/xml)/i;
+const MEDIA_CSP = "default-src 'none'; script-src 'none'; object-src 'none'; base-uri 'none'; sandbox";
 
 // 是不是图片请求：先看 Accept（<img> 会带 image/*），再看路径后缀（部分源用无后缀的图床地址）。
 function wantsImage(req, url) {
@@ -73,6 +75,7 @@ function sendFallbackImage(res, reason) {
   const body = Buffer.from(FALLBACK_SVG);
   res.writeHead(200, {
     "content-type": "image/svg+xml; charset=utf-8",
+    "content-security-policy": "default-src 'none'; script-src 'none'; object-src 'none'; sandbox",
     "content-length": body.length,
     // 短缓存：上游恢复后一分钟内就能换回真海报，不会一直占位。
     "cache-control": "public, max-age=60",
@@ -131,8 +134,14 @@ export async function proxyMedia(req, res, { url, referer, ua }) {
   const isMedia = MEDIA_TYPE.test(upstreamType);
   out["content-type"] = isMedia ? upstream.headers.get("content-type") : "application/octet-stream";
   out["cache-control"] = "public, max-age=1800";
-  // 跨域读只对媒体类型开放；非媒体（多半是上游错误页）连 CORS 都不给。
-  if (isMedia) out["access-control-allow-origin"] = "*";
+  out["x-content-type-options"] = "nosniff";
+  out["content-security-policy"] = MEDIA_CSP;
+  if (ACTIVE_MEDIA_TYPE.test(upstreamType)) {
+    // SVG/XML 是可执行文档，不能作为本站同源内容返回。
+    out["content-type"] = "application/octet-stream";
+    out["content-disposition"] = "attachment; filename=\"media.bin\"";
+    delete out["access-control-allow-origin"];
+  } else if (isMedia) out["access-control-allow-origin"] = "*";
   res.writeHead(upstream.status, out);
   if (req.method === "HEAD" || !upstream.body) return res.end();
 

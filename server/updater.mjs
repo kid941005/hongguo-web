@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
 import zlib from "node:zlib";
+import { Readable } from "node:stream";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
@@ -15,27 +16,32 @@ import { fileURLToPath } from "node:url";
 //   1) 默认不自动更新（mode=notify），只有显式选择 idle/realtime 才会自动应用；
 //   2) 补丁只能改 web/ 与 server/ 下的运行时代码，绝不碰 package.json / node_modules / data；
 //   3) updater.mjs 与 start.mjs 自身不参与热更新——它们负责回滚，坏了就没有恢复手段；
-//   4) 不做代码签名；官方线路优先，失败后可回退公共 GitHub 加速镜像（第三方仅转发，可关闭），
-//      清单与归档的校验和、路径、语法检查始终必须一致。
+//   4) 清单必须通过内置 Ed25519 公钥验签；公共加速镜像默认关闭，仅用于转发已签名的官方资产。
+//      哈希/路径/语法检查仍执行，但只有签名才是发布者信任根。
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const APP_ROOT = path.resolve(HERE, "..");
 const MANIFEST_NAME = "update-manifest.json";
-// 仅转发官方 GitHub Release 资产的公共加速前缀。第三方仍能看到访问目标，且能替换清单内容，
-// 因此官方线路优先、github 模式完全禁用；可用 UPDATE_PUBLIC_MIRRORS=0 关闭这些兜底线路。
+// 公共加速前缀只能转发官方资产；清单必须通过内置公钥验签，第三方无法凭自造清单/归档获信。
+// 默认关闭（历史行为是默认开启），需要时显式 UPDATE_PUBLIC_MIRRORS=1。
 const PUBLIC_UPDATE_MIRROR_PREFIXES = [
   "https://gh-proxy.com/",
   "https://gh-proxy.org/",
   "https://ghproxy.imciel.com/",
 ];
-const MAX_MANIFEST_BYTES = 2 * 1024 * 1024;
-const MAX_ARCHIVE_BYTES = 64 * 1024 * 1024;
-const MAX_UNPACKED_BYTES = 128 * 1024 * 1024;
-const MAX_FILES = 1000;
+export const MAX_MANIFEST_BYTES = 2 * 1024 * 1024;
+export const MAX_ARCHIVE_BYTES = 64 * 1024 * 1024;
+export const MAX_UNPACKED_BYTES = 128 * 1024 * 1024;
+export const MAX_FILES = 1000;
 const SCHEMA = 1;
+export const UPDATE_SIGNING_KEY_ID = "hongguo-ota-2026-12";
+export const UPDATE_SIGNING_PUBLIC_KEY = "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEA3EivKM642hvG2DvQNu5Xn/Dppud6yBoVJsh4QUBnLYA=\n-----END PUBLIC KEY-----\n";
 const OUTER = "hongguo-web";
 const BOOTSTRAP_FILES = new Set(["server/updater.mjs", "server/start.mjs"]);
 const UPDATABLE_EXT = /\.(?:mjs|cjs|js|json|html|css|svg|png|jpe?g|webp|ico|woff2?|map|webmanifest)$/i;
+// SDK 播放解析器依赖 Python 源码、线协议表和来源说明；这些只进出厂快照。
+// 热更新清单继续沿用旧版能校验的白名单，避免旧更新器拒绝新清单；旧镜像的运行层缺少时由 sdk-playback 回退读取镜像内副本。
+const SDK_PAYLOAD_EXT = /\.(?:py|json|md)$/i;
 const SKIP_DIRS = new Set([
   "node_modules", "data", "hongguo-data", ".git", ".dsh-project-memory",
   "sdk-playback", "__pycache__", ".venv", "venv",
@@ -283,6 +289,40 @@ export function validateManifest(input) {
   };
 }
 
+// 签名覆盖除 signature 外的全部清单字段；键按字典序规范化为 UTF-8 JSON，
+// 避免不同 JSON 序列化/键顺序让同一份清单产生不同签名。
+function canonicalJson(value) {
+  if (Array.isArray(value)) return "[" + value.map(canonicalJson).join(",") + "]";
+  if (value && typeof value === "object") {
+    return "{" + Object.keys(value).sort().map((k) => JSON.stringify(k) + ":" + canonicalJson(value[k])).join(",") + "}";
+  }
+  return JSON.stringify(value);
+}
+export function manifestSigningPayload(input) {
+  if (!input || typeof input !== "object" || Array.isArray(input)) throw err("UPDATE_BAD_MANIFEST", "更新清单不是 JSON 对象");
+  const copy = { ...input };
+  delete copy.signature;
+  return Buffer.from(canonicalJson(copy), "utf8");
+}
+export function signManifest(manifest, privateKeyPem, keyId = UPDATE_SIGNING_KEY_ID) {
+  const copy = { ...manifest };
+  delete copy.signature;
+  const value = crypto.sign(null, manifestSigningPayload(copy), crypto.createPrivateKey(privateKeyPem)).toString("base64");
+  return { ...copy, signature: { alg: "ed25519", keyId, value } };
+}
+export function verifyManifestSignature(input, publicKeyPem = UPDATE_SIGNING_PUBLIC_KEY) {
+  const sig = input && input.signature;
+  if (!sig || typeof sig !== "object") throw err("UPDATE_BAD_MANIFEST", "更新清单缺少发布者签名");
+  if (sig.alg !== "ed25519" || sig.keyId !== UPDATE_SIGNING_KEY_ID) throw err("UPDATE_BAD_MANIFEST", "更新清单签名算法或密钥不受信任");
+  if (typeof sig.value !== "string" || !/^[A-Za-z0-9+/=]{40,256}$/.test(sig.value)) throw err("UPDATE_BAD_MANIFEST", "更新清单签名格式无效");
+  let ok = false;
+  try {
+    ok = crypto.verify(null, manifestSigningPayload(input), crypto.createPublicKey(publicKeyPem), Buffer.from(sig.value, "base64"));
+  } catch { ok = false; }
+  if (!ok) throw err("UPDATE_BAD_MANIFEST", "更新清单签名校验失败：不是受信任发布者签名的清单");
+  return true;
+}
+
 // ---------------------------------------------------------------- helpers
 
 export function listPayloadFiles(appRoot) {
@@ -305,6 +345,28 @@ export function listPayloadFiles(appRoot) {
   walk("web");
   walk("server");
   return out.sort();
+}
+
+// 出厂基线/恢复出厂专用清单：额外带上 SDK 的 Python 解析器。OTA 清单用 listPayloadFiles，保持旧客户端可校验。
+export function listFactoryFiles(appRoot) {
+  const out = listPayloadFiles(appRoot);
+  function walk(full, rel) {
+    let stat;
+    try { stat = fs.statSync(full); } catch { return; }
+    if (!stat.isDirectory()) return;
+    for (const entry of fs.readdirSync(full, { withFileTypes: true })) {
+      const childRel = rel + "/" + entry.name;
+      const childFull = path.join(full, entry.name);
+      if (entry.isDirectory()) {
+        if (SKIP_DIRS.has(entry.name)) continue;
+        walk(childFull, childRel);
+      } else if (entry.isFile() && SDK_PAYLOAD_EXT.test(entry.name)) {
+        out.push(childRel);
+      }
+    }
+  }
+  walk(path.join(appRoot, "server", "sdk-playback"), "server/sdk-playback");
+  return Array.from(new Set(out)).sort();
 }
 
 function resolveInside(root, rel) {
@@ -355,6 +417,168 @@ function safePublicUrl(url) {
   } catch { return ""; }
 }
 
+// ---------------------------------------------------------------- bounded response body
+// 响应体只允许流式读取：先逐块解码并计数，再交给调用方；超过上限立即停止读取并释放底层流。
+// Node 内置 fetch（undici）会按 content-encoding 自动解压（响应头仍保留原值，type="basic"）；
+// 手工构造的 Response / 测试桩不会自动解压，所以只在未自动解压时按响应头做流式解码。
+function abortResponse(res) {
+  const body = res && res.body;
+  if (!body) return;
+  try { body.destroy?.(new Error("updater response aborted")); } catch { /* ignore */ }
+  try {
+    const result = body.cancel?.();
+    if (result && typeof result.catch === "function") result.catch(() => {});
+  } catch { /* ignore */ }
+  try { res.destroy?.(); } catch { /* ignore */ }
+}
+
+function toChunkBuffer(value) {
+  if (Buffer.isBuffer(value)) return value;
+  if (typeof value === "string") return Buffer.from(value);
+  if (value instanceof ArrayBuffer) return Buffer.from(value);
+  if (ArrayBuffer.isView(value)) return Buffer.from(value.buffer, value.byteOffset, value.byteLength);
+  return Buffer.from(value || []);
+}
+
+async function* rawBodyChunks(res) {
+  const body = res && res.body;
+  if (body && typeof body.getReader === "function") {
+    const reader = body.getReader();
+    let ended = false;
+    try {
+      while (true) {
+        const step = await reader.read();
+        if (step.done) { ended = true; break; }
+        if (step.value != null) yield toChunkBuffer(step.value);
+      }
+    } finally {
+      if (!ended) {
+        try { await reader.cancel("updater stopped reading"); } catch { /* best effort */ }
+      }
+      try { body.destroy?.(); } catch { /* ignore */ }
+      try { res.destroy?.(); } catch { /* ignore */ }
+    }
+    return;
+  }
+  if (body && typeof body[Symbol.asyncIterator] === "function") {
+    const iterator = body[Symbol.asyncIterator]();
+    let ended = false;
+    try {
+      while (true) {
+        const step = await iterator.next();
+        if (step.done) { ended = true; break; }
+        if (step.value != null) yield toChunkBuffer(step.value);
+      }
+    } finally {
+      if (!ended) {
+        try { await iterator.return?.(); } catch { /* best effort */ }
+      }
+      try { body.destroy?.(); } catch { /* ignore */ }
+      try { res.destroy?.(); } catch { /* ignore */ }
+    }
+    return;
+  }
+  // 兼容没有 body 流的旧测试桩；有 body 时绝不走整读回退。
+  if (res && typeof res.arrayBuffer === "function") {
+    const ab = await res.arrayBuffer();
+    const buf = ab instanceof ArrayBuffer ? Buffer.from(ab) : Buffer.from(ab || []);
+    if (buf.length) yield buf;
+    return;
+  }
+  throw err("UPDATE_DOWNLOAD", "下载响应无法读取");
+}
+
+function looksGzip(buf) {
+  return Boolean(buf && buf.length >= 2 && buf[0] === 0x1f && buf[1] === 0x8b);
+}
+function looksZlib(buf) {
+  return Boolean(buf && buf.length >= 2 && (buf[0] & 0x0f) === 8 && (((buf[0] << 8) + buf[1]) % 31 === 0));
+}
+function createContentDecoder(encoding, firstChunk) {
+  const parts = String(encoding || "").toLowerCase().split(",").map((x) => x.trim()).filter((x) => x && x !== "identity");
+  const enc = parts.length ? parts[parts.length - 1].replace(/^x-/, "") : "";
+  if (enc === "gzip" && looksGzip(firstChunk)) return zlib.createGunzip();
+  if (enc === "deflate") return looksZlib(firstChunk) ? zlib.createInflate() : zlib.createInflateRaw();
+  if (enc === "br") return zlib.createBrotliDecompress();
+  return null;
+}
+
+async function* decodedBodyChunks(res) {
+  const raw = rawBodyChunks(res);
+  let encoding = "";
+  try { encoding = String(res && res.headers && res.headers.get ? res.headers.get("content-encoding") || "" : "").toLowerCase().trim(); } catch { encoding = ""; }
+  // 真实 fetch 已经完成解压，不能再按响应头解一次（否则 tar.gz 归档会被误当成 HTTP 压缩层）。
+  if (!encoding || (res && res.type === "basic")) { yield* raw; return; }
+  const iterator = raw[Symbol.asyncIterator]();
+  // 探测 gzip/zlib 魔数必须跨分块凑够 2 字节，否则 1 字节分块可绕过解压后计限。
+  const previewChunks = [];
+  let previewLength = 0;
+  let peekDone = false;
+  try {
+    while (previewLength < 2) {
+      const step = await iterator.next();
+      if (step.done) { peekDone = true; break; }
+      const chunk = toChunkBuffer(step.value);
+      if (!chunk.length) continue;
+      previewChunks.push(chunk);
+      previewLength += chunk.length;
+    }
+  } catch (error) {
+    try { await iterator.return?.(); } catch { /* best effort */ }
+    throw error;
+  }
+  if (!previewChunks.length) return;
+  const preview = previewChunks.length === 1 ? previewChunks[0] : Buffer.concat(previewChunks);
+  const decoder = createContentDecoder(encoding, preview);
+  if (!decoder) {
+    try {
+      for (const chunk of previewChunks) yield chunk;
+      while (true) { const step = await iterator.next(); if (step.done) break; yield step.value; }
+    } finally {
+      try { await iterator.return?.(); } catch { /* best effort */ }
+    }
+    return;
+  }
+  async function* withFirst() {
+    let ended = peekDone;
+    try {
+      for (const chunk of previewChunks) yield chunk;
+      while (!ended) {
+        const step = await iterator.next();
+        if (step.done) { ended = true; break; }
+        yield step.value;
+      }
+    } finally {
+      if (!ended) { try { await iterator.return?.(); } catch { /* best effort */ } }
+    }
+  }
+  const source = Readable.from(withFirst());
+  const onSourceError = (error) => { try { decoder.destroy(error); } catch { /* ignore */ } };
+  source.on("error", onSourceError);
+  source.pipe(decoder);
+  try {
+    for await (const chunk of decoder) yield toChunkBuffer(chunk);
+  } catch (error) {
+    if (error && error.code === "UPDATE_DOWNLOAD") throw error;
+    throw err("UPDATE_DOWNLOAD", "下载内容解压失败：" + String(error && error.message || error), error);
+  } finally {
+    source.off("error", onSourceError);
+    try { decoder.destroy(); } catch { /* ignore */ }
+    try { source.destroy(); } catch { /* ignore */ }
+  }
+}
+
+async function consumeBoundedBody(res, maxBytes, limitMessage, onChunk) {
+  let total = 0;
+  for await (const chunk of decodedBodyChunks(res)) {
+    if (!chunk || !chunk.length) continue;
+    total += chunk.length;
+    if (total > maxBytes) throw err("UPDATE_DOWNLOAD", limitMessage);
+    if (onChunk) await onChunk(chunk);
+  }
+  return total;
+}
+
 // ---------------------------------------------------------------- updater
 
 export function createUpdater(options = {}) {
@@ -364,6 +588,8 @@ export function createUpdater(options = {}) {
   const stateFile = path.join(updatesDir, "state.json");
   const settingsFile = path.join(updatesDir, "settings.json");
   const pendingFile = path.join(updatesDir, "pending.json");
+  // 监听确认的辅助持久化标记：pending.json 落盘失败但监听确实成功时，保证重启后不会误回滚。
+  const readyMarkerFile = path.join(updatesDir, "boot-ready.json");
   const baseVersion = String(options.baseVersion || process.env.APP_VERSION || "0.0.0");
   const logger = options.logger || ((line) => console.log(line));
   const fetchImpl = options.fetchImpl || globalThis.fetch;
@@ -374,7 +600,9 @@ export function createUpdater(options = {}) {
   const repo = String(env.UPDATE_REPO || "").trim();
   const manifestUrl = String(env.UPDATE_MANIFEST_URL || "").trim();
   const mirrorUrl = String(env.UPDATE_MIRROR_URL || "").trim();
-  const publicMirrorsEnabled = String(env.UPDATE_PUBLIC_MIRRORS || "1").trim() !== "0";
+  const publicMirrorsEnabled = String(env.UPDATE_PUBLIC_MIRRORS || "0").trim() === "1";
+  const allowUnsigned = String(env.UPDATE_ALLOW_UNSIGNED || "0").trim() === "1";
+  const manifestPublicKey = options.publicKey || UPDATE_SIGNING_PUBLIC_KEY;
   const githubToken = String(env.UPDATE_GITHUB_TOKEN || "").trim();
   const autoEnabled = String(env.UPDATE_AUTO || "1") !== "0";
   const factoryDir = path.resolve(env.UPDATE_FACTORY_DIR || path.join(updatesDir, "factory"));
@@ -395,6 +623,8 @@ export function createUpdater(options = {}) {
   let preflighted = false;
   let healthyTimer = null;
   let schedulerTimer = null;
+  let restartTimer = null;
+  let restartSeq = 0;
   let lastBoot = null;
 
   function log(event, extra) {
@@ -402,10 +632,28 @@ export function createUpdater(options = {}) {
   }
   function configured() { return Boolean(manifestUrl || repo); }
   function ensureDirs() { fs.mkdirSync(updatesDir, { recursive: true }); }
+  function pendingPatchId(value) {
+    const explicit = String(value && value.patchId || "").trim();
+    if (explicit) return explicit;
+    return String(value && value.version || "") + ":" + String(value && value.sha256 || "");
+  }
   function loadState() {
     const raw = readJson(stateFile, null);
-    if (raw && Number(raw.schema) === SCHEMA && Array.isArray(raw.applied)) state = raw;
-    else state = { schema: SCHEMA, applied: [], lastCheck: null };
+    if (raw && Number(raw.schema) === SCHEMA && Array.isArray(raw.applied)) {
+      const seenVersions = new Set();
+      const seenPatches = new Set();
+      const applied = [];
+      for (const entry of raw.applied) {
+        if (!entry || typeof entry !== "object") continue;
+        const version = String(entry.version || "");
+        const patchId = String(entry.patchId || "").trim();
+        if ((version && seenVersions.has(version)) || (patchId && seenPatches.has(patchId))) continue;
+        if (version) seenVersions.add(version);
+        if (patchId) seenPatches.add(patchId);
+        applied.push(entry);
+      }
+      state = { ...raw, schema: SCHEMA, applied };
+    } else state = { schema: SCHEMA, applied: [], lastCheck: null };
   }
   function saveState() { writeJsonAtomic(stateFile, state); }
   function loadSettings() {
@@ -418,28 +666,75 @@ export function createUpdater(options = {}) {
     return raw && typeof raw === "object" && Array.isArray(raw.files) ? raw : null;
   }
   function savePending(value) { writeJsonAtomic(pendingFile, value); }
-  function clearPending() { removeQuiet(pendingFile); pending = null; }
+  function readReadyMarker() {
+    const raw = readJson(readyMarkerFile, null);
+    return raw && typeof raw === "object" && raw.version ? raw : null;
+  }
+  function readyMarkerMatches(marker, boot) {
+    if (!marker || !boot) return false;
+    if (String(marker.version || "") !== String(boot.version || "")) return false;
+    if (pendingPatchId(marker) !== pendingPatchId(boot)) return false;
+    if (marker.startedAt != null && boot.startedAt != null && String(marker.startedAt) !== String(boot.startedAt)) return false;
+    if (marker.backupDir && boot.backupDir && String(marker.backupDir) !== String(boot.backupDir)) return false;
+    return true;
+  }
+  function saveReadyMarker(value) {
+    writeJsonAtomic(readyMarkerFile, {
+      version: String(value.version || ""),
+      patchId: pendingPatchId(value),
+      sha256: String(value.sha256 || ""),
+      startedAt: value.startedAt != null ? value.startedAt : 0,
+      boots: Number(value.boots || 0),
+      backupDir: String(value.backupDir || ""),
+      readyAt: Number(value.readyAt || now()),
+    });
+  }
+  function clearPending() {
+    removeQuiet(pendingFile);
+    removeQuiet(readyMarkerFile);
+    pending = null;
+  }
   function effectiveVersion() {
     if (pending && pending.version) return String(pending.version);
     if (state.applied.length) return String(state.applied[state.applied.length - 1].version);
     return baseVersion;
   }
   function safe() {
-    if (!safeHandler) return { ok: true, streams: 0, transcodes: 0, hls: 0, reason: "" };
+    if (!safeHandler) return { ok: true, streams: 0, transcodes: 0, downloads: 0, downloadsActive: 0, hls: 0, reason: "" };
     try {
       const result = safeHandler() || {};
+      const streams = Number(result.streams || 0) || 0;
+      const transcodes = Number(result.transcodes || 0) || 0;
+      const hls = Number(result.hls || 0) || 0;
+      const downloadsRaw = result.downloads !== undefined ? result.downloads : result.downloadsActive;
+      const activeRaw = result.downloadsActive !== undefined ? result.downloadsActive : result.downloads;
+      const downloads = Number(downloadsRaw || 0) || 0;
+      const downloadsActive = Number(activeRaw || 0) || 0;
       return {
-        ok: result.ok !== false,
-        streams: Number(result.streams || 0) || 0,
-        transcodes: Number(result.transcodes || 0) || 0,
-        hls: Number(result.hls || 0) || 0,
+        ok: result.ok !== false && streams === 0 && transcodes === 0 && hls === 0 && downloads === 0 && downloadsActive === 0,
+        streams,
+        transcodes,
+        downloads,
+        downloadsActive,
+        hls,
         reason: String(result.reason || ""),
       };
     } catch (error) {
-      return { ok: false, streams: 0, transcodes: 0, hls: 0, reason: "无法确认播放/转码状态：" + String(error.message || error) };
+      return { ok: false, streams: 0, transcodes: 0, downloads: 0, downloadsActive: 0, hls: 0, reason: "无法确认播放/转码状态：" + String(error.message || error) };
     }
   }
-  function isBusy() { return ["preparing", "downloading", "verifying", "applying", "restarting"].includes(job.phase); }
+  // P1-01：单写者。所有会 await 的变更操作进入前必须同步领取 token；令牌在操作结束前一直持有。
+  // 仅看 job.phase 不足以互斥（checking 原先不在列表、check/apply 在首个 await 前还有窗口）。
+  let activeKind = "";
+  let opSeq = 0;
+  let tickInFlight = false;
+  function isBusy() { return Boolean(activeKind) || ["checking", "preparing", "downloading", "verifying", "applying", "restarting"].includes(job.phase); }
+  function beginOp(kind) {
+    if (activeKind || isBusy()) throw err("UPDATE_BUSY", "更新任务正在进行中");
+    activeKind = kind;
+    return ++opSeq;
+  }
+  function endOp(token) { if (token === opSeq) activeKind = ""; }
   function setJob(patch) { job = { ...job, ...patch }; }
   // 是否真有比当前生效版本更新的补丁：不能只看上次检查时写下的 available，
   // 生效/回滚/恢复出厂都会改变当前版本，旧标志会把同一版本当成可更新，或让回滚后检测不到新版。
@@ -524,10 +819,13 @@ export function createUpdater(options = {}) {
       throw err("UPDATE_DOWNLOAD", "下载失败：HTTP " + code + hint);
     }
     const length = Number(res.headers && res.headers.get && res.headers.get("content-length"));
-    if (Number.isFinite(length) && length > maxBytes) throw err("UPDATE_DOWNLOAD", "下载内容超过大小上限");
-    const buf = Buffer.from(await res.arrayBuffer());
-    if (buf.length > maxBytes) throw err("UPDATE_DOWNLOAD", "下载内容超过大小上限");
-    return buf;
+    if (Number.isFinite(length) && length > maxBytes) {
+      abortResponse(res);
+      throw err("UPDATE_DOWNLOAD", "下载内容超过大小上限");
+    }
+    const chunks = [];
+    await consumeBoundedBody(res, maxBytes, "下载内容超过大小上限", (chunk) => { chunks.push(chunk); });
+    return Buffer.concat(chunks);
   }
 
   // UPDATE_MIRROR_URL 兼容三种写法：{url} 替换完整官方地址；含 {tag}/{asset} 的模板；或纯前缀。
@@ -568,6 +866,13 @@ export function createUpdater(options = {}) {
   // 家用宽带/NAS 常在共享出口 IP 上被别的用户打满，直接返回 403，导致「检查更新失败」。
   // 因此优先用 https://github.com/<repo>/releases/latest 的 302 Location 取最新 tag，再按约定
   // 从 /releases/download/<tag>/ 下载清单与补丁；API 仅作为兜底（可取到发布时间与备注）。
+  function trustedManifest(json) {
+    const manifest = validateManifest(json);
+    if (json && json.signature !== undefined) verifyManifestSignature(json, manifestPublicKey);
+    else if (!allowUnsigned) throw err("UPDATE_BAD_MANIFEST", "更新清单缺少发布者签名，已拒绝不可信来源（自建源可显式设置 UPDATE_ALLOW_UNSIGNED=1）");
+    return manifest;
+  }
+
   async function resolveReleaseViaWeb() {
     const latestUrl = "https://github.com/" + repo + "/releases/latest";
     const headers = { "user-agent": "hongguo-web-updater/1", accept: "text/html,*/*" };
@@ -591,7 +896,7 @@ export function createUpdater(options = {}) {
     let json;
     try { json = JSON.parse(raw.toString("utf8")); }
     catch (error) { throw err("UPDATE_BAD_MANIFEST", "更新清单不是合法 JSON", error); }
-    const manifest = validateManifest(json);
+    const manifest = trustedManifest(json);
     const archiveUrl = manifest.archive.url || new URL(encodeURIComponent(manifest.archive.name), base).href;
     return {
       manifest,
@@ -624,7 +929,7 @@ export function createUpdater(options = {}) {
         let json;
         try { json = JSON.parse(raw.toString("utf8")); }
         catch (error) { throw err("UPDATE_BAD_MANIFEST", "更新清单不是合法 JSON", error); }
-        const manifest = validateManifest(json);
+        const manifest = trustedManifest(json);
         const tag = manifest.version.startsWith("v") ? manifest.version : "v" + manifest.version;
         const archiveUrl = officialArchiveBase(tag) + encodeURIComponent(manifest.archive.name);
         log("release_resolved", { via: target.custom ? "custom_mirror" : "public_mirror", mirror: target.name, tag });
@@ -660,7 +965,7 @@ export function createUpdater(options = {}) {
     let manifestJson;
     try { manifestJson = JSON.parse(manifestRaw.toString("utf8")); }
     catch (error) { throw err("UPDATE_BAD_MANIFEST", "更新清单不是合法 JSON", error); }
-    const manifest = validateManifest(manifestJson);
+    const manifest = trustedManifest(manifestJson);
     const archiveAsset = assets.find((a) => a && a.name === manifest.archive.name);
     const archiveUrl = (archiveAsset && archiveAsset.browser_download_url) || new URL(manifest.archive.name, manifestAsset.browser_download_url).href;
     return {
@@ -679,7 +984,7 @@ export function createUpdater(options = {}) {
       let json;
       try { json = JSON.parse(raw.toString("utf8")); }
       catch (error) { throw err("UPDATE_BAD_MANIFEST", "更新清单不是合法 JSON", error); }
-      const manifest = validateManifest(json);
+      const manifest = trustedManifest(json);
       const base = new URL(manifestUrl);
       const archiveUrl = manifest.archive.url
         ? new URL(manifest.archive.url, base).href
@@ -716,14 +1021,9 @@ export function createUpdater(options = {}) {
     }
     throw err("UPDATE_DOWNLOAD", officialError, apiError);
   }
-  async function check(opts = {}) {
-    if (isBusy()) throw err("UPDATE_BUSY", "更新任务正在进行中");
-    if (!configured()) throw err("UPDATE_NOT_CONFIGURED", "未配置更新源：请设置 UPDATE_REPO 或 UPDATE_MANIFEST_URL");
+  // 调用方必须已持有更新操作令牌；供 check 与 applyNow 的“先检查再应用”共用，禁止外部直接调用。
+  async function checkInternal(opts = {}) {
     const force = Boolean(opts.force);
-    const lastAt = Number(state.lastCheck && state.lastCheck.at) || 0;
-    if (!force && lastAt && now() - lastAt < 60 * 1000 && state.lastCheck.latest) {
-      return { ok: true, current: effectiveVersion(), latest: publicLatest(), available: Boolean(publicLatest().available), cached: true };
-    }
     setJob({ phase: "checking", startedAt: now(), finishedAt: 0, progress: 0, total: 0, message: "正在检查更新", error: "" });
     try {
       const found = await resolveRelease();
@@ -756,13 +1056,26 @@ export function createUpdater(options = {}) {
     }
   }
 
+  async function check(opts = {}) {
+    if (isBusy()) throw err("UPDATE_BUSY", "更新任务正在进行中");
+    if (!configured()) throw err("UPDATE_NOT_CONFIGURED", "未配置更新源：请设置 UPDATE_REPO 或 UPDATE_MANIFEST_URL");
+    const force = Boolean(opts.force);
+    const lastAt = Number(state.lastCheck && state.lastCheck.at) || 0;
+    if (!force && lastAt && now() - lastAt < 60 * 1000 && state.lastCheck.latest) {
+      return { ok: true, current: effectiveVersion(), latest: publicLatest(), available: Boolean(publicLatest().available), cached: true };
+    }
+    const token = beginOp("check");
+    try { return await checkInternal(opts); }
+    finally { endOp(token); }
+  }
+
   function ensureFactory() {
     const marker = path.join(factoryDir, "web", "index.html");
     if (fs.existsSync(marker)) return factoryDir;
     if (state.applied.length) {
       throw err("UPDATE_NO_FACTORY", "缺少出厂基线（" + factoryDir + "），无法恢复出厂；请重新拉取镜像");
     }
-    const files = listPayloadFiles(appRoot);
+    const files = listFactoryFiles(appRoot);
     if (!files.length) throw err("UPDATE_NO_FACTORY", "没有可快照的运行文件");
     for (const rel of files) {
       const src = path.join(appRoot, rel.split("/").join(path.sep));
@@ -795,15 +1108,53 @@ export function createUpdater(options = {}) {
       log("restart_required", { reason });
       return;
     }
-    setJob({ phase: "restarting", message: "补丁已写入，正在重启服务" });
-    log("restarting", { reason });
-    const timer = setTimeout(() => {
-      try { restartHandler(reason); } catch (error) {
+    const seq = ++restartSeq;
+    if (restartTimer) { clearTimeout(restartTimer); restartTimer = null; }
+    const fail = (error) => {
+      if (seq !== restartSeq) return;
+      const message = String(error && error.message || error);
+      restartRequired = true;
+      setJob({ phase: "restart_required", message: "重启服务失败：" + message, error: message });
+      log("restart_failed", { reason, message: message.slice(0, 200) });
+    };
+    const attempt = () => {
+      if (seq !== restartSeq) return;
+      const info = safe();
+      if (!info.ok) {
         restartRequired = true;
-        setJob({ phase: "restart_required", error: String(error.message || error) });
+        setJob({ phase: "restart_required", message: "补丁已写入，等待播放/下载空闲后重启", error: "" });
+        log("restart_waiting", { reason, safe: info });
+        arm();
+        return;
       }
-    }, 600);
-    if (timer.unref) timer.unref();
+      restartRequired = false;
+      setJob({ phase: "restarting", message: "补丁已写入，正在重启服务", error: "" });
+      log("restarting", { reason });
+      try {
+        const result = restartHandler(reason);
+        if (result && typeof result.then === "function") result.then(undefined, (error) => fail(error));
+      } catch (error) { fail(error); }
+    };
+    const arm = () => {
+      if (seq !== restartSeq) return;
+      restartTimer = setTimeout(() => {
+        if (seq !== restartSeq) return;
+        restartTimer = null;
+        attempt();
+      }, 600);
+      if (restartTimer.unref) restartTimer.unref();
+    };
+    const initial = safe();
+    if (!initial.ok) {
+      restartRequired = true;
+      setJob({ phase: "restart_required", message: "补丁已写入，等待播放/下载空闲后重启", error: "" });
+      log("restart_waiting", { reason, safe: initial });
+      arm();
+      return;
+    }
+    setJob({ phase: "restarting", message: "补丁已写入，正在重启服务", error: "" });
+    log("restarting", { reason });
+    arm();
   }
 
   async function downloadArchive(found, dest) {
@@ -839,26 +1190,22 @@ export function createUpdater(options = {}) {
     }
     if (!res || !res.ok) throw err("UPDATE_DOWNLOAD", "下载失败：HTTP " + (res && res.status));
     const length = Number(res.headers && res.headers.get && res.headers.get("content-length"));
-    if (Number.isFinite(length) && length > MAX_ARCHIVE_BYTES) throw err("UPDATE_DOWNLOAD", "补丁包超过大小上限");
+    if (Number.isFinite(length) && length > MAX_ARCHIVE_BYTES) {
+      abortResponse(res);
+      throw err("UPDATE_DOWNLOAD", "补丁包超过大小上限");
+    }
     setJob({ total: Number.isFinite(length) && length > 0 ? length : expected.size, progress: 0 });
     const hash = crypto.createHash("sha256");
     const fh = await fs.promises.open(dest, "w");
     let received = 0;
     try {
-      if (res.body && typeof res.body[Symbol.asyncIterator] === "function") {
-        for await (const chunk of res.body) {
-          received += chunk.length;
-          if (received > MAX_ARCHIVE_BYTES) throw err("UPDATE_DOWNLOAD", "补丁包超过大小上限");
-          hash.update(chunk);
-          await fh.write(chunk);
-          if (received % (256 * 1024) < chunk.length) setJob({ progress: received });
-        }
-      } else {
-        const buf = Buffer.from(await res.arrayBuffer());
-        received = buf.length;
-        hash.update(buf);
-        await fh.write(buf);
-      }
+      await consumeBoundedBody(res, MAX_ARCHIVE_BYTES, "补丁包超过大小上限", async (chunk) => {
+        const before = received;
+        received += chunk.length;
+        hash.update(chunk);
+        await fh.write(chunk);
+        if (received % (256 * 1024) < received - before) setJob({ progress: received });
+      });
     } finally {
       await fh.close();
     }
@@ -868,29 +1215,49 @@ export function createUpdater(options = {}) {
     setJob({ progress: received, total: received });
   }
 
-  async function applyNow() {
+  function acquireApply() {
     if (!configured()) throw err("UPDATE_NOT_CONFIGURED", "未配置更新源");
     if (pending) throw err("UPDATE_PENDING", "已有补丁等待重启确认，暂不能再次更新");
     if (isBusy()) throw err("UPDATE_BUSY", "更新任务正在进行中");
+    return beginOp("apply");
+  }
+  // 令牌在进入时同步领取，并跨越 check 与下载/写入全程；其他 check/apply/rollback/tick 都不能插入。
+  async function runApply(token, supplied = null) {
     try {
-      // 先检查再进入 preparing：check() 自身也用 isBusy() 防重入，若先设 preparing 会被自己拦下。
-      if (!release || !latestAvailable()) await check({ force: true });
-      setJob({ phase: "preparing", startedAt: now(), finishedAt: 0, progress: 0, total: 0, message: "准备更新", error: "" });
-      const found = release;
-      if (!found || !latestAvailable()) {
-        throw err("UPDATE_NO_UPDATE", "当前已是最新版本");
+      let found;
+      let manifest;
+      let archive;
+      let staging;
+      if (supplied) {
+        // 手动上传的补丁已在 startUploadedApply 同步完成验签、哈希和版本检查，不再访问更新源。
+        setJob({ phase: "preparing", startedAt: now(), finishedAt: 0, progress: 0, total: 0, message: "准备更新", error: "" });
+        manifest = supplied.manifest;
+        archive = supplied.archive;
+        found = supplied.found || { manifest, tag: "manual", htmlUrl: manifest.htmlUrl || "" };
+        staging = path.join(updatesDir, "staging", manifest.version);
+        removeQuiet(staging);
+        fs.mkdirSync(path.join(staging, "payload"), { recursive: true });
+      } else {
+        // 先检查再进入 preparing：check() 自身也用 isBusy() 防重入，若先设 preparing 会被自己拦下。
+        if (!release || !latestAvailable()) await checkInternal({ force: true });
+        setJob({ phase: "preparing", startedAt: now(), finishedAt: 0, progress: 0, total: 0, message: "准备更新", error: "" });
+        found = release;
+        if (!found || !latestAvailable()) {
+          throw err("UPDATE_NO_UPDATE", "当前已是最新版本");
+        }
+        manifest = found.manifest;
+        staging = path.join(updatesDir, "staging", manifest.version);
+        removeQuiet(staging);
+        fs.mkdirSync(path.join(staging, "payload"), { recursive: true });
+        const archivePath = path.join(staging, "patch.tar.gz");
+        setJob({ phase: "downloading", message: "正在下载补丁 " + manifest.version, progress: 0, total: manifest.archive.size });
+        await downloadArchive(found, archivePath);
+        archive = fs.readFileSync(archivePath);
+        if (archive.length !== manifest.archive.size || sha256(archive) !== manifest.archive.sha256) {
+          throw err("UPDATE_DOWNLOAD", "补丁包完整性校验失败");
+        }
       }
-      const manifest = found.manifest;
-      const staging = path.join(updatesDir, "staging", manifest.version);
-      removeQuiet(staging);
-      fs.mkdirSync(path.join(staging, "payload"), { recursive: true });
-      const archivePath = path.join(staging, "patch.tar.gz");
-      setJob({ phase: "downloading", message: "正在下载补丁 " + manifest.version, progress: 0, total: manifest.archive.size });
-      await downloadArchive(found, archivePath);
-      const archive = fs.readFileSync(archivePath);
-      if (archive.length !== manifest.archive.size || sha256(archive) !== manifest.archive.sha256) {
-        throw err("UPDATE_DOWNLOAD", "补丁包完整性校验失败");
-      }
+      // 无论来源，后续都走同一套归档解包、白名单/哈希、语法、备份、回滚链路。
       setJob({ phase: "verifying", message: "正在校验补丁内容" });
       const entries = extractTarGz(archive);
       const expected = new Map(manifest.files.map((f) => [f.path, f]));
@@ -919,16 +1286,20 @@ export function createUpdater(options = {}) {
         }
         backupFiles.push({ path: item.path, hadOriginal });
       }
-      pending = {
+      const newPending = {
         version: manifest.version,
+        patchId: pendingPatchId({ version: manifest.version, sha256: manifest.archive.sha256 }),
         files: backupFiles,
         backupDir,
         boots: 0,
         startedAt: now(),
         tag: found.tag,
         sha256: manifest.archive.sha256,
+        state: "applying",
       };
-      savePending(pending);
+      try { savePending(newPending); }
+      catch (error) { pending = null; throw err("UPDATE_APPLY", "保存更新状态失败：" + String(error.message || error), error); }
+      pending = newPending;
       setJob({ phase: "applying", message: "正在应用补丁 " + manifest.version, progress: 0, total: manifest.files.length });
       try {
         let done = 0;
@@ -939,10 +1310,19 @@ export function createUpdater(options = {}) {
           done += 1;
           setJob({ progress: done, total: manifest.files.length });
         }
+        // 文件全部落盘后才把 pending 提交为 restart_pending；此前崩溃由 preflight 恢复旧文件。
+        const restartPending = { ...pending, state: "restart_pending" };
+        savePending(restartPending);
+        pending = restartPending;
       } catch (error) {
-        try { restorePending(pending); } catch (rollbackError) { log("apply_rollback_failed", { message: String(rollbackError.message || rollbackError) }); }
-        clearPending();
-        throw err("UPDATE_APPLY", "写入补丁失败，已回滚：" + String(error.message || error), error);
+        let restoreError = null;
+        try { restorePending(pending); } catch (rollbackError) {
+          restoreError = rollbackError;
+          log("apply_rollback_failed", { message: String(rollbackError.message || rollbackError) });
+        }
+        if (!restoreError) clearPending();
+        const suffix = restoreError ? "，回滚未完成：" + String(restoreError.message || restoreError) : "，已回滚";
+        throw err("UPDATE_APPLY", "写入补丁失败" + suffix + "：" + String(error.message || error), error);
       }
       removeQuiet(staging);
       lastError = "";
@@ -955,15 +1335,43 @@ export function createUpdater(options = {}) {
       }
       log("apply_failed", { message: lastError });
       throw error;
-    }
+    } finally { endOp(token); }
+  }
+
+  async function applyNow() {
+    const token = acquireApply();
+    return runApply(token);
   }
 
   function startApply() {
-    if (isBusy()) throw err("UPDATE_BUSY", "更新任务正在进行中");
-    if (pending) throw err("UPDATE_PENDING", "已有补丁等待重启确认");
-    const promise = applyNow();
+    const token = acquireApply();
+    const promise = runApply(token);
     promise.catch(() => {});
     return { ok: true, started: true };
+  }
+  // 手动上传更新包：不依赖配置好的更新源，因此可以离线使用；但发布者签名、原始字节哈希、
+  // 路径白名单、语法检查与回滚仍全部复用在线更新的同一条链路。验证在领取任务前同步完成。
+  function startUploadedApply(input = {}) {
+    if (!input || typeof input !== "object" || Array.isArray(input)) throw err("UPDATE_BAD_MANIFEST", "更新清单格式错误");
+    let raw;
+    try { raw = JSON.parse(JSON.stringify(input.manifest)); }
+    catch { throw err("UPDATE_BAD_MANIFEST", "更新清单格式错误"); }
+    const manifest = trustedManifest(raw);
+    const archive = input.archive;
+    if (!Buffer.isBuffer(archive) || archive.length === 0) throw err("UPDATE_BAD_PATCH", "补丁包为空或格式错误");
+    if (archive.length !== manifest.archive.size || sha256(archive) !== manifest.archive.sha256) {
+      throw err("UPDATE_BAD_PATCH", "补丁包大小或 sha256 校验失败");
+    }
+    if (!isNewer(manifest.version, effectiveVersion())) {
+      throw err("UPDATE_NO_UPDATE", "上传的更新包版本必须高于当前版本（当前 " + effectiveVersion() + "）");
+    }
+    if (pending) throw err("UPDATE_PENDING", "已有补丁等待重启确认，暂不能再次更新");
+    if (isBusy()) throw err("UPDATE_BUSY", "更新任务正在进行中");
+    const token = beginOp("apply");
+    const found = { manifest, tag: "manual", htmlUrl: manifest.htmlUrl || "" };
+    const promise = runApply(token, { manifest, archive, found });
+    promise.catch(() => {});
+    return { ok: true, started: true, version: manifest.version };
   }
 
   async function rollback() {
@@ -979,9 +1387,15 @@ export function createUpdater(options = {}) {
         if (fs.existsSync(backup)) copyAtomic(backup, target);
         else removeQuiet(target);
       }
+      const beforeApplied = state.applied.slice();
       state.applied.pop();
       syncAvailability();
-      saveState();
+      try { saveState(); } catch (error) {
+        state.applied = beforeApplied;
+        syncAvailability();
+        throw error;
+      }
+      removeQuiet(readyMarkerFile);
       log("rollback_ok", { version: last.version });
       scheduleRestart("rollback");
       return { ok: true, restartRequired };
@@ -1007,9 +1421,14 @@ export function createUpdater(options = {}) {
         if (fs.existsSync(src)) copyAtomic(src, target);
         else removeQuiet(target);
       }
+      const beforeApplied = state.applied.slice();
       state.applied = [];
       syncAvailability();
-      saveState();
+      try { saveState(); } catch (error) {
+        state.applied = beforeApplied;
+        syncAvailability();
+        throw error;
+      }
       clearPending();
       restartRequired = true;
       log("factory_restored", { files: files.size });
@@ -1025,21 +1444,37 @@ export function createUpdater(options = {}) {
   function markHealthy() {
     if (!pending) return;
     const done = pending;
+    const patchId = pendingPatchId(done);
     const entry = {
       version: done.version,
+      patchId,
       appliedAt: now(),
       files: (done.files || []).map((x) => ({ path: x.path, hadOriginal: Boolean(x.hadOriginal) })),
       backupDir: done.backupDir,
       tag: done.tag || "",
       sha256: done.sha256 || "",
     };
-    state.applied.push(entry);
-    syncAvailability();
-    saveState();
+    // 先用一次原子 state.json 提交 applied（WAL 提交点），再由幂等键清理 pending；
+    // 如果清理前崩溃，下次 preflight 能看到 applied 中已有同一版本/patchId，不会重复追加。
+    const already = state.applied.some((item) => item && (
+      String(item.version || "") === String(done.version || "") ||
+      Boolean(item.patchId && String(item.patchId) === patchId)
+    ));
+    if (!already) {
+      const beforeApplied = state.applied.slice();
+      state.applied = state.applied.concat([entry]);
+      syncAvailability();
+      try { saveState(); } catch (error) {
+        state.applied = beforeApplied;
+        syncAvailability();
+        throw err("UPDATE_STATE", "保存生效状态失败：" + String(error.message || error), error);
+      }
+    }
     clearPending();
+    syncAvailability();
     restartRequired = false;
     setJob({ phase: "idle", finishedAt: now(), message: "更新 " + done.version + " 已生效", error: "" });
-    log("healthy", { version: done.version });
+    log("healthy", { version: done.version, patchId });
   }
 
   async function preflight() {
@@ -1050,8 +1485,32 @@ export function createUpdater(options = {}) {
     const boot = readPending();
     if (!boot) {
       pending = null;
+      removeQuiet(readyMarkerFile);
       preflighted = true;
       return { pending: false };
+    }
+    if (boot.state === "applying") {
+      // 写入目标文件阶段崩溃：pending 已先持久化为 applying，备份在写文件前已经完成；
+      // 恢复旧文件后可安全移除 pending，不会把半应用版本当成新版本启动。
+      log("apply_incomplete_rollback", { version: boot.version });
+      try {
+        restorePending(boot);
+        clearPending();
+        lastBoot = { rolledBack: true, version: boot.version, at: nowIso(), reason: "apply_incomplete" };
+        log("rollback_ok", { version: boot.version, reason: "apply_incomplete" });
+        preflighted = true;
+        return { pending: false, rolledBack: true, version: boot.version };
+      } catch (error) {
+        lastBoot = { rolledBack: false, version: boot.version, error: String(error.message || error) };
+        log("rollback_failed", { message: String(error.message || error) });
+        pending = boot;
+        preflighted = true;
+        return { pending: true, rolledBack: false, version: boot.version, error: String(error.message || error) };
+      }
+    }
+    if (!boot.readyAt) {
+      const marker = readReadyMarker();
+      if (marker && readyMarkerMatches(marker, boot)) boot.readyAt = Number(marker.readyAt) || now();
     }
     const boots = Number(boot.boots || 0);
     if (boots >= 1) {
@@ -1102,12 +1561,19 @@ export function createUpdater(options = {}) {
       // 必须先落盘“已监听成功”，再开始观察计时：此后无论进程何时退出/被重启，下次启动都
       // 只会确认生效而不会回滚；只有从未到达这里的启动失败才保留 boots 计数供回滚判定。
       if (!pending.readyAt) {
-        pending.readyAt = now();
+        const confirmed = { ...pending, patchId: pendingPatchId(pending), readyAt: now() };
         try {
-          savePending(pending);
-          log("boot_ready", { version: pending.version, boots: Number(pending.boots || 0) });
+          savePending(confirmed);
+          pending = confirmed;
+          removeQuiet(readyMarkerFile);
+          log("boot_ready", { version: confirmed.version, boots: Number(confirmed.boots || 0) });
         } catch (error) {
-          log("boot_ready_save_failed", { message: String(error.message || error) });
+          let markerSaved = false;
+          try { saveReadyMarker(confirmed); markerSaved = true; }
+          catch (markerError) { log("boot_ready_marker_failed", { message: String(markerError.message || markerError) }); }
+          if (healthyTimer) { clearTimeout(healthyTimer); healthyTimer = null; }
+          log("boot_ready_save_failed", { message: String(error.message || error), markerSaved });
+          throw err("UPDATE_READY", "监听成功确认落盘失败：" + String(error.message || error), error);
         }
       }
       if (healthyTimer) clearTimeout(healthyTimer);
@@ -1119,20 +1585,28 @@ export function createUpdater(options = {}) {
   }
 
   async function tick() {
-    if (!configured() || !autoEnabled || isBusy() || pending || restartRequired) return;
-    const lastAt = Number(state.lastCheck && state.lastCheck.at) || 0;
-    const due = !lastAt || now() - lastAt >= settings.checkIntervalMinutes * 60 * 1000;
-    if (!due) return;
-    try { await check({ force: false }); } catch (error) { log("auto_check_failed", { message: String(error.message || error) }); return; }
-    const available = latestAvailable();
-    if (!available) return;
-    if (settings.mode === "notify" || settings.mode === "off") return;
-    const info = safe();
-    if (!info.ok) { log("auto_skip_busy", info); return; }
-    if (settings.mode === "idle" && !inWindow()) { log("auto_skip_window", { hour: new Date().getHours() }); return; }
-    try { startApply(); } catch (error) { log("auto_apply_failed", { message: String(error.message || error) }); }
+    if (tickInFlight) return;
+    tickInFlight = true;
+    try {
+      if (!configured() || !autoEnabled || isBusy() || pending || restartRequired) return;
+      // 策略短路必须发生在任何网络访问之前：off 完全不自动检查；idle 只在允许的时间窗内检查。
+      if (settings.mode === "off") return;
+      if (settings.mode === "idle" && !inWindow()) return;
+      const lastAt = Number(state.lastCheck && state.lastCheck.at) || 0;
+      const due = !lastAt || now() - lastAt >= settings.checkIntervalMinutes * 60 * 1000;
+      if (!due) return;
+      try { await check({ force: false }); } catch (error) { log("auto_check_failed", { message: String(error.message || error) }); return; }
+      const available = latestAvailable();
+      if (!available) return;
+      // check 期间设置/时间窗可能变化，应用前再次按最新策略与时间窗判断。
+      const modeNow = settings.mode;
+      if (modeNow === "notify" || modeNow === "off") return;
+      const info = safe();
+      if (!info.ok) { log("auto_skip_busy", info); return; }
+      if (modeNow === "idle" && !inWindow()) { log("auto_skip_window", { hour: new Date().getHours() }); return; }
+      try { startApply(); } catch (error) { log("auto_apply_failed", { message: String(error.message || error) }); }
+    } finally { tickInFlight = false; }
   }
-
   function startScheduler() {
     if (!autoEnabled || schedulerTimer) return;
     schedulerTimer = setInterval(() => { tick().catch(() => {}); }, 60 * 1000);
@@ -1169,12 +1643,14 @@ export function createUpdater(options = {}) {
     updateInfo,
     check,
     startApply,
+    startUploadedApply,
     applyNow,
     rollback,
     restoreFactory,
     markHealthy,
     startScheduler,
     stopScheduler,
+    tick,
     updateSettings,
     setRestartHandler,
     setSafeHandler,

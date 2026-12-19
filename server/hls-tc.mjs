@@ -5,15 +5,18 @@
 // 拖动会直接回到开头。改成 HLS 后，清单（EVENT 类型）会不断追加分片，播放器知道真实总时长，
 // 也能按分片随机访问，拖动就不再失效。
 import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { fail } from "./errors.mjs";
 import { isEpisodeId } from "./util.mjs";
 import { QUALITIES } from "./stream.mjs";
-import { transcodeAvailable, transcodeEncoderInfo, stageVvcInput, stageHevcInput, stageHevcStream, pumpHevcStream, hevcTranscodeEnabled, dropStage, h264Args } from "./transcode.mjs";
+import { transcodeAvailable, transcodeEncoderInfo, stageVvcInput, stageHevcInput, stageHevcStream, pumpHevcStream, hevcTranscodeEnabled, dropStage, h264Args, shutdownTranscode } from "./transcode.mjs";
 
 const FFMPEG = process.env.FFMPEG_PATH || "ffmpeg";
+const HERE = path.dirname(fileURLToPath(import.meta.url));
 // 2 秒一个分片：转码慢于播放时等待粒度更小，2× 倍速下的卡顿更短、起播也更快。
 const SEGMENT_SEC = 2;
 // 并发上限按 CPU 核数自适应：官方 5 档全是 HEVC/VVC，浏览器都解不了，
@@ -29,20 +32,74 @@ const MAX_CONCURRENT = Math.max(1, Number(process.env.TRANSCODE_MAX_CONCURRENT |
 // 1080P 才不会因为「刚好有 2 个转码在跑」被前端降成 540P。
 const QUEUE_WAIT_MS = Math.max(0, Number(process.env.TRANSCODE_QUEUE_WAIT_MS == null ? 8000 : process.env.TRANSCODE_QUEUE_WAIT_MS) || 0);
 // P0-2：转码任务若长时间无人取清单/分片（关页面、切走），就主动终止，别让 ffmpeg 白白占槽位与内存。
-const IDLE_MS = Math.max(20 * 1000, Number(process.env.HLS_TC_IDLE_MS || 60 * 1000) || 60 * 1000);
+const IDLE_MS = Math.max(20, Number(process.env.HLS_TC_IDLE_MS || 60 * 1000) || 60 * 1000);
 // 转码结果留 30 分钟：够同一集被反复起播/拖动，也不会把临时目录撑爆（容器里 /tmp 是 tmpfs）。
 const TTL_MS = Math.max(60 * 1000, Number(process.env.HLS_TC_TTL_MS || 30 * 60 * 1000) || 30 * 60 * 1000);
 // 单个转码任务的硬超时：ffmpeg 卡死时若不主动 kill，running 计数永不归零，最终把并发槽位占满导致转码永久不可用。
 const JOB_TIMEOUT_MS = Math.max(60 * 1000, Number(process.env.TRANSCODE_JOB_TIMEOUT_MS || 10 * 60 * 1000) || 10 * 60 * 1000);
-const ROOT = path.join(os.tmpdir(), "hg-hls");
+// 空闲扫描间隔默认 15s；允许用环境变量缩短以做确定性测试。
+const SWEEP_INTERVAL_MS = Math.max(10, Number(process.env.HLS_TC_SWEEP_INTERVAL_MS || 15 * 1000) || 15 * 1000);
+// 目录按 DATA_DIR 派生实例标识隔离：同机不同实例不会扫描/清理对方的 hg-hls 根目录。
+const INSTANCE_ID = createHash("sha256")
+  .update(path.resolve(process.env.DATA_DIR || path.join(HERE, "..", "data")))
+  .digest("hex")
+  .slice(0, 12);
+const ROOT = process.env.HLS_TC_ROOT
+  ? path.resolve(String(process.env.HLS_TC_ROOT))
+  : path.join(os.tmpdir(), "hg-hls", INSTANCE_ID);
 const SEGMENT_RE = /^seg_\d{5}\.m4s$/;
 const INIT_NAME = "init.mp4";
 const jobs = new Map();
 let running = 0;
+let shuttingDown = false;
+let sweeper = null;
 const STATS = { started: 0, done: 0, failed: 0, cancelled: 0, encoderFallbacks: 0, lastError: "", lastAt: 0 };
 
+export function hlsTranscodeRoot() {
+  return ROOT;
+}
+
+function pidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return Boolean(error && error.code === "EPERM");
+  }
+}
+
+// 启动时清理本实例 ROOT 下已死亡进程留下的任务目录：任务目录名带 -p<pid>- 归属，
+// 同 DATA_DIR 的另一个活进程（含当前进程）目录与不同实例根目录都不会被误删。
+export function cleanupStaleHlsDirs() {
+  let removed = 0;
+  let entries = [];
+  try {
+    entries = fs.readdirSync(ROOT, { withFileTypes: true });
+  } catch {
+    return 0;
+  }
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue;
+    const match = /-p(\d+)-[^-]*$/.exec(entry.name);
+    if (!match) continue;
+    const pid = Number(match[1]);
+    if (!Number.isInteger(pid) || pid <= 0 || pid === process.pid || pidAlive(pid)) continue;
+    try {
+      fs.rmSync(path.join(ROOT, entry.name), { recursive: true, force: true });
+      removed += 1;
+    } catch { /* 下次启动再清 */ }
+  }
+  return removed;
+}
+
 export function hlsTranscodeStats() {
-  return { available: transcodeAvailable(), active: running, jobs: jobs.size, limit: MAX_CONCURRENT, queueWaitMs: QUEUE_WAIT_MS, ttlMs: TTL_MS, jobTimeoutMs: JOB_TIMEOUT_MS, idleMs: IDLE_MS, ...STATS };
+  const livePids = [];
+  for (const job of jobs.values()) {
+    const child = job.child;
+    if (child && child.pid && child.exitCode === null && child.signalCode === null) livePids.push(child.pid);
+  }
+  return { available: transcodeAvailable(), active: running, jobs: jobs.size, queued: Array.from(jobs.values()).filter((job) => job.state === "preparing" && !job.slotHeld).length, limit: MAX_CONCURRENT, queueWaitMs: QUEUE_WAIT_MS, ttlMs: TTL_MS, jobTimeoutMs: JOB_TIMEOUT_MS, idleMs: IDLE_MS, shuttingDown, livePids, ...STATS };
 }
 
 function jobKey(epId, quality) {
@@ -50,6 +107,50 @@ function jobKey(epId, quality) {
 }
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+function cancellationError(signal) {
+  const reason = signal && signal.reason;
+  if (reason instanceof Error) return reason;
+  const error = new Error(reason == null ? "转码任务已取消" : String(reason));
+  error.name = "AbortError";
+  return error;
+}
+
+function throwIfCancelled(job) {
+  if (job.controller.signal.aborted) throw cancellationError(job.controller.signal);
+}
+
+function sleepAbortable(ms, signal) {
+  return new Promise((resolve, reject) => {
+    if (signal.aborted) return reject(cancellationError(signal));
+    const onAbort = () => { clearTimeout(timer); reject(cancellationError(signal)); };
+    const timer = setTimeout(() => { signal.removeEventListener("abort", onAbort); resolve(); }, ms);
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+// 即使底层 provider/cache 还没有真正中断请求，也让准备阶段在取消/超时后立刻退出，绝不继续 spawn。
+function raceAbort(promise, signal) {
+  return new Promise((resolve, reject) => {
+    if (signal.aborted) return reject(cancellationError(signal));
+    let done = false;
+    const onAbort = () => { if (done) return; done = true; reject(cancellationError(signal)); };
+    signal.addEventListener("abort", onAbort, { once: true });
+    Promise.resolve(promise).then(
+      (value) => { if (done) return; done = true; signal.removeEventListener("abort", onAbort); resolve(value); },
+      (error) => { if (done) return; done = true; signal.removeEventListener("abort", onAbort); reject(error); }
+    );
+  });
+}
+
+// 准备阶段若在 abort 之后才 resolve 出暂存目录，也要负责回收，避免取消后泄漏 hg-tc 目录。
+function raceStage(factory, signal) {
+  const task = Promise.resolve().then(factory);
+  task.then((staged) => {
+    if (signal.aborted && staged && staged.dir) dropStage(staged.dir);
+  }, () => {});
+  return raceAbort(task, signal);
+}
 
 // 同一集换清晰度时，旧档位的转码还在跑 —— 它占着槽位，但用户已经不看那一档了。
 // 取消它既能立刻腾出槽位，又能省掉一路白烧 CPU 的 ffmpeg。
@@ -60,9 +161,13 @@ function cancelSiblingJobs(epId, keepKey) {
     if (key === keepKey) continue;
     if (job.epId !== target) continue;
     if (job.state !== "preparing" && job.state !== "running") continue;
+    if (job.controller.signal.aborted) continue;
     job.cancelled = true;
-    job.error = "已切换到其他清晰度，转码自动取消";
-    try { if (job.child) job.child.kill("SIGKILL"); } catch { /* 进程可能已退出 */ }
+    job.cancelKind = "sibling";
+    job.cancelReason = "已切换到其他清晰度，转码自动取消";
+    job.error = job.cancelReason;
+    // 准备阶段由 AbortSignal 中断；ffmpeg 由 runFfmpeg 的 abort 监听 SIGKILL。
+    job.controller.abort(new Error(job.cancelReason));
   }
 }
 
@@ -73,22 +178,77 @@ function evictStaleRunning() {
   let victim = null;
   for (const job of jobs.values()) {
     if (job.state !== "preparing" && job.state !== "running") continue;
+    if (job.controller.signal.aborted) continue;
     if (!victim || (job.lastAccess || 0) < (victim.lastAccess || 0)) victim = job;
   }
   if (!victim) return false;
   victim.cancelled = true;
-  victim.error = "长时间无人观看，已让出转码槽位";
-  try { if (victim.child) victim.child.kill("SIGKILL"); } catch { /* 进程可能已退出 */ }
+  victim.cancelKind = "evict";
+  victim.cancelReason = "长时间无人观看，已让出转码槽位";
+  victim.error = victim.cancelReason;
+  victim.controller.abort(new Error(victim.cancelReason));
   return true;
 }
 
-async function createJob({ provider, epId, quality, logger, cache = null }) {
+// 先同步占住 jobs[key]，再异步等槽位：等待期间同 key 的请求只会复用这个任务，不会双建、不会覆盖目录。
+async function acquireSlot(job) {
+  const signal = job.controller.signal;
+  const deadline = Date.now() + QUEUE_WAIT_MS;
+  while (running >= MAX_CONCURRENT) {
+    throwIfCancelled(job);
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) {
+      // 最后一搏：驱逐一个最久未访问的转码中任务，让出槽位再等一次。
+      if (evictStaleRunning()) {
+        await sleepAbortable(Math.min(300, Math.max(remaining, 0)), signal);
+        continue;
+      }
+      const error = fail("BUSY", "同时转码数已达上限（" + MAX_CONCURRENT + "），请稍后重试");
+      error.retryAfter = 3;
+      throw error;
+    }
+    // 排队期间先试着腾一个槽位：把「用户早就切走的那一路」杀掉，比干等到超时有用。
+    if (evictStaleRunning()) {
+      await sleepAbortable(Math.min(300, remaining), signal);
+      continue;
+    }
+    await sleepAbortable(Math.min(150, remaining), signal);
+  }
+  throwIfCancelled(job);
+  // 从这里到 running++ 没有 await，槽位授予是原子的。
+  job.slotHeld = true;
+  running += 1;
+  STATS.started += 1;
+}
+
+// 槽位只在这里释放一次（runJob 的 finally）；调用方都等到 ffmpeg close 后才走到这里。
+function releaseSlot(job) {
+  if (job.slotHeld) {
+    job.slotHeld = false;
+    running = Math.max(0, running - 1);
+  }
+  job.released = true;
+  job.touched = Date.now();
+}
+
+function logJob(logger, payload) {
+  if (typeof logger !== "function") return;
+  try { logger(payload); } catch { /* 日志回调不能影响槽位释放 */ }
+}
+
+async function createJob({ provider, epId, quality, logger, cache = null, spawnImpl = null }) {
+  if (shuttingDown) {
+    const closing = fail("BUSY", "服务正在关闭，转码不可用");
+    closing.retryAfter = 3;
+    throw closing;
+  }
   const key = jobKey(epId, quality);
   const existing = jobs.get(key);
   if (existing) {
     // 失败任务不能永久缓存：否则同一集同档在 TTL(30min) 内永远命中失败结果、无法重试。
-    if (existing.state === "failed") {
-      jobs.delete(key);
+    // 只有已经退出并释放槽位的失败任务才可被替换。
+    if (existing.state === "failed" && existing.released) {
+      if (jobs.get(key) === existing) jobs.delete(key);
       fs.rmSync(existing.dir, { recursive: true, force: true });
     } else {
       existing.touched = Date.now();
@@ -97,27 +257,12 @@ async function createJob({ provider, epId, quality, logger, cache = null }) {
       return existing;
     }
   }
-  if (running >= MAX_CONCURRENT) {
-    const deadline = Date.now() + QUEUE_WAIT_MS;
-    while (running >= MAX_CONCURRENT) {
-      // 排队期间别的请求可能已经把同一个任务建好了，直接复用，别重复转。
-      const again = jobs.get(key);
-      if (again && again.state !== "failed") { again.touched = Date.now(); again.lastAccess = Date.now(); cancelSiblingJobs(epId, key); return again; }
-      // 槽位满：先试着驱逐一个最久未访问的转码中任务。
-      // 驱逐是异步生效的（ffmpeg 被 kill 后 running 才归零），所以给一点等待时间。
-      if (Date.now() >= deadline) {
-        const err = fail("BUSY", "同时转码数已达上限（" + MAX_CONCURRENT + "），请稍后重试");
-        err.retryAfter = 3;
-        throw err;
-      }
-      if (!evictStaleRunning()) await sleep(150);
-      else await sleep(300);
-    }
-  }
-  cancelSiblingJobs(epId, key);
-  const dir = path.join(ROOT, key);
-  fs.rmSync(dir, { recursive: true, force: true });
-  fs.mkdirSync(dir, { recursive: true });
+  fs.mkdirSync(ROOT, { recursive: true });
+  // 每个任务独占一个目录：即使旧任务目录还没来得及异步删除，新任务也不会写入/移除别人的分片。
+  // 目录名内含创建进程 pid，供下次启动只回收已死亡进程的遗留目录。
+  const safeKey = key.replace(/[^A-Za-z0-9_.-]/g, "_");
+  const dir = fs.mkdtempSync(path.join(ROOT, safeKey + "-p" + process.pid + "-"));
+  const controller = new AbortController();
   const job = {
     key,
     epId: String(epId),
@@ -131,135 +276,168 @@ async function createJob({ provider, epId, quality, logger, cache = null }) {
     startedAt: Date.now(),
     child: null,
     cancelled: false,
+    cancelKind: "",
+    cancelReason: "",
+    controller,
+    slotHeld: false,
+    released: false,
+    spawnImpl: typeof spawnImpl === "function" ? spawnImpl : null,
+    dirRemoved: false,
   };
-  jobs.set(key, job);
   const encInfo = transcodeEncoderInfo();
   job.encoder = encInfo.active;
   if (encInfo.configured !== encInfo.active) STATS.encoderFallbacks += 1;
-  running += 1;
-  STATS.started += 1;
-  job.promise = runJob(job, { provider, logger, cache }).finally(() => {
-    running -= 1;
-    job.touched = Date.now();
-  });
+  // 到此为止全部是同步操作；原子占位后其他请求只会拿到同一个 job。
+  jobs.set(key, job);
+  cancelSiblingJobs(epId, key);
+  job.promise = runJob(job, { provider, logger, cache });
   return job;
 }
 
+// 启动并等待 ffmpeg 真正退出（close，不只是 exit）。取消/超时时先 SIGKILL 并关 stdin，等 close 后
+// 才由 runJob 的 finally 释放槽位，期间槽位仍被占用但任务状态保持 preparing/running。
+function runFfmpeg(job, args, staged) {
+  return new Promise((resolve) => {
+    const signal = job.controller.signal;
+    let child = null;
+    let stderr = "";
+    let settled = false;
+    const finish = (ok, message) => {
+      if (settled) return;
+      settled = true;
+      signal.removeEventListener("abort", onAbort);
+      resolve({ ok, message });
+    };
+    function onAbort() {
+      try { if (child && child.stdin && !child.stdin.destroyed) child.stdin.destroy(); } catch { /* 已关闭 */ }
+      try { if (child) child.kill("SIGKILL"); } catch { /* 进程可能刚好自行退出 */ }
+    }
+    try {
+      const streaming = Boolean(staged && staged.kind === "hevc-stream");
+      const spawnFn = typeof job.spawnImpl === "function" ? job.spawnImpl : spawn;
+      child = spawnFn(FFMPEG, args, { cwd: job.dir, stdio: [streaming ? "pipe" : "ignore", "ignore", "pipe"] });
+    } catch (error) {
+      return finish(false, "转码进程启动失败：" + String((error && error.message) || error));
+    }
+    job.child = child;
+    signal.addEventListener("abort", onAbort, { once: true });
+    if (signal.aborted) onAbort();
+    if (child.stderr) child.stderr.on("data", (chunk) => { stderr = (stderr + chunk.toString()).slice(-2000); });
+    if (staged && staged.kind === "hevc-stream") {
+      // pump 的失败交由 close/error 统一处理；取消时它也可能因分片请求未返回而悬挂，但不再有写权限。
+      pumpHevcStream(child, staged, signal).catch(() => {
+        try { if (child.stdin && !child.stdin.destroyed) child.stdin.destroy(); } catch { /* 已关闭 */ }
+      });
+    }
+    child.once("error", (error) => {
+      finish(false, "转码进程启动失败：" + String((error && error.message) || error));
+    });
+    child.once("close", (code, exitSignal) => {
+      if (code === 0) return finish(true);
+      finish(false, (stderr || "ffmpeg 退出码 " + (code == null ? String(exitSignal || "unknown") : code)).slice(-400));
+    });
+  });
+}
+
 async function runJob(job, { provider, logger, cache = null }) {
+  const signal = job.controller.signal;
   let staged = null;
+  let deadlineTimer = null;
   try {
+    // 总截止时间从真正开始执行就计时，覆盖排队、取流、预处理与整个 ffmpeg 生命周期。
+    deadlineTimer = setTimeout(() => {
+      if (signal.aborted) return;
+      job.cancelKind = "timeout";
+      job.cancelReason = "转码超时（超过 " + Math.round(JOB_TIMEOUT_MS / 1000) + " 秒），已终止";
+      job.controller.abort(new Error(job.cancelReason));
+    }, JOB_TIMEOUT_MS);
+    if (deadlineTimer.unref) deadlineTimer.unref();
+    await acquireSlot(job);
+    throwIfCancelled(job);
     // 解密缓存里已经有完整文件时，转码直接读本地，不再重复取址/解密；没有才回上游。
-    let stream = cache ? await cache.open(job.epId, job.quality).catch(() => null) : null;
-    if (!stream) stream = await provider.stream(job.epId, { quality: job.quality });
+    let stream = null;
+    if (cache) {
+      try {
+        stream = await raceAbort(Promise.resolve().then(() => cache.open(job.epId, job.quality)), signal);
+      } catch (error) {
+        if (signal.aborted) throw cancellationError(signal);
+        stream = null;
+      }
+    }
+    if (!stream) {
+      stream = await raceAbort(Promise.resolve().then(() => provider.stream(job.epId, { quality: job.quality, signal })), signal);
+    }
+    throwIfCancelled(job);
     const codec = String(stream.codec || "").toLowerCase();
     // 官方高清通道不可用（限流/熔断）时，provider 会静默回落成 360P 的 H.264 兼容流。
     // 那不是 VVC/HEVC，硬拿去转码只会在 mp4 解析处报「找不到视频轨」，对用户毫无意义；
     // 这里直接给出可读原因，让前端提示「稍后重试 / 选 360P」。
     if (codec === "vvc") {
-      staged = await stageVvcInput(stream);
+      staged = await raceStage(() => stageVvcInput(stream, signal), signal);
     } else if (codec === "hevc" && hevcTranscodeEnabled()) {
       // P0-1：先试「边下边转」（只读到 moov 就开转），失败再回落到整集下载。
-      staged = await stageHevcStream(stream);
-      if (!staged) staged = await stageHevcInput(stream);
+      staged = await raceStage(() => stageHevcStream(stream, signal), signal);
+      throwIfCancelled(job);
+      if (!staged) staged = await raceStage(() => stageHevcInput(stream, signal), signal);
     } else {
       throw fail(
         "UPSTREAM_COOLDOWN",
         "官方高清通道暂时不可用（当前已回落 360P），无法提供 " + job.quality + " 转码；请稍后重试，或直接选择 360P 兼容线路"
       );
     }
+    throwIfCancelled(job);
+    job.state = "running";
+    // 每 SEGMENT_SEC 秒一个分片，并强制在同样整数倍处插关键帧——否则 x264 默认 GOP 会让分片忽长忽短，
+    // hls.js 的起播/拖动都会变慢。EVENT 类型清单允许播放中继续追加分片。
+    const args = h264Args(staged, { encoder: job.encoder }).concat([
+      "-force_key_frames", `expr:gte(t,n_forced*${SEGMENT_SEC})`,
+      "-f", "hls",
+      "-hls_time", String(SEGMENT_SEC),
+      "-hls_list_size", "0",
+      "-hls_playlist_type", "event",
+      "-hls_segment_type", "fmp4",
+      "-hls_fmp4_init_filename", INIT_NAME,
+      "-hls_segment_filename", "seg_%05d.m4s",
+      "-hls_flags", "temp_file+independent_segments",
+      "index.m3u8",
+    ]);
+    const result = await runFfmpeg(job, args, staged);
+    throwIfCancelled(job);
+    if (!result.ok) throw new Error(result.message || "转码失败");
+    job.state = "done";
+    job.error = "";
+    STATS.done += 1;
+    STATS.lastAt = Date.now();
+    logJob(logger, { event: "hls_transcode_done", epId: job.epId, quality: job.quality, encoder: job.encoder });
   } catch (error) {
-    job.state = "failed";
-    job.error = String((error && error.message) || error);
-    STATS.failed += 1;
-    STATS.lastError = job.error;
-    return;
+    if (job.cancelKind === "idle" || job.cancelled) {
+      job.state = "failed";
+      job.error = job.cancelReason || "无人观看，已自动取消转码";
+      STATS.cancelled += 1;
+      STATS.lastAt = Date.now();
+      logJob(logger, { event: "hls_transcode_cancelled", epId: job.epId, quality: job.quality });
+    } else {
+      job.state = "failed";
+      job.error = job.cancelKind === "timeout" ? job.cancelReason : String((error && error.message) || error);
+      job.failureCode = error && error.code;
+      STATS.failed += 1;
+      STATS.lastError = job.error;
+      STATS.lastAt = Date.now();
+      logJob(logger, { event: "hls_transcode_failed", epId: job.epId, quality: job.quality, encoder: job.encoder, error: job.error });
+    }
+  } finally {
+    if (deadlineTimer) clearTimeout(deadlineTimer);
+    job.child = null;
+    if (staged && staged.dir) dropStage(staged.dir);
+    // 失败/取消（含超时、空闲、关停）的任务不再可播放：立即回收目录，不等 30 分钟 TTL。
+    if (job.state === "failed") {
+      try {
+        fs.rmSync(job.dir, { recursive: true, force: true });
+        job.dirRemoved = true;
+      } catch { /* 交由 stopAll / 启动清理兜底 */ }
+    }
+    releaseSlot(job);
   }
-  job.state = "running";
-  // 每 SEGMENT_SEC 秒一个分片，并强制在同样整数倍处插关键帧——否则 x264 默认 GOP 会让分片忽长忽短，
-  // hls.js 的起播/拖动都会变慢。EVENT 类型清单允许播放中继续追加分片。
-  const args = h264Args(staged, { encoder: job.encoder }).concat([
-    "-force_key_frames", `expr:gte(t,n_forced*${SEGMENT_SEC})`,
-    "-f", "hls",
-    "-hls_time", String(SEGMENT_SEC),
-    "-hls_list_size", "0",
-    "-hls_playlist_type", "event",
-    "-hls_segment_type", "fmp4",
-    "-hls_fmp4_init_filename", INIT_NAME,
-    "-hls_segment_filename", "seg_%05d.m4s",
-    "-hls_flags", "temp_file+independent_segments",
-    "index.m3u8",
-  ]);
-  await new Promise((resolve) => {
-    let stderr = "";
-    let child = null;
-    let watchdog = null;
-    let settled = false;
-    let timedOut = false;
-    const clearWatchdog = () => { if (watchdog) clearTimeout(watchdog); };
-    // 所有退出路径（超时/error/exit）统一走这里，保证 failed/done 只计一次。
-    const finish = (ok, message) => {
-      if (settled) return;
-      settled = true;
-      clearWatchdog();
-      try { if (child && child.stdin && !child.stdin.destroyed) child.stdin.destroy(); } catch { /* 已关闭 */ }
-      dropStage(staged.dir);
-      if (ok) {
-        job.state = "done";
-        job.error = "";
-        STATS.done += 1;
-        STATS.lastAt = Date.now();
-        if (logger) logger({ event: "hls_transcode_done", epId: job.epId, quality: job.quality, encoder: job.encoder });
-      } else if (job.cancelled) {
-        job.state = "failed";
-        job.error = String(message || "无人观看，已自动取消转码");
-        STATS.cancelled += 1;
-        STATS.lastAt = Date.now();
-        if (logger) logger({ event: "hls_transcode_cancelled", epId: job.epId, quality: job.quality });
-      } else {
-        job.state = "failed";
-        job.error = String(message || "转码失败");
-        STATS.failed += 1;
-        STATS.lastError = job.error;
-        STATS.lastAt = Date.now();
-        if (logger) logger({ event: "hls_transcode_failed", epId: job.epId, quality: job.quality, encoder: job.encoder, error: job.error });
-      }
-      resolve();
-    };
-    try {
-      const streaming = Boolean(staged && staged.kind === "hevc-stream");
-      child = spawn(FFMPEG, args, { cwd: job.dir, stdio: [streaming ? "pipe" : "ignore", "ignore", "pipe"] });
-    } catch (error) {
-      finish(false, "转码进程启动失败：" + String((error && error.message) || error));
-      return;
-    }
-    job.child = child;
-    // P0-1：边下边转时，把已读 head + 剩余字节泵进 ffmpeg 的 stdin；失败就关管道让它收尾，
-    // 真正的失败原因由 exit 分支统一处理（避免这里再弹一个重复错误）。
-    if (staged && staged.kind === "hevc-stream") {
-      pumpHevcStream(child, staged).catch(() => {
-        try { if (child.stdin && !child.stdin.destroyed) child.stdin.destroy(); } catch { /* 已关闭 */ }
-      });
-    }
-    child.stderr.on("data", (chunk) => {
-      stderr = (stderr + chunk.toString()).slice(-2000);
-    });
-    // 硬超时：到时强杀 ffmpeg 并把任务标失败，finally 里 running 才能归零、槽位被释放。
-    watchdog = setTimeout(() => {
-      timedOut = true;
-      finish(false, "转码超时（超过 " + Math.round(JOB_TIMEOUT_MS / 1000) + " 秒），已终止");
-      try { child.kill("SIGKILL"); } catch { /* 进程可能刚好自行退出 */ }
-    }, JOB_TIMEOUT_MS);
-    if (watchdog.unref) watchdog.unref();
-    child.on("error", (error) => {
-      finish(false, "转码进程启动失败：" + String((error && error.message) || error));
-    });
-    child.on("exit", (code) => {
-      if (timedOut) return finish(false, job.error);
-      if (job.cancelled) return finish(false, job.error || "无人观看，已自动取消转码");
-      if (code === 0) return finish(true);
-      finish(false, (stderr || "ffmpeg 退出码 " + code).slice(-400));
-    });
-  });
 }
 
 // 等清单出现且至少写好一个分片：ffmpeg 要先转完第一个 4 秒分片才会落盘清单。
@@ -282,8 +460,8 @@ function waitForPlaylist(job, timeoutMs) {
   });
 }
 
-function checkParams(req, quality) {
-  if (!transcodeAvailable()) {
+function checkParams(req, quality, transcodeReady = false) {
+  if (!(transcodeReady === true || transcodeAvailable())) {
     throw fail(
       "CODEC_UNSUPPORTED",
       "该档位是 H.266/VVC 编码，浏览器无法解码，且服务端未安装 ffmpeg（设置 FFMPEG_PATH 后可用转码播放）"
@@ -293,14 +471,54 @@ function checkParams(req, quality) {
   if (!QUALITIES.has(String(quality))) throw fail("BAD_INPUT", "清晰度参数无效");
 }
 
+function playlistHeaders(job) {
+  return {
+    "content-type": "application/vnd.apple.mpegurl; charset=utf-8",
+    "cache-control": "no-store",
+    "x-stream-transcode": "1",
+    "x-stream-quality": job.quality,
+    "x-hls-state": job.state,
+  };
+}
+
+// HEAD 只查既有任务/元数据：绝不 createJob、不调用 provider、不等待/读取或改写完整清单。
+function servePlaylistHead({ epId, quality, res }) {
+  const job = jobs.get(jobKey(epId, quality));
+  if (!job) throw fail("NOT_FOUND", "转码任务不存在（HEAD 仅查询已有任务，请先 GET 清单）");
+  let ready = false;
+  try {
+    const stat = fs.statSync(job.playlist);
+    ready = stat.isFile();
+  } catch { /* 清单尚未落盘 */ }
+  if (ready) {
+    // 与 GET 同头但不带 content-length：改写后的清单长度需读全文件才能算出，HEAD 不做该读取。
+    res.writeHead(200, playlistHeaders(job));
+    return res.end();
+  }
+  if (job.state === "failed") throw fail("UPSTREAM_ERROR", "转码失败：" + (job.error || "未知错误"));
+  const pending = fail("BUSY", "转码清单尚未就绪，请先 GET 清单");
+  pending.retryAfter = 1;
+  throw pending;
+}
+
 // GET /api/tc/:epId/:q/index.m3u8 —— 返回（并在需要时启动）该档位的转码清单。
-export async function serveTranscodePlaylist({ provider, epId, quality, req, res, logger, authSuffix = "", cache = null }) {
-  checkParams(req, quality);
+export async function serveTranscodePlaylist({ provider, epId, quality, req, res, logger, authSuffix = "", cache = null, spawnImpl = null, transcodeReady = false }) {
+  if (req.method === "HEAD") {
+    if (!QUALITIES.has(String(quality))) throw fail("BAD_INPUT", "清晰度参数无效");
+    if (!isEpisodeId(epId)) throw fail("BAD_INPUT", "剧集 id 无效");
+    return servePlaylistHead({ epId, quality, res });
+  }
+  checkParams(req, quality, transcodeReady);
   if (!isEpisodeId(epId)) throw fail("BAD_INPUT", "剧集 id 无效");
-  const job = await createJob({ provider, epId, quality, logger, cache });
+  const job = await createJob({ provider, epId, quality, logger, cache, spawnImpl });
   job.lastAccess = Date.now();
   const ok = await waitForPlaylist(job, job.state === "done" ? 2000 : 25000);
   if (!ok) {
+    if (job.state === "failed" && job.failureCode === "BUSY") {
+      const busy = fail("BUSY", job.error || "同时转码数已达上限，请稍后重试");
+      busy.retryAfter = 3;
+      throw busy;
+    }
     if (job.state === "failed") throw fail("UPSTREAM_ERROR", "转码失败：" + (job.error || "未知错误"));
     throw fail("UPSTREAM_ERROR", "转码超时（首个分片未就绪），请稍后重试");
   }
@@ -320,15 +538,7 @@ export async function serveTranscodePlaylist({ provider, epId, quality, req, res
       return base + "/" + String(trimmed).split(/[\\/]/).pop() + authSuffix;
     })
     .join("\n");
-  res.writeHead(200, {
-    "content-type": "application/vnd.apple.mpegurl; charset=utf-8",
-    "cache-control": "no-store",
-    "content-length": Buffer.byteLength(text),
-    "x-stream-transcode": "1",
-    "x-stream-quality": job.quality,
-    "x-hls-state": job.state,
-  });
-  if (req.method === "HEAD") return res.end();
+  res.writeHead(200, { ...playlistHeaders(job), "content-length": Buffer.byteLength(text) });
   return res.end(text);
 }
 
@@ -410,21 +620,70 @@ function parseRange(header, size) {
   return [start, Math.min(end, size - 1)];
 }
 
+// 取消全部排队/运行中任务并等待子进程 close / 槽位归零，随后回收任务目录与所有转码暂存目录。
+// 不设置 shuttingDown，供只重启转码服务的调用方使用；关停进程请用 shutdownHlsTranscode。
+export async function stopAllHlsTranscode(reason = "shutdown") {
+  const label = String(reason || "shutdown");
+  const activeJobs = Array.from(jobs.values());
+  for (const job of activeJobs) {
+    if (job.state !== "preparing" && job.state !== "running") continue;
+    job.cancelled = true;
+    job.cancelKind = "shutdown";
+    job.cancelReason = "服务关闭，转码已取消";
+    job.error = job.cancelReason;
+    if (!job.controller.signal.aborted) job.controller.abort(new Error(job.cancelReason));
+  }
+  const pending = activeJobs.map((job) => job.promise).filter(Boolean);
+  await Promise.allSettled(pending);
+  // runJob finally 会等 close、释放槽位并删除失败目录；这里再兜底清掉全部任务目录并释放表项。
+  let removedDirs = 0;
+  for (const [key, job] of Array.from(jobs)) {
+    if (job.state === "preparing" || job.state === "running") continue;
+    try {
+      fs.rmSync(job.dir, { recursive: true, force: true });
+      removedDirs += 1;
+    } catch { /* 目录可能已由 finally 删除 */ }
+    if (jobs.get(key) === job) jobs.delete(key);
+  }
+  // 一并等待 transcode 暂存目录（stageVvcInput/stageHevcInput 等）回收完成。
+  if (typeof shutdownTranscode === "function") {
+    try { await shutdownTranscode(); } catch { /* 继续返回关停统计 */ }
+  }
+  return { ...hlsTranscodeStats(), removedDirs, reason: label };
+}
+
+// 可等待的关停钩子：拒绝新任务、停 sweeper、取消并等待全部任务/子进程 close、回收目录与槽位。
+export async function shutdownHlsTranscode(reason = "shutdown") {
+  shuttingDown = true;
+  if (sweeper) {
+    clearInterval(sweeper);
+    sweeper = null;
+  }
+  return stopAllHlsTranscode(reason);
+}
+
 // 定期清掉过期任务目录（只清已结束的；正在转的不动）。
-const sweeper = setInterval(() => {
+sweeper = setInterval(() => {
   const now = Date.now();
   for (const [key, job] of jobs) {
     // P0-2：正在转但长时间没人取清单/分片（关页面、切走）→ 主动终止，释放槽位与内存。
     if (job.state === "preparing" || job.state === "running") {
       if (now - (job.lastAccess || job.touched) < IDLE_MS) continue;
       job.cancelled = true;
-      job.error = "无人观看，已自动取消转码";
-      try { if (job.child) job.child.kill("SIGKILL"); } catch { /* 进程可能已退出 */ }
-      continue; // 等 runJob 的 exit/finish 归零 running，再按 TTL 清理目录
+      job.cancelKind = "idle";
+      job.cancelReason = "无人观看，已自动取消转码";
+      job.error = job.cancelReason;
+      // 准备阶段（取流/下载/预处理）由 AbortSignal 中断；ffmpeg 由 runFfmpeg 的 abort 监听 SIGKILL。
+      // 不在这里释放 running：必须等子进程 close 后由 runJob finally 统一释放。
+      job.controller.abort(new Error(job.cancelReason));
+      continue; // 等 runJob finally 归零 running，再按 TTL 清理目录
     }
     if (now - job.touched < TTL_MS) continue;
     fs.rm(job.dir, { recursive: true, force: true }, () => {});
     jobs.delete(key);
   }
-}, 15 * 1000);
+}, SWEEP_INTERVAL_MS);
 if (sweeper.unref) sweeper.unref();
+
+// 启动清理只针对本实例 ROOT 下已死亡进程的任务目录；其他实例根目录/活跃进程目录不动。
+cleanupStaleHlsDirs();

@@ -1,17 +1,34 @@
-import { parentPort, workerData } from "node:worker_threads";
 import vm from "node:vm";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { htmlShim } from "./shims.js";
 
-const sourceCode = String((workerData && workerData.code) || "");
-const sourceFile = String((workerData && workerData.file) || "source.js");
+let sourceCode = "";
+let sourceFile = "source.js";
 
 let activeContext = null;
 let nextFetchId = 1;
 let runtimeReady = false;
 const pendingFetches = new Map();
+// 把宿主 fetch RPC 归属到发起它的源调用，调用结束/超时可以按 callId 回收未完成请求。
+const callStorage = new AsyncLocalStorage();
+
+function makeCallEndedError() {
+  const error = new Error("源调用已结束，取消在途请求");
+  error.code = "SOURCE_LOAD";
+  return error;
+}
+
+function failFetchesForCall(callId, error) {
+  if (callId === undefined || callId === null) return;
+  for (const [id, pending] of Array.from(pendingFetches.entries())) {
+    if (pending.callId !== callId) continue;
+    pendingFetches.delete(id);
+    try { pending.reject(error); } catch {}
+  }
+}
 
 function send(message) {
-  try { parentPort.postMessage(message); } catch {}
+  try { if (process.connected) process.send(message); } catch {}
 }
 
 function sendLog(line) {
@@ -31,9 +48,10 @@ function serializeError(error) {
 
 function rpcFetch(payload) {
   const id = nextFetchId++;
+  const callId = callStorage.getStore();
   return new Promise((resolve, reject) => {
-    pendingFetches.set(id, { resolve, reject });
-    send({ type: "fetch", id, payload });
+    pendingFetches.set(id, { resolve, reject, callId: callId === undefined ? null : callId });
+    send({ type: "fetch", id, payload, callId: callId === undefined ? null : callId });
   });
 }
 
@@ -187,11 +205,22 @@ function createBridge(deps) {
   const encoderStore = new WeakMap();
   const decoderStore = new WeakMap();
 
+  // 捕获本 realm 的原生构造器与原型方法，之后源脚本改写全局对象也偷不到宿主返回值。
+  // 逐字节复制，不调用可被改写的 Uint8Array.from / 静态方法，也不把宿主视图带进 realm。
+  const NativeUint8Array = Uint8Array;
+  const NativeArrayBuffer = ArrayBuffer;
+  function copyHostBytes(source) {
+    const length = source && typeof source.length === "number" ? source.length : 0;
+    const copy = new NativeUint8Array(length);
+    for (let index = 0; index < length; index += 1) copy[index] = source[index];
+    return copy;
+  }
+
   class TextEncoder {
     constructor() { encoderStore.set(this, new HostTextEncoder()); }
     get encoding() { return "utf-8"; }
     encode(input) {
-      try { return Uint8Array.from(encoderStore.get(this).encode(String(input))); }
+      try { return copyHostBytes(encoderStore.get(this).encode(String(input))); }
       catch (error) { throw new Error(String((error && error.message) || error)); }
     }
   }
@@ -208,8 +237,8 @@ function createBridge(deps) {
       try {
         if (input === undefined) return decoderStore.get(this).decode();
         let buffer;
-        if (input instanceof ArrayBuffer) buffer = input;
-        else if (ArrayBuffer.isView(input)) buffer = input.buffer.slice(input.byteOffset, input.byteOffset + input.byteLength);
+        if (input instanceof NativeArrayBuffer) buffer = input;
+        else if (NativeArrayBuffer.isView(input)) buffer = NativeArrayBuffer.prototype.slice.call(input.buffer, input.byteOffset, input.byteOffset + input.byteLength);
         else throw new TypeError("TextDecoder.decode 参数必须是 ArrayBuffer 或 TypedArray");
         return decoderStore.get(this).decode(buffer, options);
       } catch (error) {
@@ -266,11 +295,16 @@ function createBridge(deps) {
         throw blocked;
       }
       const aborted = code === "TIMEOUT" || (error && (error.name === "AbortError" || error.name === "TimeoutError"));
+      if (!aborted && ["TOO_BIG", "RATE_LIMITED", "BUSY", "UPSTREAM", "SOURCE_LOAD"].includes(code)) {
+        const failure = new Error(String((error && error.message) || "网络请求失败"));
+        failure.code = code;
+        throw failure;
+      }
       const failure = new Error(aborted ? "网络请求超时" : "网络请求失败");
       failure.code = aborted ? "TIMEOUT" : "HTTP_0";
       throw failure;
     }
-    const bytes = result && result.bytes ? new Uint8Array(result.bytes) : new Uint8Array(0);
+    const bytes = result && result.bytes ? copyHostBytes(result.bytes) : new NativeUint8Array(0);
     const text = String((result && result.text) || "");
     const responseHeaders = {};
     if (result && result.headers) {
@@ -380,8 +414,15 @@ function buildContext() {
   return context;
 }
 
-parentPort.on("message", function (message) {
+process.on("message", function (message) {
   if (!message || typeof message !== "object") return;
+  if (message.type === "boot") {
+    if (runtimeReady || activeContext) return;
+    sourceCode = String(message.code || "");
+    sourceFile = String(message.file || "source.js");
+    boot();
+    return;
+  }
   if (message.type === "fetch-result") {
     const pending = pendingFetches.get(message.id);
     if (!pending) return;
@@ -399,14 +440,27 @@ parentPort.on("message", function (message) {
       send({ type: "result", id: message.id, error: { message: "源尚未加载", code: "SOURCE_LOAD" } });
       return;
     }
-    const script = "__invoke(" + JSON.stringify(String(message.method)) + ", " + JSON.stringify(message.args || []) + ")";
-    let pending;
-    try { pending = vm.runInContext(script, activeContext, { timeout: 5000 }); }
-    catch (error) { send({ type: "result", id: message.id, error: serializeError(error) }); return; }
-    Promise.resolve(pending).then(
-      function (json) { send({ type: "result", id: message.id, json: json === undefined ? null : json }); },
-      function (error) { send({ type: "result", id: message.id, error: serializeError(error) }); },
-    );
+    const callId = message.id;
+    callStorage.run(callId, function () {
+      const script = "__invoke(" + JSON.stringify(String(message.method)) + ", " + JSON.stringify(message.args || []) + ")";
+      let pending;
+      try { pending = vm.runInContext(script, activeContext, { timeout: 5000 }); }
+      catch (error) {
+        failFetchesForCall(callId, makeCallEndedError());
+        send({ type: "result", id: message.id, error: serializeError(error) });
+        return;
+      }
+      Promise.resolve(pending).then(
+        function (json) {
+          failFetchesForCall(callId, makeCallEndedError());
+          send({ type: "result", id: message.id, json: json === undefined ? null : json });
+        },
+        function (error) {
+          failFetchesForCall(callId, makeCallEndedError());
+          send({ type: "result", id: message.id, error: serializeError(error) });
+        },
+      );
+    });
   }
 });
 
@@ -429,13 +483,26 @@ function boot() {
     send({ type: "ready" });
     return;
   }
-  let pending;
-  try { pending = vm.runInContext("__invoke('init', [])", activeContext, { timeout: 5000 }); }
-  catch (error) { send({ type: "load-error", error: serializeError(error) }); return; }
-  Promise.resolve(pending).then(
-    function () { runtimeReady = true; send({ type: "ready" }); },
-    function (error) { send({ type: "load-error", error: serializeError(error) }); },
-  );
+  callStorage.run("init", function () {
+    let pending;
+    try { pending = vm.runInContext("__invoke('init', [])", activeContext, { timeout: 5000 }); }
+    catch (error) {
+      failFetchesForCall("init", makeCallEndedError());
+      send({ type: "load-error", error: serializeError(error) });
+      return;
+    }
+    Promise.resolve(pending).then(
+      function () {
+        failFetchesForCall("init", makeCallEndedError());
+        runtimeReady = true;
+        send({ type: "ready" });
+      },
+      function (error) {
+        failFetchesForCall("init", makeCallEndedError());
+        send({ type: "load-error", error: serializeError(error) });
+      },
+    );
+  });
 }
 
 process.on("unhandledRejection", function (reason) {
@@ -445,5 +512,3 @@ process.on("uncaughtException", function (error) {
   if (runtimeReady) send({ type: "crash", error: serializeError(error) });
   else send({ type: "load-error", error: serializeError(error) });
 });
-
-boot();

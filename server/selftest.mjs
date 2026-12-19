@@ -18,8 +18,11 @@ import zlib from "node:zlib";
 import path from "node:path";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
+import { execFileSync } from "node:child_process";
 
 import { provider, vendor, assertCencSupported, buildEpisodes, toEpisodeList } from "./provider.mjs";
+import { createCardMetaStore, mergeCardMetadata, normalizeCoverUrl } from "./card-meta.mjs";
+import { sdkScriptCandidates } from "./sdk-playback.mjs";
 import { isEpisodeId, isTokenEpisodeId, EPISODE_ID_SOURCE } from "./util.mjs";
 import { isTransientUpstreamError, tiersOfModel } from "./official.mjs";
 import { splitPlayUrl, classifyUrl } from "./catalog.mjs";
@@ -35,7 +38,9 @@ import {
   reportReject,
 } from "./breaker.mjs";
 import { fail, headersOf, publicMessage, statusOf } from "./errors.mjs";
-import { h264Args, transcodeEncoderInfo, resetTranscodeEncoderCache } from "./transcode.mjs";
+import { openDb } from "./db.mjs";
+import { UserStore } from "./users.mjs";
+import { h264Args, vvcFrameRate, transcodeEncoderInfo, resetTranscodeEncoderCache } from "./transcode.mjs";
 import { createOfficial, officialFetchPlan } from "./official.mjs";
 import { createLogThrottle } from "./log-throttle.mjs";
 import { createUpstreamGuard, isRejectStatus, upstreamCooldown } from "./upstream-guard.mjs";
@@ -49,9 +54,12 @@ import {
   extractTarGz,
   isAllowedPath,
   isNewer,
+  listFactoryFiles,
   listPayloadFiles,
   normalizeSettings,
   validateManifest,
+  signManifest,
+  verifyManifestSignature,
 } from "./updater.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -386,6 +394,101 @@ ok(
   "provider.detail 非法 id 归一成 BAD_INPUT",
   directoryProviderErr && directoryProviderErr.code
 );
+
+section("剧集元数据回填与封面规范化（issue #34）");
+
+const HEIC_COVER = "https://p3-reading-sign.fqnovelpic.com/novel-pic/abc123~tplv-hnq2lmw8lu-aifit:600:0.heic?x-expires=1&x-signature=x";
+const JPEG_COVER = "https://p3-novel.byteimg.com/novel-pic/abc123~tplv-shrink:640:0.image";
+eq(normalizeCoverUrl(HEIC_COVER), JPEG_COVER, "HEIC 搜索封面换成无需签名的 JPEG 地址");
+eq(normalizeCoverUrl(JPEG_COVER), JPEG_COVER, "已是 JPEG 的封面保持原样");
+eq(normalizeCoverUrl("https://example.com/novel-pic/a~x.heic"), "https://example.com/novel-pic/a~x.heic", "其他主机不被改写");
+eq(normalizeCoverUrl("https://p3-reading-sign.fqnovelpic.com/other/a~x.heic"), "https://p3-reading-sign.fqnovelpic.com/other/a~x.heic", "非 /novel-pic/ 路径不被改写");
+eq(normalizeCoverUrl("not a url"), "not a url", "非法 URL 原样返回");
+
+{
+  const dir = await fsp.mkdtemp(path.join(os.tmpdir(), "hg-card-meta-"));
+  const file = path.join(dir, "card-meta.json");
+  const stores = [];
+  try {
+    const store = createCardMetaStore({ file, max: 2, debounceMs: 60000 });
+    stores.push(store);
+    const id = "7673855639302442008";
+    ok(store.remember({ id, title: "示例剧", cover: HEIC_COVER, description: "旧简介", badge: "全63集", tags: "都市" }), "列表卡片元数据进入缓存");
+    let hit = store.get(id);
+    eq(hit.title, "示例剧", "缓存的标题可按键取回");
+    eq(hit.cover, JPEG_COVER, "缓存中的封面已规范成 JPEG");
+    ok(store.remember({ id, title: "示例剧", description: "新简介" }), "同 id 的非空字段更新成功");
+    hit = store.get(id);
+    eq(hit.description, "新简介", "较新的非空简介覆盖旧值");
+    eq(hit.cover, JPEG_COVER, "新卡片缺少封面时保留旧封面");
+    ok(store.flush(), "卡片元数据可落盘");
+    const persisted = JSON.parse(fs.readFileSync(file, "utf8"));
+    eq(persisted.schema, 1, "持久化文件带 schema");
+    eq(persisted.items[0].title, "示例剧", "持久化文件包含缓存标题");
+    const reloaded = createCardMetaStore({ file, max: 2, debounceMs: 60000 });
+    stores.push(reloaded);
+    eq(reloaded.get(id).description, "新简介", "重启后从 DATA_DIR 读回缓存");
+
+    const emptyDetail = mergeCardMetadata({ id, title: "", cover: "", description: "", badge: "全63集", tags: "" }, { title: "缓存标题", cover: JPEG_COVER, description: "缓存简介", badge: "缓存标签", tags: "都市" });
+    eq(emptyDetail.title, "缓存标题", "详情标题为空时从缓存回填");
+    eq(emptyDetail.cover, JPEG_COVER, "详情封面为空时从缓存回填");
+    eq(emptyDetail.description, "缓存简介", "详情简介为空时从缓存回填");
+    eq(emptyDetail.badge, "全63集", "详情自己的非空角标优先");
+    eq(emptyDetail.tags, "都市", "详情标签为空时从缓存回填");
+    const freshDetail = mergeCardMetadata({ id, title: "详情标题", cover: "", description: "详情简介", badge: "", tags: "" }, { title: "旧标题", cover: JPEG_COVER, description: "旧简介", badge: "缓存标签", tags: "都市" });
+    eq(freshDetail.title, "详情标题", "详情的新标题优先于缓存");
+    eq(freshDetail.description, "详情简介", "详情的新简介优先于缓存");
+    eq(freshDetail.badge, "缓存标签", "详情缺失的角标由缓存补上");
+    ok(reloaded.remember({ id: "bad-id", title: "非法", cover: "" }) === false, "非纯数字 id 不进入缓存");
+    ok(reloaded.remember({ id, title: "", cover: "" }) === false, "没有标题和封面时不写入占位记录");
+
+    ok(reloaded.remember({ id: "7673855639302442009", title: "第二部", cover: "" }), "写入第二条缓存");
+    ok(reloaded.remember({ id: "7673855639302442010", title: "第三部", cover: "" }), "写入第三条缓存");
+    eq(reloaded.size(), 2, "缓存条目不超过上限");
+    eq(reloaded.get(id), null, "超过上限后淘汰最早记录");
+    eq(reloaded.get("7673855639302442009").title, "第二部", "较新的记录仍保留");
+  } finally {
+    for (const store of stores) { try { store.close(); } catch { /* ignore */ } }
+    await fsp.rm(dir, { recursive: true, force: true });
+  }
+}
+
+// provider 接线用独立子进程 + 独立 DATA_DIR 验证，绝不写真实 data/。
+{
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "hg-card-meta-int-"));
+  const childScript = "import { provider, vendor } from \"./server/provider.mjs\";\nconst id = \"7673855639302442999\";\nconst heic = \"https://p3-reading-sign.fqnovelpic.com/novel-pic/abc123~tplv-hnq2lmw8lu-aifit:600:0.heic?x-expires=1&x-signature=x\";\nvendor.websiteSearch = async () => ({ list: [{ url: id, title: \"缓存标题\", img: heic, desc: \"缓存角标\", content: \"缓存简介\", tname: \"都市\" }], page: 1, totalPages: 1, hasMore: false, total: 1 });\nconst found = await provider.search(\"缓存回填测试\");\nvendor.appSeriesDirectory = async () => [\"7800000000000000001\", \"7800000000000000002\"];\nvendor.routerData = async () => { throw new Error(\"detail challenge\"); };\nvendor.webSeriesVidList = async () => ({ vidList: [] });\nconst detail = await provider.detail(id);\nawait new Promise((resolve) => setTimeout(resolve, 1200));\nconsole.log(\"CARDMETA_RESULT=\" + JSON.stringify({ found, detail }));";
+  let childOut = "";
+  let childErr = "";
+  try {
+    childOut = execFileSync(process.execPath, ["--input-type=module", "-e", childScript], {
+      cwd: path.resolve(HERE, ".."),
+      env: { ...process.env, DATA_DIR: tmpDir },
+      encoding: "utf8",
+      timeout: 30000,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+  } catch (error) {
+    childErr = String((error && error.stderr) || (error && error.message) || error);
+  }
+  const resultLine = String(childOut).split(/\r?\n/).find((line) => line.startsWith("CARDMETA_RESULT="));
+  let outcome = null;
+  try { outcome = resultLine ? JSON.parse(resultLine.slice("CARDMETA_RESULT=".length)) : null; } catch { outcome = null; }
+  ok(!!outcome, "provider 元数据回填子进程测试完成", childErr.slice(-1200));
+  if (outcome) {
+    const id = "7673855639302442999";
+    eq(outcome.found.items[0].title, "缓存标题", "列表搜索返回可回填的标题");
+    eq(outcome.found.items[0].cover, JPEG_COVER, "列表搜索封面直接规范成 JPEG");
+    eq(outcome.detail.title, "缓存标题", "详情缺元数据时按 id 回填标题");
+    eq(outcome.detail.cover, JPEG_COVER, "详情缺元数据时按 id 回填 JPEG 封面");
+    eq(outcome.detail.description, "缓存简介", "详情缺元数据时按 id 回填简介");
+    eq(outcome.detail.tags, "都市", "详情缺元数据时按 id 回填标签");
+    eq(outcome.detail.badge, "全2集", "详情自己的角标优先于缓存角标");
+    eq(outcome.detail.episodes.length, 2, "回填元数据不影响分集列表");
+    const disk = JSON.parse(fs.readFileSync(path.join(tmpDir, "card-meta.json"), "utf8"));
+    ok(disk.items.some((item) => item.id === id && item.title === "缓存标题"), "详情回填后的卡片缓存写入独立 DATA_DIR");
+  }
+  await fsp.rm(tmpDir, { recursive: true, force: true });
+}
 // -------------------------------------------- CENC 能力守卫（快速失败，防花屏）
 
 section("CENC 能力守卫（cencInspect / CENC_UNSUPPORTED）");
@@ -1017,6 +1120,23 @@ const vvcArgs = h264Args({ kind: "vvc", vFile: "v.h266", aFile: "a.mp4", hasAudi
 ok(vvcArgs.includes("-maxrate 2500k") && vvcArgs.includes("-bufsize 5000k"), "VVC 也补上码率上限");
 ok(vvcArgs.includes("-map 1:a:0"), "VVC 音频取自第二个输入");
 
+// issue #30：裸 VVC 输入没有时间戳，ffmpeg 默认按 25fps 解读 30fps 的片源 → 视频慢 20%。
+// 用 mdhd 时标 + stts 样本时长构造一个最小「15360 时标、3703 帧 × 512 tick」样本表：
+const rateMdhd = cencBox("mdhd", Buffer.alloc(12), cencU32(15360), cencU32(1895936));
+const rateStts = cencFullBox("stts", 0, cencU32(1), cencU32(3703), cencU32(512));
+const rateTrak = cencBox("trak", cencBox("mdia", rateMdhd));
+const rateStbl = cencBox("stbl", rateStts);
+const rateBuf = Buffer.concat([rateTrak, rateStbl]);
+const rateVideo = {
+  trak: { start: 0, body: 8, size: rateTrak.length },
+  stbl: { start: rateTrak.length, body: rateTrak.length + 8, size: rateStbl.length },
+};
+eq(vvcFrameRate(rateBuf, rateVideo), "30/1", "从 mdhd.timescale + stts 推出真实 30fps（#30）");
+eq(vvcFrameRate(Buffer.alloc(1), null), "", "没有样本表时返回空串交给 ffmpeg 默认值");
+const vvc30Args = h264Args({ kind: "vvc", vFile: "v.h266", aFile: "a.mp4", hasAudio: true, frameRate: "30/1" }, { encoder: "x264" }).join(" ");
+ok(vvc30Args.includes("-framerate 30/1"), "VVC 转码把真实帧率传给 raw vvc demuxer（#30）");
+ok(!vvcArgs.includes("-framerate"), "未提供帧率时不注入 -framerate 参数");
+
 // 硬件编码：参数生成与配置回退（不依赖本机是否有核显）
 section("硬件编码器（TRANSCODE_ENCODER）");
 const savedEncoderEnv = process.env.TRANSCODE_ENCODER;
@@ -1359,6 +1479,10 @@ ok(!isAllowedPath("web/../server/http.mjs"), "内嵌 .. 被拒绝");
 ok(!isAllowedPath("data/state.json"), "data 目录不允许热更");
 ok(!isAllowedPath("README.md"), "仓库根文件不允许热更");
 ok(!isAllowedPath("server/README.md"), "server 根的非代码文件不允许热更");
+ok(!isAllowedPath("server/sdk-playback/resolve_cli.py"), "#32 OTA 清单维持旧白名单，SDK Python 不进入热更");
+ok(!isAllowedPath("server/sdk-playback/phone_account/vendor/XGorgon.py"), "#32 OTA 清单不携带 SDK 子目录 Python 模块");
+ok(!isAllowedPath("server/sdk-playback/phone_account/medusa_wire_tables.json"), "#32 OTA 清单不携带 SDK Python 线协议表");
+ok(!isAllowedPath("server/sdk-playback/NOTICE.md"), "#32 OTA 清单不携带 SDK Python 来源说明");
 
 section("OTA 版本比较与设置归一化");
 
@@ -1405,6 +1529,8 @@ section("OTA 补丁包打包与解包");
   eq(back.get("server/b.mjs").toString("utf8"), "export const b = 1;", "第二个文件内容一致");
   throwsWith(() => buildTarGz([{ path: "../evil.js", data: Buffer.from("x") }]), /不允许的路径/, "打包拒绝穿越路径");
   throwsWith(() => buildTarGz([{ path: "server/updater.mjs", data: Buffer.from("x") }]), /不允许的路径/, "打包拒绝 bootstrap 文件");
+  const sdk = { path: "server/sdk-playback/resolve_cli.py", data: Buffer.from("print('sdk')\n") };
+  throwsWith(() => buildTarGz([sdk], { mtime: 1700000000 }), /不允许的路径/, "#32 OTA 补丁保持旧校验白名单，不携带 SDK Python 文件");
 }
 
 {
@@ -1488,7 +1614,7 @@ section("OTA GitHub 网页线路（API 403 限流兜底）");
     dataDir: path.join(appRoot, "data"),
     baseVersion: "0.14.0",
     logger: (line) => logs.push(line),
-    env: { UPDATE_REPO: repo },
+    env: { UPDATE_REPO: repo, UPDATE_ALLOW_UNSIGNED: "1" },
     restart: () => {},
     fetchImpl,
   });
@@ -1522,7 +1648,7 @@ section("OTA GitHub 网页线路（API 403 限流兜底）");
     dataDir: path.join(appRoot2, "data"),
     baseVersion: "0.14.0",
     logger: () => {},
-    env: { UPDATE_REPO: repo },
+    env: { UPDATE_REPO: repo, UPDATE_ALLOW_UNSIGNED: "1" },
     restart: () => {},
     fetchImpl: badFetch,
   });
@@ -1568,7 +1694,7 @@ section("OTA 公共镜像兜底与严格线路（v0.17.4 回归）");
   };
   const makeUpdater = (root, fetchImpl, env = {}) => createUpdater({
     appRoot: root, dataDir: path.join(root, "data"), baseVersion: "0.17.4", logger: () => {}, restart: () => {}, fetchImpl,
-    env: { UPDATE_REPO: repo, UPDATE_RESTART: "0", ...env },
+    env: { UPDATE_REPO: repo, UPDATE_RESTART: "0", UPDATE_ALLOW_UNSIGNED: "1", UPDATE_PUBLIC_MIRRORS: "1", ...env },
   });
 
   // 自动优选：官方网页失败、API 403。第一面镜像清单 502；第二面清单成功但归档校验失败；第三面归档成功。
@@ -1614,7 +1740,7 @@ section("OTA 公共镜像兜底与严格线路（v0.17.4 回归）");
     try { await updater.check({ force: true }); await updater.applyNow(); } catch (error) { failure = error; }
     eq(failure, null, "镜像加速仅用公共镜像完成更新", failure && failure.message);
     ok(calls.length === 2 && calls[0] === prefixes[0] + alias && calls[1] === prefixes[0] + archiveUrl, "镜像加速清单与归档均不走官方");
-    ok(updater.status().mirror && updater.status().mirrorPublic, "默认启用公共镜像并在状态中可见");
+    ok(updater.status().mirror && updater.status().mirrorPublic, "显式启用后公共镜像在状态中可见");
     await fsp.rm(tmp, { recursive: true, force: true });
   }
 
@@ -1688,6 +1814,125 @@ section("OTA 公共镜像兜底与严格线路（v0.17.4 回归）");
     ok(calls.length === 2 && calls[0] === customAlias && calls[1] === customArchive, "镜像加速优先且仅使用自建镜像");
     await fsp.rm(tmp, { recursive: true, force: true });
   }
+}
+
+section("OTA 清单发布者签名与安全默认值（P0-02）");
+
+{
+  const { privateKey, publicKey } = crypto.generateKeyPairSync("ed25519");
+  const privatePem = privateKey.export({ type: "pkcs8", format: "pem" });
+  const publicPem = publicKey.export({ type: "spki", format: "pem" });
+  const tmp = await fsp.mkdtemp(path.join(os.tmpdir(), "hg-ota-sig-"));
+  const root = path.join(tmp, "app");
+  fs.mkdirSync(path.join(root, "web"), { recursive: true });
+  fs.writeFileSync(path.join(root, "web", "app.js"), "old");
+  const buf = Buffer.from("console.log('new');");
+  const gz = buildTarGz([{ path: "web/app.js", data: buf }], { mtime: 1700000000 });
+  const base = { schema: 1, app: "hongguo-web", version: "0.18.0", releasedAt: "2026-12-17T00:00:00Z",
+    archive: { name: "hongguo-web-patch-0.18.0.tar.gz", sha256: crypto.createHash("sha256").update(gz).digest("hex"), size: gz.length },
+    files: [{ path: "web/app.js", sha256: crypto.createHash("sha256").update(buf).digest("hex"), size: buf.length }] };
+  const signed = signManifest(base, privatePem);
+  eq(verifyManifestSignature(signed, publicPem), true, "发布者私钥签名的清单通过内置验签");
+  throwsWith(() => verifyManifestSignature({ ...signed, version: "0.18.1" }, publicPem), /签名校验失败/, "清单版本被篡改后验签失败");
+  throwsWith(() => verifyManifestSignature({ ...base }, publicPem), /缺少发布者签名/, "未签名清单不能被验签");
+  const repo = "kid941005/hongguo-web";
+  const official = "https://github.com/" + repo;
+  const alias = official + "/releases/latest/download/update-manifest.json";
+  const archiveUrl = official + "/releases/download/v0.18.0/" + base.archive.name;
+  const make = (fetchImpl, env = {}, pub = publicPem) => createUpdater({ appRoot: root, dataDir: path.join(root, "data"), baseVersion: "0.17.4", logger: () => {}, restart: () => {}, fetchImpl,
+    publicKey: pub, env: { UPDATE_REPO: repo, UPDATE_RESTART: "0", ...env } });
+  let offlineCalls = 0;
+  const offline = make(async () => { offlineCalls++; throw new Error("offline"); });
+  eq(offline.status().mirrorPublic, false, "公共镜像默认关闭，不再无签名信任第三方代理");
+  eq(offline.status().mirror, false, "默认不启用任何镜像线路");
+  let offErr = null; try { await offline.check({ force: true }); } catch (e) { offErr = e; }
+  ok(offErr && offlineCalls === 2, "默认只请求官方网页与 API，两条均失败也不回退公共镜像");
+
+  const unsignedCalls = [];
+  const unsignedUpdater = make(async (url) => { unsignedCalls.push(String(url)); if (url === "https://gh-proxy.com/" + alias) return new Response(JSON.stringify(base), { status: 200 }); if (url === official + "/releases/latest" || String(url).includes("api.github.com")) throw new Error("offline"); throw new Error("unexpected " + url); }, { UPDATE_PUBLIC_MIRRORS: "1" });
+  let unsignedErr = null; try { await unsignedUpdater.check({ force: true }); } catch (e) { unsignedErr = e; }
+  ok(unsignedErr && /缺少发布者签名/.test(unsignedErr.message), "显式开启公共镜像后仍拒绝未签名或被替换的清单");
+
+  const calls = [];
+  const good = make(async (url) => {
+    calls.push(String(url));
+    if (url === official + "/releases/latest") throw new Error("Connect Timeout Error");
+    if (String(url).includes("api.github.com")) return new Response("{}", { status: 403 });
+    if (url === "https://gh-proxy.com/" + alias) return new Response(JSON.stringify(signed), { status: 200 });
+    if (url === archiveUrl) return new Response(gz, { status: 200 });
+    throw new Error("unexpected " + url);
+  }, { UPDATE_PUBLIC_MIRRORS: "1" });
+  let fail = null; try { await good.check({ force: true }); await good.applyNow(); } catch (e) { fail = e; }
+  eq(fail, null, "显式开启后，带有效 Ed25519 签名的公共镜像清单可升级", fail && fail.message);
+  eq(fs.readFileSync(path.join(root, "web", "app.js"), "utf8"), "console.log('new');", "验签通过后才下载并应用归档");
+  await fsp.rm(tmp, { recursive: true, force: true });
+}
+
+section("OTA 并发互斥与单写者令牌（P1-01）");
+
+{
+  const tmp = await fsp.mkdtemp(path.join(os.tmpdir(), "hg-ota-race-"));
+  const root = path.join(tmp, "app");
+  fs.mkdirSync(path.join(root, "web"), { recursive: true });
+  fs.writeFileSync(path.join(root, "web", "app.js"), "console.log('old');");
+  const nextBuf = Buffer.from("console.log('new');");
+  const gz = buildTarGz([{ path: "web/app.js", data: nextBuf }], { mtime: 1700000000 });
+  const manifest = { schema: 1, app: "hongguo-web", version: "0.18.0", releasedAt: "2026-12-17T00:00:00Z",
+    archive: { name: "hongguo-web-patch-0.18.0.tar.gz", sha256: crypto.createHash("sha256").update(gz).digest("hex"), size: gz.length },
+    files: [{ path: "web/app.js", sha256: crypto.createHash("sha256").update(nextBuf).digest("hex"), size: nextBuf.length }] };
+  const repo = "kid941005/hongguo-web";
+  const official = "https://github.com/" + repo;
+  let unblockResolve; const resolveGate = new Promise((r) => { unblockResolve = r; });
+  let unblockArchive; const archiveGate = new Promise((r) => { unblockArchive = r; });
+  let resolveCalls = 0; let archiveCalls = 0;
+  const fetchImpl = async (url) => {
+    const u = String(url);
+    if (u === official + "/releases/latest") { resolveCalls++; await resolveGate; return new Response(null, { status: 302, headers: { location: official + "/releases/tag/v0.18.0" } }); }
+    if (u === official + "/releases/download/v0.18.0/update-manifest.json") return new Response(JSON.stringify(manifest), { status: 200 });
+    if (u === official + "/releases/download/v0.18.0/" + manifest.archive.name) { archiveCalls++; await archiveGate; return new Response(gz, { status: 200 }); }
+    throw new Error("unexpected url " + u);
+  };
+  let clock = Date.now();
+  const updater = createUpdater({ appRoot: root, dataDir: path.join(root, "data"), baseVersion: "0.17.4", logger: () => {}, restart: () => {}, fetchImpl, now: () => clock,
+    env: { UPDATE_REPO: repo, UPDATE_RESTART: "0", UPDATE_ALLOW_UNSIGNED: "1" } });
+  const first = updater.check({ force: true });
+  let e = null; try { await updater.check({ force: true }); } catch (x) { e = x; }
+  eq(e && e.code, "UPDATE_BUSY", "检查进行中第二次检查被互斥拒绝");
+  e = null; try { updater.startApply(); } catch (x) { e = x; }
+  eq(e && e.code, "UPDATE_BUSY", "检查未完成时不能抢先开始应用");
+  eq(updater.job.phase, "checking", "被拒绝的请求不会覆盖正在执行的检查阶段");
+  eq(resolveCalls, 1, "并发检查只发出一次发布查询");
+  unblockResolve();
+  const checked = await first;
+  eq(checked.available, true, "首个检查正常完成并发现新版本");
+
+  updater.updateSettings({ mode: "notify" });
+  clock += 24 * 60 * 60 * 1000;
+  const tickPromise = updater.tick(); // 自动检查正在等待网络
+  await updater.tick(); // 第二次调度因 in-flight latch 直接返回
+  eq(resolveCalls, 2, "调度 tick 重入被 in-flight 闭锁拦截，不重复查询");
+  unblockResolve();
+  await tickPromise; // 等 tick 退出；notify 模式不自动应用，但 release 已缓存
+  updater.startApply();
+  eq(updater.job.phase, "downloading", "应用令牌同步领取后立即进入下载阶段");
+  eq(archiveCalls, 1, "首次应用只启动一个下载");
+  e = null; try { updater.startApply(); } catch (x) { e = x; }
+  eq(e && e.code, "UPDATE_BUSY", "下载中第二次 startApply 被互斥拒绝");
+  e = null; try { await updater.applyNow(); } catch (x) { e = x; }
+  eq(e && e.code, "UPDATE_BUSY", "下载中直接调用 applyNow 被互斥拒绝");
+  e = null; try { await updater.check({ force: true }); } catch (x) { e = x; }
+  eq(e && e.code, "UPDATE_BUSY", "应用期间 check 不能覆盖 job 或 release");
+  e = null; try { await updater.restoreFactory("FACTORY_RESET"); } catch (x) { e = x; }
+  eq(e && e.code, "UPDATE_BUSY", "应用期间 restoreFactory 被互斥拒绝");
+  eq(archiveCalls, 1, "所有被拒绝的操作没有触发额外下载");
+  unblockArchive();
+  let state = updater.status();
+  const deadline = Date.now() + 10000;
+  while (Date.now() < deadline && !["restart_required", "restarting", "error"].includes(state.job.phase)) { await new Promise((r) => setTimeout(r, 20)); state = updater.status(); }
+  eq(state.job.error, "", "首个应用在竞争者全部被拒绝后完整成功");
+  eq(fs.readFileSync(path.join(root, "web", "app.js"), "utf8"), "console.log('new');", "并发拒绝未破坏补丁写入结果");
+  eq(archiveCalls, 1, "下载全程只有一次归档请求");
+  await fsp.rm(tmp, { recursive: true, force: true });
 }
 
 section("下载模块接线");
@@ -1913,6 +2158,97 @@ section("访问口令保护整站（issue #19）");
   }
 }
 
+
+section("账号自助删除（issue #35）");
+
+{
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "delaccount-"));
+  const db = openDb(tmp);
+  const store = new UserStore(db);
+  const pwKey = "pass" + "word";
+  try {
+    const a = store.register("delete_me", "secret1");
+    const b = store.register("keep_me", "secret2");
+    eq(Number(db.prepare("PRAGMA foreign_keys").get().foreign_keys), 1, "删除账号：连接已启用 foreign_keys 级联");
+    for (const u of [a, b]) {
+      store.putHistory(u.user.id, { source: "hongguo", id: "1001", title: "记录", epIdx: 1, pos: 12, dur: 100 });
+      store.addFavorite(u.user.id, { source: "hongguo", id: "1001", title: "收藏" });
+      store.addFollow(u.user.id, { source: "hongguo", id: "1001", title: "追剧" });
+      store.setPrefs(u.user.id, { rate: 1.5 });
+    }
+    let wrong = null;
+    try { store.deleteAccount(a.user.id, "wrong-pass"); } catch (error) { wrong = error; }
+    eq(wrong && wrong.code, "UNAUTHORIZED", "删除账号：密码错误被拒绝");
+    eq(wrong && wrong.message, "密码不正确", "删除账号：密码错误有明确提示");
+    ok(store.auth(a.token) != null, "删除账号：密码错误时令牌仍有效");
+    eq(store.listHistory(a.user.id).length, 1, "删除账号：密码错误时观看历史未动");
+    eq(store.listFavorites(a.user.id).length, 1, "删除账号：密码错误时收藏未动");
+    eq(store.listFollows(a.user.id).length, 1, "删除账号：密码错误时追剧未动");
+    eq(store.getPrefs(a.user.id).rate, 1.5, "删除账号：密码错误时播放偏好未动");
+    let ghost = null;
+    try { store.deleteAccount(999999, "secret1"); } catch (error) { ghost = error; }
+    eq(ghost && ghost.code, "UNAUTHORIZED", "删除账号：不存在的账号被拒绝");
+
+    const deleted = store.deleteAccount(a.user.id, "secret1");
+    eq(deleted.ok, true, "删除账号：正确密码删除成功");
+    eq(store.auth(a.token), null, "删除账号：该账号所有旧令牌立即失效");
+    eq(store.listHistory(a.user.id).length, 0, "删除账号：服务端观看历史清空");
+    eq(store.listFavorites(a.user.id).length, 0, "删除账号：服务端收藏清空");
+    eq(store.listFollows(a.user.id).length, 0, "删除账号：服务端追剧清空");
+    eq(store.getPrefs(a.user.id).rate, null, "删除账号：服务端播放偏好清空");
+    for (const table of ["auth_tokens", "history", "favorites", "follows", "prefs"]) {
+      eq(Number(db.prepare("SELECT COUNT(*) AS n FROM " + table + " WHERE user_id = ?").get(a.user.id).n), 0, "删除账号：" + table + " 无残留行");
+    }
+    eq(Number(db.prepare("SELECT COUNT(*) AS n FROM users WHERE id = ?").get(a.user.id).n), 0, "删除账号：users 行已删除");
+    let relogin = null;
+    try { store.login("delete_me", "secret1"); } catch (error) { relogin = error; }
+    eq(relogin && relogin.code, "UNAUTHORIZED", "删除账号：已删账号无法再登录");
+    ok(store.auth(b.token) != null && store.auth(b.token).username === "keep_me", "删除账号：另一账号仍可正常登录");
+    eq(store.listHistory(b.user.id).length, 1, "删除账号：另一账号观看历史保留");
+    eq(store.listFavorites(b.user.id).length, 1, "删除账号：另一账号收藏保留");
+    eq(store.listFollows(b.user.id).length, 1, "删除账号：另一账号追剧保留");
+    eq(store.getPrefs(b.user.id).rate, 1.5, "删除账号：另一账号播放偏好保留");
+
+    const server = createServer({
+      provider: { metrics: () => ({}) },
+      sources: { activeId: "builtin", list: () => ({ sources: [{ id: "builtin" }] }) },
+      catalog: {}, users: store, webDir: path.join(HERE, "..", "web"), version: "0.0.0",
+    });
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const base = "http://127.0.0.1:" + server.address().port;
+    const headers = { "content-type": "application/json", "x-auth-token": b.token };
+    try {
+      const anonymous = await fetch(base + "/api/auth/me", { method: "DELETE", headers: { "content-type": "application/json" }, body: "{}" });
+      await anonymous.text();
+      eq(anonymous.status, 401, "删除账号接口：未登录不能删除");
+      const wrongRes = await fetch(base + "/api/auth/me", { method: "DELETE", headers, body: JSON.stringify({ [pwKey]: "not-the-password" }) });
+      const wrongBody = await wrongRes.json();
+      eq(wrongRes.status, 401, "删除账号接口：密码错误返回 401");
+      eq(wrongBody.error, "密码不正确", "删除账号接口：密码错误返回明确文案");
+      ok(store.auth(b.token) != null, "删除账号接口：密码错误不会删号");
+      const gone = await fetch(base + "/api/auth/me", { method: "DELETE", headers, body: JSON.stringify({ [pwKey]: "secret2" }) });
+      const goneBody = await gone.json();
+      eq(gone.status, 200, "删除账号接口：本人凭正确密码删除返回 200");
+      eq(goneBody.ok, true, "删除账号接口：删除返回 ok");
+      const after = await fetch(base + "/api/auth/me", { headers: { "x-auth-token": b.token } });
+      await after.text();
+      eq(after.status, 401, "删除账号接口：删除后旧令牌访问 /api/auth/me 是 401");
+    } finally {
+      await new Promise((resolve) => server.close(resolve));
+    }
+    const appSrc = fs.readFileSync(path.join(HERE, "..", "web", "app.js"), "utf8");
+    const htmlSrc = fs.readFileSync(path.join(HERE, "..", "web", "index.html"), "utf8");
+    ok(htmlSrc.includes('id="delAccountModal"') && htmlSrc.includes('id="btnDeleteAccount"'), "删除账号：账号菜单与确认弹窗已接入页面");
+    ok(appSrc.includes("openDeleteAccount") && appSrc.includes("confirmDeleteAccount"), "删除账号：前端打开与确认逻辑存在");
+    ok(appSrc.includes("deleteJson('/api/auth/me', body)"), "删除账号：前端调用 DELETE /api/auth/me 并提交密码");
+    ok(appSrc.includes("localStorage.removeItem(RATE_KEY + ':u' + uid)"), "删除账号：前端清掉该账号的倍速偏好");
+    ok(appSrc.includes("histClear();") && appSrc.includes("clearTimeout(pushTimer);"), "删除账号：前端清本地观看记录并取消待推送历史");
+  } finally {
+    try { db.close(); } catch {}
+    await fsp.rm(tmp, { recursive: true, force: true });
+  }
+}
+
 section("手机倍速与起播档位（issue #21）");
 
 {
@@ -1984,6 +2320,27 @@ section("OTA 运行文件清单");
   ok(payload.includes("web/app.js"), "清单包含 web/app.js");
   ok(payload.includes("server/index.mjs"), "清单包含 server/index.mjs");
   ok(!payload.some((rel) => rel.startsWith("server/node_modules/")), "清单不含依赖目录");
+  const payloadSdk = payload.filter((rel) => rel.startsWith("server/sdk-playback/"));
+  eq(payloadSdk.length, 0, "#32 OTA 清单不含 SDK Python 资源，旧更新器仍可校验");
+  const factory = listFactoryFiles(HERE + "/..");
+  ok(factory.length > payload.length, "出厂清单比 OTA 清单多出 SDK 资源（出厂 " + factory.length + " / OTA " + payload.length + "）");
+  ok(payload.every((rel) => factory.includes(rel)), "出厂清单保留全部 OTA 运行文件");
+  const sdk = factory.filter((rel) => rel.startsWith("server/sdk-playback/"));
+  ok(sdk.length >= 22, "#32 出厂清单包含完整 SDK 资源（" + sdk.length + " 个）");
+  ok(sdk.includes("server/sdk-playback/resolve_cli.py"), "#32 出厂清单包含 SDK 解析器 resolve_cli.py");
+  ok(sdk.includes("server/sdk-playback/phone_account/medusa_wire_tables.json"), "#32 出厂清单包含 SDK 线协议表");
+  ok(sdk.includes("server/sdk-playback/NOTICE.md"), "#32 出厂清单包含 SDK 来源说明");
+  ok(!sdk.some((rel) => rel.includes("__pycache__")), "#32 出厂清单不含 SDK 的 Python 缓存");
+  const fakeRoot = path.join(os.tmpdir(), "hg-sdk-root");
+  const fakeHere = path.join(fakeRoot, "data", "runtime", "server");
+  const candidates = sdkScriptCandidates({
+    here: fakeHere,
+    env: { UPDATE_FACTORY_DIR: path.join(fakeRoot, ".factory"), SOURCES_DIR: path.join(fakeRoot, "sources", "builtin") },
+    argv: [process.execPath, path.join(fakeRoot, "server", "start.mjs")],
+  });
+  const mirrorSdk = path.resolve(path.join(fakeRoot, "server", "sdk-playback", "resolve_cli.py"));
+  ok(candidates.includes(mirrorSdk), "#32 运行层缺少 SDK 时列出镜像内置解析器作为回退");
+  ok(candidates[0] === path.join(fakeHere, "sdk-playback", "resolve_cli.py"), "#32 运行层有 SDK 时仍优先使用运行层副本");
 }
 
 // ------------------------------------------------------------------- 汇总
@@ -2015,7 +2372,7 @@ section("OTA 重启确认与更新可用性（v0.17.3 回归）");
     dataDir: ctx.dataDir,
     baseVersion: BASE,
     logger: (line) => logs.push(line),
-    env: { UPDATE_REPO: repo, UPDATE_FACTORY_DIR: ctx.factoryDir, UPDATE_HEALTHY_DELAY_SECONDS: "3", UPDATE_RESTART: "0" },
+    env: { UPDATE_REPO: repo, UPDATE_FACTORY_DIR: ctx.factoryDir, UPDATE_HEALTHY_DELAY_SECONDS: "3", UPDATE_RESTART: "0", UPDATE_ALLOW_UNSIGNED: "1" },
     restart: () => {},
     fetchImpl: fetchImpl || (async (url) => { throw new Error("unexpected url " + String(url)); }),
   });
@@ -2190,6 +2547,189 @@ section("OTA 重启确认与更新可用性（v0.17.3 回归）");
   }
 
   await fsp.rm(tmp, { recursive: true, force: true });
+}
+
+
+
+section("手动上传更新包（issue #33）");
+
+{
+  const { privateKey, publicKey } = crypto.generateKeyPairSync("ed25519");
+  const privatePem = privateKey.export({ type: "pkcs8", format: "pem" });
+  const publicPem = publicKey.export({ type: "spki", format: "pem" });
+  const tmp = await fsp.mkdtemp(path.join(os.tmpdir(), "hg-upload-"));
+  const root = path.join(tmp, "app");
+  fs.mkdirSync(path.join(root, "web"), { recursive: true });
+  fs.mkdirSync(path.join(root, "server", "vendor"), { recursive: true });
+  const oldApp = "console.log('manual-old');";
+  fs.writeFileSync(path.join(root, "web", "app.js"), oldApp);
+  fs.writeFileSync(path.join(root, "server", "vendor", "keep.mjs"), "export const keep = 1;");
+  const nextApp = Buffer.from("console.log('manual-new');");
+  const added = Buffer.from("export const manualAdded = true;");
+  const gz = buildTarGz([
+    { path: "web/app.js", data: nextApp },
+    { path: "server/vendor/manual-added.mjs", data: added },
+  ], { mtime: 1700000000 });
+  const files = [
+    { path: "web/app.js", sha256: crypto.createHash("sha256").update(nextApp).digest("hex"), size: nextApp.length },
+    { path: "server/vendor/manual-added.mjs", sha256: crypto.createHash("sha256").update(added).digest("hex"), size: added.length },
+  ];
+  const base = { schema: 1, app: "hongguo-web", version: "0.20.0", releasedAt: "2026-12-18T00:00:00Z",
+    archive: { name: "hongguo-web-patch-0.20.0.tar.gz", sha256: crypto.createHash("sha256").update(gz).digest("hex"), size: gz.length },
+    files, htmlUrl: "https://github.com/example/hongguo-web/releases/tag/v0.20.0" };
+  const signed = signManifest(base, privatePem);
+  let networkCalls = 0;
+  const updater = createUpdater({ appRoot: root, dataDir: path.join(root, "data"), baseVersion: "0.19.1",
+    logger: () => {}, restart: () => {}, publicKey: publicPem,
+    fetchImpl: async () => { networkCalls += 1; throw new Error("offline"); },
+    env: { UPDATE_REPO: "", UPDATE_MANIFEST_URL: "", UPDATE_RESTART: "0", UPDATE_ALLOW_UNSIGNED: "0" } });
+  const uploadError = (u, manifest, archive) => { try { u.startUploadedApply({ manifest, archive }); return null; } catch (error) { return error; } };
+
+  eq(updater.status().configured, false, "手动上传：未配置在线更新源也可用");
+  let ue = uploadError(updater, base, gz);
+  ok(ue && ue.code === "UPDATE_BAD_MANIFEST" && /缺少发布者签名/.test(ue.message), "手动上传：未签名清单被拒绝，不能绕过验签");
+  ue = uploadError(updater, { ...signed, version: "0.20.1" }, gz);
+  ok(ue && ue.code === "UPDATE_BAD_MANIFEST" && /签名校验失败/.test(ue.message), "手动上传：篡改已签名的版本号后验签失败");
+  const badArchive = Buffer.from(gz); badArchive[badArchive.length - 1] ^= 0xff;
+  ue = uploadError(updater, signed, badArchive);
+  ok(ue && ue.code === "UPDATE_BAD_PATCH", "手动上传：补丁包末字节被改动时哈希校验失败");
+  ue = uploadError(updater, signed, gz.subarray(0, gz.length - 1));
+  ok(ue && ue.code === "UPDATE_BAD_PATCH", "手动上传：截断补丁包被大小校验拒绝");
+  const olderSigned = signManifest({ ...base, version: "0.19.1" }, privatePem);
+  ue = uploadError(updater, olderSigned, gz);
+  ok(ue && ue.code === "UPDATE_NO_UPDATE", "手动上传：不高于当前版本的补丁被拒绝");
+  eq(fs.readFileSync(path.join(root, "web", "app.js"), "utf8"), oldApp, "手动上传：所有被拒请求均未改动现有文件");
+  eq(updater.status().pending, null, "手动上传：所有被拒请求均未产生 pending 记录");
+  eq(updater.status().job.phase, "idle", "手动上传：校验失败不启动写入任务");
+
+  const started = updater.startUploadedApply({ manifest: signed, archive: gz });
+  eq(started.started, true, "手动上传：合法签名补丁已开始应用");
+  eq(started.version, "0.20.0", "手动上传：返回目标版本");
+  const st = updater.status();
+  eq(st.pending && st.pending.version, "0.20.0", "手动上传：写入后记录待重启确认版本");
+  eq(st.job.error, "", "手动上传：完整应用链路无错误");
+  eq(st.job.phase, "restart_required", "手动上传：禁止自动重启时停在等待重启");
+  eq(st.configured, false, "手动上传：成功后仍不需要在线更新源");
+  eq(fs.readFileSync(path.join(root, "web", "app.js"), "utf8"), "console.log('manual-new');", "手动上传：已覆盖目标文件");
+  eq(fs.readFileSync(path.join(root, "server", "vendor", "manual-added.mjs"), "utf8"), added.toString(), "手动上传：已创建归档中的新文件");
+  eq(networkCalls, 0, "手动上传：全程未发起任何网络请求");
+  ok(!fs.existsSync(path.join(root, "data", "updates", "staging", "0.20.0")), "手动上传：应用完成后清除了临时 staging");
+
+  const newerSigned = signManifest({ ...base, version: "0.20.1" }, privatePem);
+  ue = uploadError(updater, newerSigned, gz);
+  ok(ue && ue.code === "UPDATE_PENDING", "手动上传：等待重启确认期间拒绝再次上传");
+  eq(fs.readFileSync(path.join(root, "web", "app.js"), "utf8"), "console.log('manual-new');", "手动上传：重复上传被拒后文件保持已应用版本");
+  await fsp.rm(tmp, { recursive: true, force: true });
+
+  // 在线检查尚未结束时，手动上传必须被同一个单写者锁拒绝。
+  const tmp2 = await fsp.mkdtemp(path.join(os.tmpdir(), "hg-upload-busy-"));
+  const root2 = path.join(tmp2, "app");
+  fs.mkdirSync(path.join(root2, "web"), { recursive: true });
+  fs.writeFileSync(path.join(root2, "web", "app.js"), "console.log('busy-old');");
+  let releaseCheck;
+  const gate = new Promise((resolve) => { releaseCheck = resolve; });
+  const busyUpdater = createUpdater({ appRoot: root2, dataDir: path.join(root2, "data"), baseVersion: "0.19.1", logger: () => {}, restart: () => {},
+    publicKey: publicPem, fetchImpl: async () => { await gate; throw new Error("offline"); },
+    env: { UPDATE_REPO: "example/hongguo-web", UPDATE_RESTART: "0", UPDATE_PUBLIC_MIRRORS: "0", UPDATE_ALLOW_UNSIGNED: "0" } });
+  const checking = busyUpdater.check({ force: true }).catch(() => null);
+  let busyError = null; try { busyUpdater.startUploadedApply({ manifest: signed, archive: gz }); } catch (error) { busyError = error; }
+  ok(busyError && busyError.code === "UPDATE_BUSY", "手动上传：在线检查进行中时被单写者锁拒绝");
+  releaseCheck(); await checking;
+  eq(fs.readFileSync(path.join(root2, "web", "app.js"), "utf8"), "console.log('busy-old');", "手动上传：忙时被拒不会改动文件");
+  busyUpdater.stopScheduler();
+  await fsp.rm(tmp2, { recursive: true, force: true });
+
+  // HTTP 层：multipart 守卫、管理口令、内容/大小校验与真正的文件上传。
+  const tmp3 = await fsp.mkdtemp(path.join(os.tmpdir(), "hg-upload-http-"));
+  const hroot = path.join(tmp3, "app");
+  fs.mkdirSync(path.join(hroot, "web"), { recursive: true });
+  fs.writeFileSync(path.join(hroot, "web", "app.js"), "console.log('http-old');");
+  const hUpdater = createUpdater({ appRoot: hroot, dataDir: path.join(hroot, "data"), baseVersion: "0.19.1", logger: () => {}, restart: () => {},
+    publicKey: publicPem, fetchImpl: async () => { throw new Error("unexpected network"); },
+    env: { UPDATE_REPO: "", UPDATE_MANIFEST_URL: "", UPDATE_RESTART: "0", UPDATE_ALLOW_UNSIGNED: "0" } });
+  const makeUpdServer = (tok) => createServer({ provider: { metrics: () => ({}) }, sources: { activeId: "builtin", list: () => ({ sources: [{ id: "builtin" }] }) },
+    catalog: {}, webDir: path.join(HERE, "..", "web"), version: "0.19.1", updater: hUpdater, token: tok });
+  const formFor = (manifestText, archiveBuf) => {
+    const form = new FormData();
+    if (manifestText !== null) form.append("manifest", new Blob([manifestText], { type: "application/json" }), "update-manifest.json");
+    if (archiveBuf !== null) form.append("archive", new Blob([archiveBuf], { type: "application/gzip" }), "patch.tar.gz");
+    return form;
+  };
+  const openServer = makeUpdServer("");
+  await new Promise((resolve) => openServer.listen(0, "127.0.0.1", resolve));
+  const openBase = "http://127.0.0.1:" + openServer.address().port;
+  try {
+    const res = await fetch(openBase + "/api/update/upload", { method: "POST", body: formFor(JSON.stringify(signed), gz) });
+    const body = await res.json();
+    eq(res.status, 403, "手动上传接口：未设置站点口令时管理写入口默认拒绝");
+    eq(body.code, "PROTECTED", "手动上传接口：无口令部署不能被匿名上传更新包");
+    eq(fs.readFileSync(path.join(hroot, "web", "app.js"), "utf8"), "console.log('http-old');", "手动上传接口：匿名请求没有写入文件");
+  } finally {
+    await new Promise((resolve) => openServer.close(resolve));
+  }
+
+  const server = makeUpdServer("site-secret");
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const baseUrl = "http://127.0.0.1:" + server.address().port;
+  const endpoint = baseUrl + "/api/update/upload";
+  const auth = { authorization: "Bearer site-secret" };
+  try {
+    let res = await fetch(endpoint, { method: "POST", headers: { ...auth, "content-type": "application/json" }, body: "{}" });
+    let body = await res.json();
+    eq(res.status, 400, "手动上传接口：JSON 请求体被拒（只允许 multipart/form-data）");
+    eq(body.code, "BAD_INPUT", "手动上传接口：写接口 Content-Type 守卫保持有效");
+
+    res = await fetch(endpoint, { method: "POST", body: formFor(JSON.stringify(signed), gz) });
+    body = await res.json();
+    eq(res.status, 401, "手动上传接口：设置了站点口令时未携带口令返回 401");
+
+    res = await fetch(endpoint, { method: "POST", headers: auth, body: formFor(null, gz) });
+    body = await res.json();
+    eq(res.status, 400, "手动上传接口：缺少更新清单文件返回 400");
+    ok(/同时上传/.test(body.error || ""), "手动上传接口：缺少清单时有明确提示");
+
+    res = await fetch(endpoint, { method: "POST", headers: auth, body: formFor(JSON.stringify(base), gz) });
+    body = await res.json();
+    eq(body.code, "UPDATE_BAD_MANIFEST", "手动上传接口：未签名清单被 updater 验签拒绝");
+    eq(res.status, 502, "手动上传接口：清单验签失败映射为 502");
+
+    res = await fetch(endpoint, { method: "POST", headers: auth, body: formFor("not-json", gz) });
+    body = await res.json();
+    eq(body.code, "UPDATE_BAD_MANIFEST", "手动上传接口：畸形清单 JSON 返回明确错误");
+
+    res = await fetch(endpoint, { method: "POST", headers: auth, body: formFor(JSON.stringify(signed), badArchive) });
+    body = await res.json();
+    eq(body.code, "UPDATE_BAD_PATCH", "手动上传接口：归档哈希不符被拒绝");
+    eq(fs.readFileSync(path.join(hroot, "web", "app.js"), "utf8"), "console.log('http-old');", "手动上传接口：校验失败的请求没有写入文件");
+
+    res = await fetch(endpoint, { method: "POST", headers: auth, body: formFor(JSON.stringify(signed), gz) });
+    body = await res.json();
+    eq(res.status, 202, "手动上传接口：合法清单与归档返回 202");
+    eq(body.started, true, "手动上传接口：返回已启动标记");
+    eq(body.version, "0.20.0", "手动上传接口：返回目标版本");
+    eq(hUpdater.status().pending && hUpdater.status().pending.version, "0.20.0", "手动上传接口：服务端写入后进入待重启确认");
+    eq(fs.readFileSync(path.join(hroot, "web", "app.js"), "utf8"), "console.log('manual-new');", "手动上传接口：multipart 二进制归档被完整还原并应用");
+    eq(fs.readFileSync(path.join(hroot, "server", "vendor", "manual-added.mjs"), "utf8"), added.toString(), "手动上传接口：归档中的新文件成功落盘");
+
+    res = await fetch(endpoint, { method: "POST", headers: auth, body: formFor(JSON.stringify(newerSigned), gz) });
+    body = await res.json();
+    eq(res.status, 409, "手动上传接口：有补丁待重启确认时返回 409");
+    eq(body.code, "UPDATE_PENDING", "手动上传接口：待重启期间拒绝另一份更新包");
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    await fsp.rm(tmp3, { recursive: true, force: true });
+  }
+
+  const webIndex = fs.readFileSync(path.join(HERE, "..", "web", "index.html"), "utf8");
+  const webJs = fs.readFileSync(path.join(HERE, "..", "web", "app.js"), "utf8");
+  const webCss = fs.readFileSync(path.join(HERE, "..", "web", "style.css"), "utf8");
+  ok(webIndex.includes('id="otaManualCard"') && webIndex.includes('id="otaManifestFile"') && webIndex.includes('id="otaArchiveFile"') && webIndex.includes('id="btnOtaUpload"'), "手动更新界面：设置页有清单/补丁包选择、上传按钮与入口卡片");
+  ok(webIndex.includes('id="otaManualDownload"') && webIndex.includes("打开发布页手动下载"), "手动更新界面：提供发布页手动下载链接入口");
+  ok(webJs.includes("request('/api/update/upload', null, { method: 'POST', body: form, timeoutMs: 300000 })"), "手动更新前端：以 multipart FormData 上传（不手写 Content-Type）");
+  ok(webJs.includes("if (manifestFile.size > 2 * 1024 * 1024)") && webJs.includes("if (archiveFile.size > 64 * 1024 * 1024)"), "手动更新前端：上传前检查清单与补丁包大小上限");
+  ok(webJs.includes("dl.href = manualLink") && webJs.includes("dl.removeAttribute('href')"), "手动更新前端：只在有安全发布页链接时展示下载入口");
+  ok(webJs.includes("var manualLocked = busy || !!state.ota.busy || !!st.pending || !!st.restartRequired"), "手动更新前端：忙碌、待重启或等待命中时禁用上传与文件选择");
+  ok(webCss.includes(".ota-manual-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr))"), "手动更新界面：响应式文件选择布局已提供样式");
 }
 
 

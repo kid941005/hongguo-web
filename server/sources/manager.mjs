@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
-import { SourceRuntime, parseMeta, validateMeta } from "./runtime.mjs";
+import { SourceRuntime, parseMeta, validateMeta, readResponseLimited } from "./runtime.mjs";
 import { fail } from "../errors.mjs";
 import { safeFetch, PRIVATE_FETCH_ALLOWED } from "../net.mjs";
 
@@ -41,6 +41,65 @@ function isHttps(url) {
 function safeFileName(id) {
   return String(id).replace(/[^\w.\-]/g, "_");
 }
+function errorText(error) {
+  return String((error && error.message) || error || "未知错误");
+}
+
+function isMissing(error) {
+  return Boolean(error && error.code === "ENOENT");
+}
+
+function uniqueSiblingFile(file, tag) {
+  const stamp = Date.now().toString(36) + "-" + crypto.randomBytes(6).toString("hex");
+  return path.join(path.dirname(file), "." + path.basename(file) + "." + tag + "-" + stamp);
+}
+
+// 独占创建临时文件并落盘，避免覆盖已有文件或只在页缓存里留下半截内容。
+function writeFileDurable(file, content, encoding) {
+  const fd = fs.openSync(file, "wx", 0o600);
+  let closed = false;
+  try {
+    fs.writeFileSync(fd, content, encoding);
+    try { fs.fsyncSync(fd); }
+    catch (error) {
+      if (!["EINVAL", "ENOTSUP", "EPERM", "ENOSYS"].includes(error && error.code)) throw error;
+    }
+    fs.closeSync(fd);
+    closed = true;
+  } finally {
+    if (!closed) { try { fs.closeSync(fd); } catch {} }
+  }
+}
+
+// 优先原子覆盖（rename）；某些文件系统/Windows 在目标存在时 rename 失败，则先把旧文件挪开再换入，
+// 第二步失败时把旧文件挪回原位，绝不先删除旧文件。
+function replaceFileWithFallback(tempFile, targetFile, targetExists) {
+  try {
+    fs.renameSync(tempFile, targetFile);
+    return { mode: "rename", displacedFile: "" };
+  } catch (firstError) {
+    if (!targetExists || !fs.existsSync(targetFile)) throw firstError;
+    const displacedFile = uniqueSiblingFile(targetFile, "displaced");
+    let movedOld = false;
+    try {
+      fs.renameSync(targetFile, displacedFile);
+      movedOld = true;
+      fs.renameSync(tempFile, targetFile);
+      return { mode: "swap", displacedFile };
+    } catch (error) {
+      if (movedOld && !fs.existsSync(targetFile)) {
+        try { fs.renameSync(displacedFile, targetFile); }
+        catch (restoreError) {
+          error.restoreError = restoreError;
+          error.displacedFile = displacedFile;
+        }
+      } else if (movedOld) {
+        error.displacedFile = displacedFile;
+      }
+      throw error;
+    }
+  }
+}
 
 // 源管理：内置源 + data 目录中的用户源 + 更新状态。
 // 内置源随镜像发布、不可被用户源覆盖（install/checkUpdate 均拒绝），因此也不参与自动更新；
@@ -77,15 +136,49 @@ export class SourceManager {
 
   writeState(state) {
     fs.mkdirSync(this.dataDir, { recursive: true });
-    const temporary = this.statePath + ".tmp";
-    fs.writeFileSync(temporary, JSON.stringify(state, null, 2));
+    const temporary = uniqueSiblingFile(this.statePath, "tmp");
+    let failure = null;
     try {
+      writeFileDurable(temporary, JSON.stringify(state, null, 2));
       fs.renameSync(temporary, this.statePath);
-    } catch {
-      try { fs.unlinkSync(this.statePath); } catch {}
-      fs.renameSync(temporary, this.statePath);
+    } catch (error) {
+      failure = error;
+    }
+    if (failure) {
+      let cleanupError = null;
+      try { fs.unlinkSync(temporary); } catch (error) { if (!isMissing(error)) cleanupError = error; }
+      if (cleanupError) failure.cleanupError = cleanupError;
+      throw failure;
     }
     this.state = state;
+  }
+
+  // 失败现场写入 dataDir/source-diagnostics（不在 sources/*.js 扫描范围）。诊断本身写失败也要显式返回，避免吞掉。
+  writeDiagnostic(operation, details) {
+    try {
+      const dir = path.join(this.dataDir, "source-diagnostics");
+      fs.mkdirSync(dir, { recursive: true });
+      const file = path.join(dir, "source-" + String(operation).replace(/[^\w.\-]/g, "_") + "-" + Date.now() + "-" + crypto.randomBytes(6).toString("hex") + ".json");
+      fs.writeFileSync(file, JSON.stringify({ at: new Date().toISOString(), operation, ...details }, null, 2));
+      return { file, error: null };
+    } catch (error) {
+      return { file: "", error: errorText(error) };
+    }
+  }
+
+  diagNote(diag) {
+    if (diag && diag.file) return "；诊断: " + diag.file;
+    return "；诊断写入失败: " + ((diag && diag.error) || "未知错误");
+  }
+
+  cleanupFiles(files) {
+    const errors = [];
+    for (const file of files) {
+      if (!file) continue;
+      try { fs.unlinkSync(file); }
+      catch (error) { if (!isMissing(error)) errors.push({ file, error }); }
+    }
+    return errors;
   }
 
   stateFor(id) {
@@ -251,11 +344,28 @@ export class SourceManager {
     if (response.status === 304) {
       return { notModified: true, etag, finalUrl: response.url || target };
     }
-    if (!response.ok) throw fail("DOWNLOAD", "下载源失败: HTTP " + response.status);
-    const declared = Number(response.headers.get("content-length") || 0);
-    if (declared > MAX_SOURCE_BYTES) throw fail("TOO_BIG", "源文件不能超过 2 MB");
-    const text = await response.text();
-    if (Buffer.byteLength(text, "utf8") > MAX_SOURCE_BYTES) throw fail("TOO_BIG", "源文件不能超过 2 MB");
+    if (!response.ok) {
+      // 非 2xx 不读取正文，直接取消流关闭连接。
+      try {
+        if (response.body && typeof response.body.cancel === "function") await response.body.cancel();
+        else if (typeof response.discard === "function") response.discard();
+      } catch {}
+      throw fail("DOWNLOAD", "下载源失败: HTTP " + response.status);
+    }
+    // 不信任 Content-Length：正文（含 gzip/br/deflate 解压之后）流式累计，超过 2 MB 立即销毁连接并中止。
+    let body;
+    try {
+      body = await readResponseLimited(response, {
+        maxBytes: MAX_SOURCE_BYTES,
+        timeoutMs: DOWNLOAD_TIMEOUT,
+        label: "源文件",
+      });
+    } catch (error) {
+      if (error && error.code === "TOO_BIG") throw fail("TOO_BIG", "源文件不能超过 2 MB");
+      if (error && error.code === "UPSTREAM") throw fail("UPSTREAM", "下载源失败：" + errorText(error));
+      throw fail("DOWNLOAD", "下载源失败：网络错误或超时");
+    }
+    const text = body.toString("utf8");
     return {
       notModified: false,
       text,
@@ -273,13 +383,22 @@ export class SourceManager {
   writeSource(id, code) {
     fs.mkdirSync(this.userDir, { recursive: true });
     const file = path.join(this.userDir, safeFileName(id) + ".js");
-    const temporary = file + ".tmp";
-    fs.writeFileSync(temporary, code);
+    const temporary = uniqueSiblingFile(file, "tmp");
+    let failure = null;
     try {
-      fs.renameSync(temporary, file);
-    } catch {
-      try { fs.unlinkSync(file); } catch {}
-      fs.renameSync(temporary, file);
+      writeFileDurable(temporary, code);
+      replaceFileWithFallback(temporary, file, fs.existsSync(file));
+    } catch (error) {
+      failure = error;
+    }
+    if (failure) {
+      let cleanupError = null;
+      try { fs.unlinkSync(temporary); } catch (error) { if (!isMissing(error)) cleanupError = error; }
+      let message = "写入源文件失败: " + errorText(failure);
+      if (cleanupError) message += "；临时文件清理失败: " + errorText(cleanupError) + "（" + temporary + "）";
+      const wrapped = fail("SOURCE_LOAD", message);
+      wrapped.cleanupError = cleanupError || undefined;
+      throw wrapped;
     }
     return file;
   }
@@ -293,6 +412,187 @@ export class SourceManager {
     }
   }
 
+  // 统一的源落盘流程：临时文件 + 自检 + 旧源备份 + 原子换入 + 状态更新/回滚。
+  // 自检失败时旧文件与旧运行时完全不动；任何阶段失败都显式清理临时文件、保留诊断并在恢复失败时保留备份。
+  async stageAndCommitSource({ id, source, meta, targetFile, previous, hadPrevious, operation, updateState }) {
+    fs.mkdirSync(this.userDir, { recursive: true });
+    const tempFile = uniqueSiblingFile(targetFile, "tmp");
+    try {
+      writeFileDurable(tempFile, source);
+    } catch (error) {
+      let cleanupError = null;
+      try { fs.unlinkSync(tempFile); } catch (e) { if (!isMissing(e)) cleanupError = e; }
+      const diag = this.writeDiagnostic(operation, {
+        stage: "stage", id, targetFile, tempFile, error: errorText(error),
+        cleanupError: cleanupError ? errorText(cleanupError) : null,
+      });
+      let message = "源安装失败：写入临时文件失败: " + errorText(error);
+      if (cleanupError) message += "；临时文件清理失败: " + errorText(cleanupError) + "（临时文件保留在 " + tempFile + "）";
+      message += this.diagNote(diag);
+      const failure = fail("SOURCE_LOAD", message);
+      failure.stage = "stage"; failure.diagnosticFile = diag.file;
+      if (cleanupError) failure.tempFile = tempFile;
+      throw failure;
+    }
+
+    // 自检作用于候选临时文件对应的候选运行时；旧源文件、旧运行时和 registry 均未被触碰。
+    try {
+      await this.selfTest(source, meta, tempFile);
+    } catch (error) {
+      let cleanupError = null;
+      try { fs.unlinkSync(tempFile); } catch (e) { if (!isMissing(e)) cleanupError = e; }
+      const diag = this.writeDiagnostic(operation, {
+        stage: "self-test", id, targetFile, tempFile, error: errorText(error),
+        cleanupError: cleanupError ? errorText(cleanupError) : null,
+      });
+      let message = "源初始化失败: " + errorText(error);
+      if (cleanupError) message += "；临时文件清理失败: " + errorText(cleanupError) + "（临时文件保留在 " + tempFile + "）";
+      message += this.diagNote(diag);
+      const failure = fail("INVALID_SOURCE", message);
+      failure.stage = "self-test"; failure.diagnosticFile = diag.file;
+      if (cleanupError) failure.tempFile = tempFile;
+      throw failure;
+    }
+
+    let backupFile = "";
+    if (hadPrevious) {
+      backupFile = uniqueSiblingFile(targetFile, "backup");
+      try {
+        writeFileDurable(backupFile, previous);
+      } catch (error) {
+        let cleanupError = null;
+        try { fs.unlinkSync(tempFile); } catch (e) { if (!isMissing(e)) cleanupError = e; }
+        let backupCleanup = null;
+        try { if (fs.existsSync(backupFile)) fs.unlinkSync(backupFile); } catch (e) { backupCleanup = e; }
+        const diag = this.writeDiagnostic(operation, {
+          stage: "backup", id, targetFile, tempFile, backupFile, error: errorText(error),
+          cleanupError: cleanupError ? errorText(cleanupError) : null,
+          backupCleanupError: backupCleanup ? errorText(backupCleanup) : null,
+        });
+        let message = "源安装失败：备份旧源失败: " + errorText(error);
+        if (cleanupError) message += "；临时文件清理失败: " + errorText(cleanupError) + "（临时文件保留在 " + tempFile + "）";
+        if (backupCleanup) message += "；不完整备份清理失败: " + errorText(backupCleanup) + "（" + backupFile + "）";
+        message += this.diagNote(diag);
+        const failure = fail("SOURCE_LOAD", message);
+        failure.stage = "backup"; failure.diagnosticFile = diag.file;
+        if (cleanupError) failure.tempFile = tempFile;
+        if (backupCleanup) failure.backupFile = backupFile;
+        throw failure;
+      }
+    }
+
+    let commit = null;
+    let replaceError = null;
+    try {
+      commit = replaceFileWithFallback(tempFile, targetFile, fs.existsSync(targetFile));
+    } catch (error) {
+      replaceError = error;
+    }
+    if (replaceError) {
+      let cleanupError = null;
+      try { fs.unlinkSync(tempFile); } catch (e) { if (!isMissing(e)) cleanupError = e; }
+      const displacedFile = replaceError.displacedFile || "";
+      const restoreError = replaceError.restoreError || null;
+      const diag = this.writeDiagnostic(operation, {
+        stage: "commit", id, targetFile, tempFile, backupFile: backupFile || null,
+        displacedFile: displacedFile || null, error: errorText(replaceError),
+        restoreError: restoreError ? errorText(restoreError) : null,
+        cleanupError: cleanupError ? errorText(cleanupError) : null,
+      });
+      let message = "源安装失败：替换源文件失败: " + errorText(replaceError);
+      if (restoreError) message += "；旧文件回位失败: " + errorText(restoreError) + (displacedFile ? "（旧文件保留在 " + displacedFile + "）" : "");
+      if (cleanupError) message += "；临时文件清理失败: " + errorText(cleanupError) + "（" + tempFile + "）";
+      if (backupFile) message += "；旧源备份保留在 " + backupFile;
+      message += this.diagNote(diag);
+      const failure = fail("SOURCE_LOAD", message);
+      failure.stage = "commit"; failure.diagnosticFile = diag.file;
+      if (backupFile) failure.backupFile = backupFile;
+      if (displacedFile) failure.displacedFile = displacedFile;
+      if (restoreError) failure.restoreError = restoreError;
+      throw failure;
+    }
+
+    let stateError = null;
+    try { await updateState(); } catch (error) { stateError = error; }
+    if (stateError) {
+      let rollbackError = null;
+      let rollbackDisplaced = "";
+      let rollbackCleanupError = null;
+      let restoreTemp = "";
+      if (hadPrevious) {
+        restoreTemp = uniqueSiblingFile(targetFile, "restore");
+        try {
+          writeFileDurable(restoreTemp, previous);
+          const rollback = replaceFileWithFallback(restoreTemp, targetFile, true);
+          rollbackDisplaced = rollback.displacedFile || "";
+          restoreTemp = "";
+        } catch (error) {
+          rollbackError = error;
+          if (error && error.displacedFile) rollbackDisplaced = error.displacedFile;
+          if (restoreTemp && fs.existsSync(restoreTemp)) {
+            try { fs.unlinkSync(restoreTemp); } catch (e) { if (!isMissing(e)) rollbackCleanupError = e; }
+          }
+        }
+      } else {
+        try { fs.unlinkSync(targetFile); } catch (error) { if (!isMissing(error)) rollbackError = error; }
+      }
+
+      if (rollbackError) {
+        // 恢复失败：保留旧源备份、被挪开的文件与失败的新文件，全部写入诊断以便人工恢复。
+        const diag = this.writeDiagnostic(operation, {
+          stage: "rollback", id, targetFile, backupFile: backupFile || null,
+          displacedFiles: [commit.displacedFile, rollbackDisplaced].filter(Boolean),
+          error: errorText(stateError), rollbackError: errorText(rollbackError),
+          cleanupError: rollbackCleanupError ? errorText(rollbackCleanupError) : null,
+          detail: hadPrevious ? "状态更新失败后恢复旧源失败；旧源内容保留在 backupFile" : "状态更新失败后删除新源失败；新源文件仍在 targetFile",
+        });
+        let message = "源安装失败：保存状态失败(" + errorText(stateError) + ")，且" + (hadPrevious ? "恢复旧源" : "回滚删除新源") + "失败: " + errorText(rollbackError);
+        if (rollbackCleanupError) message += "；恢复临时文件清理失败: " + errorText(rollbackCleanupError);
+        if (backupFile) message += "；旧源备份保留在 " + backupFile;
+        message += this.diagNote(diag);
+        const failure = fail("SOURCE_LOAD", message);
+        failure.stage = "rollback"; failure.diagnosticFile = diag.file;
+        if (backupFile) failure.backupFile = backupFile;
+        failure.rollbackError = rollbackError; failure.stateError = stateError;
+        throw failure;
+      }
+
+      const artifacts = [backupFile, commit.displacedFile, rollbackDisplaced].filter(Boolean);
+      const cleanupErrors = this.cleanupFiles(artifacts);
+      const diag = this.writeDiagnostic(operation, {
+        stage: "state", id, targetFile, backupFile: backupFile || null,
+        error: errorText(stateError), rollback: "ok",
+        cleanupErrors: cleanupErrors.map((item) => ({ file: item.file, error: errorText(item.error) })),
+      });
+      let message = "源安装失败：保存状态失败: " + errorText(stateError) + (hadPrevious ? "（已恢复旧源）" : "（已删除新写入的源文件）");
+      if (cleanupErrors.length) {
+        message += "；残留文件清理失败: " + cleanupErrors.map((item) => errorText(item.error) + " (" + item.file + ")").join("; ");
+      }
+      message += this.diagNote(diag);
+      const failure = fail("SOURCE_LOAD", message);
+      failure.stage = "state"; failure.diagnosticFile = diag.file;
+      failure.stateError = stateError;
+      throw failure;
+    }
+
+    const artifacts = [backupFile, commit.displacedFile].filter(Boolean);
+    const cleanupErrors = this.cleanupFiles(artifacts);
+    if (cleanupErrors.length) {
+      const diag = this.writeDiagnostic(operation + "-cleanup", {
+        id, targetFile,
+        cleanupErrors: cleanupErrors.map((item) => ({ file: item.file, error: errorText(item.error) })),
+      });
+      console.error(JSON.stringify({
+        event: "source_cleanup_failed", id, targetFile,
+        files: cleanupErrors.map((item) => ({ file: item.file, error: errorText(item.error) })),
+        diagnostic: diag.file || null, diagnosticError: diag.error || null,
+      }));
+    }
+    this.disposeRuntime(id);
+    this.scan();
+    return this.get(id);
+  }
+
   async install({ code, url }) {
     const source = code || (url ? await this.download(url) : "");
     if (!source) throw fail("BAD_INPUT", "请提供源代码或下载地址");
@@ -301,51 +601,43 @@ export class SourceManager {
     if (problems.length) throw fail("INVALID_SOURCE", problems.join("；"));
     const existing = this.get(meta.id);
     if (existing && existing.builtin) throw fail("PROTECTED", "内置源不能覆盖，请换一个 id");
-    // 覆盖安装前先备份旧源码：新源自检失败时恢复，避免把用户原来的可用源一起弄丢。
+    // 读取旧源码用于备份；读失败（非 ENOENT）时拒绝安装，绝不在无法备份时覆盖旧源。
     let previous = null;
+    let targetFile = path.join(this.userDir, safeFileName(meta.id) + ".js");
     if (existing && !existing.builtin) {
-      try { previous = fs.readFileSync(existing.file, "utf8"); } catch { previous = null; }
-    }
-
-    this.writeSource(meta.id, source);
-    this.disposeRuntime(meta.id);
-    this.scan();
-    const entry = this.get(meta.id);
-    const runtime = this.runtime(meta.id);
-    try {
-      const home = await runtime.call("home", [{}, false], SELF_TEST_TIMEOUT);
-      // 只跑 home 会放过「首页能看、点播就崩」的坏源：对有首页数据的源再冒烟一次 detail。
-      const first = (home && Array.isArray(home.list) ? home.list : [])[0] || (Array.isArray(home) ? home[0] : null);
-      if (first && (first.vod_id || first.id)) {
-        await runtime.call("detail", [String(first.vod_id || first.id)], SELF_TEST_TIMEOUT);
+      targetFile = existing.file;
+      try { previous = fs.readFileSync(existing.file, "utf8"); }
+      catch (error) {
+        if (!isMissing(error)) {
+          const diag = this.writeDiagnostic("install", {
+            stage: "read-previous", id: meta.id, file: existing.file, error: errorText(error),
+          });
+          const failure = fail("SOURCE_LOAD", "读取旧源失败，未执行安装: " + errorText(error) + this.diagNote(diag));
+          failure.stage = "read-previous"; failure.diagnosticFile = diag.file;
+          throw failure;
+        }
       }
-    } catch (error) {
-      // 自检失败必须回滚：否则坏源会留在 data/sources，之后每次启动扫描都会带着它。
-      if (previous !== null) {
-        try { fs.writeFileSync(entry.file, previous); } catch { /* 恢复失败也不能掩盖原始错误 */ }
-      } else {
-        try { fs.unlinkSync(entry.file); } catch { /* 文件可能已被外部删除 */ }
-      }
-      this.disposeRuntime(meta.id);
-      this.scan();
-      throw fail("INVALID_SOURCE", "源初始化失败: " + ((error && error.message) || error));
     }
-
     const updateUrl = String(url || meta.updateUrl || "").trim();
-    if (updateUrl) {
-      const secure = isHttps(updateUrl);
-      this.patchState(meta.id, {
-        url: updateUrl,
-        autoUpdate: secure,
-        contentHash: sha256(source),
-        lastCheckAt: Date.now(),
-        lastVersion: meta.version || "",
-        lastError: secure ? "" : "自动更新需要 HTTPS 源地址",
-      });
-    } else {
-      this.deleteState(meta.id);
-    }
-    return this.get(meta.id) || entry;
+    const entry = await this.stageAndCommitSource({
+      id: meta.id, source, meta, targetFile, previous, hadPrevious: previous !== null, operation: "install",
+      updateState: () => {
+        if (updateUrl) {
+          const secure = isHttps(updateUrl);
+          this.patchState(meta.id, {
+            url: updateUrl,
+            autoUpdate: secure,
+            contentHash: sha256(source),
+            lastCheckAt: Date.now(),
+            lastVersion: meta.version || "",
+            lastError: secure ? "" : "自动更新需要 HTTPS 源地址",
+          });
+        } else {
+          this.deleteState(meta.id);
+        }
+      },
+    });
+    return entry || this.get(meta.id);
   }
 
   async checkUpdate(id, { force = false } = {}) {
@@ -390,29 +682,42 @@ export class SourceManager {
         return { id, status: "not-modified", version: entry.version };
       }
 
-      await this.selfTest(
-        fetched.text,
-        { id: entry.id, name: meta.name || entry.name, version: nextVersion },
-        path.join(this.userDir, safeFileName(entry.id) + ".js"),
-      );
-      this.writeSource(entry.id, fetched.text);
-      this.disposeRuntime(entry.id);
-      this.patchState(entry.id, {
-        url: updateUrl,
-        autoUpdate: saved.autoUpdate !== false,
-        etag: fetched.etag || "",
-        lastModified: fetched.lastModified || "",
-        contentHash: nextHash,
-        lastCheckAt: checkedAt,
-        lastVersion: nextVersion,
-        lastError: "",
+      let previous = null;
+      try { previous = fs.readFileSync(entry.file, "utf8"); }
+      catch (error) {
+        if (!isMissing(error)) {
+          const diag = this.writeDiagnostic("update", { stage: "read-previous", id: entry.id, file: entry.file, error: errorText(error) });
+          const failure = fail("SOURCE_LOAD", "读取旧源失败，未应用更新: " + errorText(error) + this.diagNote(diag));
+          failure.stage = "read-previous"; failure.diagnosticFile = diag.file;
+          throw failure;
+        }
+      }
+      const targetMeta = { id: entry.id, name: meta.name || entry.name, version: nextVersion };
+      await this.stageAndCommitSource({
+        id: entry.id, source: fetched.text, meta: targetMeta, targetFile: entry.file,
+        previous, hadPrevious: previous !== null, operation: "update",
+        updateState: () => {
+          this.patchState(entry.id, {
+            url: updateUrl,
+            autoUpdate: saved.autoUpdate !== false,
+            etag: fetched.etag || "",
+            lastModified: fetched.lastModified || "",
+            contentHash: nextHash,
+            lastCheckAt: checkedAt,
+            lastVersion: nextVersion,
+            lastError: "",
+          });
+        },
       });
-      this.scan();
-      return { id: entry.id, status: "updated", from: localVersion, to: nextVersion, name: meta.name || entry.name };
+      return { id: entry.id, status: "updated", from: localVersion, to: nextVersion, name: targetMeta.name };
     } catch (error) {
       try {
         this.patchState(id, { lastCheckAt: Date.now(), lastError: String((error && error.message) || error) });
-      } catch {}
+      } catch (stateError) {
+        // 记录 lastError 失败不能覆盖原始更新错误，但必须留诊断并显式告警。
+        const diag = this.writeDiagnostic("update-state", { id, error: errorText(stateError) });
+        console.error(JSON.stringify({ event: "source_update_state_failed", id, message: errorText(stateError), diagnostic: diag.file || null, diagnosticError: diag.error || null }));
+      }
       throw error;
     } finally {
       this.updatingIds.delete(id);
@@ -494,10 +799,36 @@ export class SourceManager {
     const entry = this.get(id);
     if (!entry) throw fail("NOT_FOUND", "源不存在");
     if (entry.builtin) throw fail("PROTECTED", "内置源不能删除");
-    try { fs.unlinkSync(entry.file); } catch {}
-    this.disposeRuntime(id);
-    this.deleteState(id);
-    if (this.activeId === id) this.writeActive(BUILTIN_ID);
+    try {
+      fs.unlinkSync(entry.file);
+    } catch (error) {
+      if (!isMissing(error)) {
+        const diag = this.writeDiagnostic("remove", { stage: "unlink", id: entry.id, file: entry.file, error: errorText(error) });
+        const failure = fail("SOURCE_LOAD", "删除源失败: " + errorText(error) + "；源文件与运行时仍保留" + this.diagNote(diag));
+        failure.stage = "unlink"; failure.diagnosticFile = diag.file; failure.file = entry.file;
+        throw failure;
+      }
+    }
+    this.disposeRuntime(entry.id);
+    let stateError = null;
+    try { this.deleteState(entry.id); } catch (error) { stateError = error; }
+    if (stateError) {
+      const diag = this.writeDiagnostic("remove", { stage: "state", id: entry.id, file: entry.file, error: errorText(stateError) });
+      this.scan();
+      const failure = fail("SOURCE_LOAD", "源文件已删除，但清理更新状态失败: " + errorText(stateError) + this.diagNote(diag));
+      failure.stage = "state"; failure.diagnosticFile = diag.file;
+      throw failure;
+    }
+    if (this.activeId === entry.id) {
+      try { this.writeActive(BUILTIN_ID); }
+      catch (error) {
+        const diag = this.writeDiagnostic("remove", { stage: "active", id: entry.id, file: entry.file, error: errorText(error) });
+        this.scan();
+        const failure = fail("SOURCE_LOAD", "源文件已删除，但切换回内置源失败: " + errorText(error) + this.diagNote(diag));
+        failure.stage = "active"; failure.diagnosticFile = diag.file;
+        throw failure;
+      }
+    }
     this.scan();
     return this.list();
   }

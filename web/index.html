@@ -55,6 +55,7 @@
           <button id="btnAccount" class="menuitem" type="button" title="登录（多设备同步）">👤 登录</button>
           <button id="btnRegister" class="menuitem" type="button" title="注册新账号">注册</button>
           <button id="btnLogout" class="menuitem hidden" type="button" title="退出登录">退出</button>
+          <button id="btnDeleteAccount" class="menuitem hidden" type="button" title="删除当前账号与相关数据">删除账号</button>
           <button id="btnAccessToken" class="menuitem hidden" type="button" title="设置站点访问口令">🔑 口令</button>
           <button id="btnSettings" class="menuitem" type="button" title="系统设置：轻量热更新、更新线路与策略">⚙ 系统设置</button>
         </div>
@@ -197,7 +198,7 @@
         <div class="ota-hero-copy">
           <div class="ota-hero-kicker">LIGHTWEIGHT OTA</div>
           <h1>轻量热更新</h1>
-          <p>只替换变化的 web / server 文件，校验通过后平滑重启；失败自动回滚到更新前版本。</p>
+          <p>只替换变化的 web / server 文件，校验通过后平滑重启；只有新版本启动失败时自动回滚到更新前版本。</p>
         </div>
         <span id="otaStatusBadge" class="ota-badge">读取中</span>
       </div>
@@ -233,6 +234,20 @@
         <p class="ota-hint">应用后服务会自动重启，期间播放会短暂中断（通常数秒）。重启并监听成功后约 20 秒记为生效；期间再次重启不会回滚，只有新版本启动失败才会自动还原。</p>
       </section>
 
+      <section id="otaManualCard" class="ota-card ota-card-wide">
+        <div class="ota-card-head"><h2>手动离线更新</h2><span class="ota-mini">无需在线更新源</span></div>
+        <p class="ota-hint">在线更新失败时，可从发布页手动下载 <code>update-manifest.json</code> 和同版本的 <code>.tar.gz</code> 补丁包，一起选择上传。仍需通过发布者签名、SHA-256 与路径白名单校验，写入前会备份旧文件。</p>
+        <div class="ota-manual-grid">
+          <label class="ota-file" for="otaManifestFile"><span>1. 更新清单（update-manifest.json）</span><input id="otaManifestFile" type="file" accept=".json,application/json"></label>
+          <label class="ota-file" for="otaArchiveFile"><span>2. 补丁包（hongguo-web-patch-*.tar.gz）</span><input id="otaArchiveFile" type="file" accept=".tar.gz,.tgz,application/gzip,application/x-gzip"></label>
+        </div>
+        <div class="ota-actions">
+          <a id="otaManualDownload" class="btn ghost hidden" target="_blank" rel="noopener noreferrer">打开发布页手动下载</a>
+          <button id="btnOtaUpload" class="btn" type="button" disabled>上传并校验更新包</button>
+        </div>
+        <p id="otaManualHint" class="ota-hint">请选择同一版本的清单与补丁包。上传成功后服务会自动重启；若新版本启动失败，将自动回滚。</p>
+      </section>
+
       <section class="ota-card">
         <div class="ota-card-head"><h2>更新线路</h2><span class="ota-mini">自动择优</span></div>
         <div class="ota-choice" id="otaLineGroup" role="radiogroup" aria-label="更新线路">
@@ -252,17 +267,23 @@
           <button class="ota-choice-item" type="button" data-mode="off" role="radio" aria-checked="false"><b>关闭</b><span>不自动检查，只保留手动按钮</span></button>
         </div>
         <div class="ota-inline">
-          <label for="otaWindow">闲时时段</label>
-          <span id="otaWindow">03:00 – 06:00</span>
+          <label for="otaWindowStart">闲时时段</label>
+          <span class="ota-time-range">
+            <input id="otaWindowStart" class="ota-number-input" type="number" min="0" max="23" step="1" inputmode="numeric" value="3" aria-label="闲时开始整点（0–23 点）">
+            <span class="ota-unit">点</span>
+            <span class="ota-range-sep">至</span>
+            <input id="otaWindowEnd" class="ota-number-input" type="number" min="0" max="23" step="1" inputmode="numeric" value="6" aria-label="闲时结束整点（0–23 点）">
+            <span class="ota-unit">点</span>
+          </span>
+          <span id="otaWindow" class="ota-window-preview">03:00 – 06:00</span>
           <label for="otaInterval">检查间隔</label>
-          <select id="otaInterval" class="select ota-select">
-            <option value="60">每 1 小时</option>
-            <option value="360">每 6 小时</option>
-            <option value="720">每 12 小时</option>
-            <option value="1440">每 24 小时</option>
-          </select>
+          <span class="ota-interval-range">
+            <input id="otaInterval" class="ota-number-input ota-interval-input" type="number" min="15" max="1440" step="1" inputmode="numeric" value="360" aria-label="检查间隔（分钟，15–1440）">
+            <span class="ota-unit">分钟</span>
+          </span>
         </div>
-        <p class="ota-hint">自动应用前会检查活跃播放流与转码任务；有任务时自动延后，不打断观看。</p>
+        <p id="otaIntervalHint" class="ota-hint">每 6 小时 · 支持 15–1440 分钟的任意整数</p>
+        <p class="ota-hint">闲时时段按整点设置（0–23 点）；开始与结束相同表示全天，结束早于开始表示延续到次日。自动应用前会检查活跃播放流与转码任务；有任务时自动延后，不打断观看。</p>
       </section>
 
       <section class="ota-card ota-card-wide">
@@ -456,6 +477,21 @@
   </div>
 </div>
 
+
+<div id="delAccountModal" class="modal hidden">
+  <div class="modal-box narrow">
+    <h3>删除账号</h3>
+    <p class="hint">将永久删除当前账号 <b id="delAccountName"></b>，并清除服务端的观看历史、收藏、追剧和播放偏好，以及本机观看记录与倍速偏好。此操作不可恢复。</p>
+    <label class="lbl">当前账号密码</label>
+    <input id="delAccountPass" class="input" type="password" maxlength="64" autocomplete="current-password" placeholder="输入当前密码确认" />
+    <div class="modal-actions">
+      <button id="btnDelAccountCancel" class="btn ghost" type="button">取消</button>
+      <button id="btnDelAccountOk" class="btn ghost danger" type="button">确认删除</button>
+    </div>
+    <div id="delAccountMsg" class="impmsg"></div>
+  </div>
+</div>
+
 <div id="gateModal" class="modal hidden">
   <div class="modal-box narrow">
     <h3>需要访问口令</h3>
@@ -542,6 +578,13 @@
   </div>
 </div>
 
+<div id="swUpdateNotice" class="sw-update hidden" role="status" aria-live="polite">
+  <span id="swUpdateText">新版本已准备好，刷新页面后生效；不会打断正在播放的视频。</span>
+  <span class="sw-update-actions">
+    <button id="swUpdateApply" class="btn mini" type="button">立即刷新</button>
+    <button id="swUpdateLater" class="btn mini ghost" type="button">稍后</button>
+  </span>
+</div>
 <div id="toast" class="toast hidden"></div>
 <script src="/vendor/hls.light.min.js"></script>
 <script src="/app.js"></script>

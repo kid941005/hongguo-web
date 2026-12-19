@@ -69,6 +69,8 @@ export function createDownloads({
   token = "",
   concurrency = Number(process.env.DOWNLOAD_CONCURRENCY || 1) || 1,
   log = (line) => console.log(line),
+  // 测试可注入假子进程；缺省走真实 spawn，生产行为不变。
+  spawn: spawnProcess = spawn,
 }) {
   const dataRoot = path.resolve(dataDir);
   // 任务状态固定放 DATA_DIR/downloads，避免改保存目录后历史任务丢失；实际文件放可配置子目录。
@@ -79,17 +81,38 @@ export function createDownloads({
   let subdir = defaultSubdir;
   let rootDir = path.join(dataRoot, subdir);
   const tasks = new Map();
-  const queue = [];
+  let queue = [];
   let running = 0;
   let loaded = false;
+  let loadPromise = null;
   let saveTimer = null;
   let lastSaveAt = 0;
+  let saveSeq = 0;
+  let saveBatch = null;
+  let saveLoopRunning = false;
+  let lastSaveError = "";
+  // 同一部剧的 create / retry 必须原子串行；否则并发请求都会在 await 之后才看到 tasks，
+  // 于是各建一个任务并共用同一目录/临时文件。key 在第一个 await 之前先占位。
+  const seriesLocks = new Map();
+  const reservedDirs = new Set();
+
+  function withSeriesLock(key, fn) {
+    const previous = seriesLocks.get(key) || Promise.resolve();
+    const run = previous.catch(() => {}).then(fn);
+    const tail = run.catch(() => {});
+    seriesLocks.set(key, tail);
+    tail.then(() => {
+      if (seriesLocks.get(key) === tail) seriesLocks.delete(key);
+    });
+    return run;
+  }
 
   function seriesKeyOf(source, seriesId) {
     return String(source) + "|" + String(seriesId);
   }
 
   function dirIsTakenByOther(dir, key) {
+    if (reservedDirs.has(dir)) return true;
     for (const task of tasks.values()) {
       if (task.dir === dir && seriesKeyOf(task.source, task.seriesId || task.id) !== key) return true;
     }
@@ -157,39 +180,134 @@ export function createDownloads({
       throw fail("BAD_INPUT", "目录必须位于数据目录内");
     }
     await fsp.mkdir(target, { recursive: true });
-    await fsp.writeFile(settingsFile, JSON.stringify({ subdir: next }, null, 2));
+    const tmp = settingsFile + "." + process.pid + "." + (++saveSeq) + "." + crypto.randomBytes(4).toString("hex") + ".tmp";
+    try {
+      await fsp.writeFile(tmp, JSON.stringify({ subdir: next }, null, 2));
+      const handle = await fsp.open(tmp, "r+");
+      try {
+        await handle.sync();
+      } finally {
+        await handle.close();
+      }
+      await fsp.rename(tmp, settingsFile);
+    } catch (error) {
+      await fsp.rm(tmp, { force: true }).catch(() => {});
+      reportSaveError("set_settings", error);
+      throw error;
+    }
     subdir = next;
     rootDir = target;
     // 新目录立即生效；已有任务仍指向各自的原目录，避免历史文件“消失”。
     return getSettings();
   }
 
-  async function save() {
+  function reportSaveError(context, error) {
+    const message = String((error && error.message) || error).slice(0, 300);
+    lastSaveError = message;
+    log(JSON.stringify({ event: "downloads_save_failed", context, message }));
+    return error;
+  }
+
+  function snapshotTasks() {
+    return Array.from(tasks.values()).map((task) => {
+      const copy = {};
+      // 下划线字段都是本次运行期的句柄/令牌（_proc/_runToken/_guard/_runDone 等），不落盘。
+      for (const key of Object.keys(task)) if (!key.startsWith("_")) copy[key] = task[key];
+      return copy;
+    });
+  }
+
+  async function writeStateSnapshot() {
+    const data = JSON.stringify({ version: 1, tasks: snapshotTasks() });
+    // 每次写盘独立 tmp，并在 rename 前 fsync；写失败只清理自己的 tmp，不影响旧状态文件。
+    const tmp = stateFile + "." + process.pid + "." + (++saveSeq) + "." + crypto.randomBytes(4).toString("hex") + ".tmp";
+    try {
+      await fsp.writeFile(tmp, data);
+      const handle = await fsp.open(tmp, "r+");
+      try {
+        await handle.sync();
+      } finally {
+        await handle.close();
+      }
+      await fsp.rename(tmp, stateFile);
+    } catch (error) {
+      await fsp.rm(tmp, { force: true }).catch(() => {});
+      throw error;
+    }
+  }
+
+  // 单飞保存：同一时刻只允许一个写盘循环；写盘期间的新请求合并成下一轮快照（dirty 合并），
+  // 每个调用方的 Promise 只在「包含它调用之后状态」的那次写盘成功后 resolve，失败则 reject。
+  function save() {
     if (saveTimer) {
       clearTimeout(saveTimer);
       saveTimer = null;
     }
     lastSaveAt = Date.now();
-    const list = Array.from(tasks.values()).map((task) => {
-      const copy = {};
-      for (const key of Object.keys(task)) if (key !== "_proc") copy[key] = task[key];
-      return copy;
+    return new Promise((resolve, reject) => {
+      if (!saveBatch) saveBatch = { waiters: [] };
+      saveBatch.waiters.push({ resolve, reject });
+      if (!saveLoopRunning) {
+        saveLoopRunning = true;
+        void runSaveLoop();
+      }
     });
-    const tmp = stateFile + "." + process.pid + ".tmp";
-    await fsp.writeFile(tmp, JSON.stringify({ version: 1, tasks: list }));
-    await fsp.rename(tmp, stateFile);
+  }
+
+  async function runSaveLoop() {
+    try {
+      while (saveBatch) {
+        const batch = saveBatch;
+        saveBatch = null;
+        try {
+          await writeStateSnapshot();
+          lastSaveError = "";
+          for (const waiter of batch.waiters) waiter.resolve();
+        } catch (error) {
+          lastSaveError = String((error && error.message) || error).slice(0, 300);
+          for (const waiter of batch.waiters) waiter.reject(error);
+        }
+      }
+    } finally {
+      saveLoopRunning = false;
+      if (saveBatch) {
+        saveLoopRunning = true;
+        void runSaveLoop();
+      }
+    }
+  }
+
+  // API 路径：保存失败必须让调用方（HTTP 层）感知并报错。
+  async function persistApi(context) {
+    try {
+      await save();
+    } catch (error) {
+      reportSaveError(context, error);
+      throw error;
+    }
+  }
+
+  // 后台进度路径：不静默吞错，记录日志并通过 list().saveError 暴露告警。
+  async function persistBackground(context) {
+    try {
+      await save();
+    } catch (error) {
+      reportSaveError(context, error);
+    }
   }
 
   function scheduleSave() {
     if (Date.now() - lastSaveAt > 1000) {
-      save().catch(() => {});
+      void persistBackground("progress");
       return;
     }
     if (saveTimer) return;
     saveTimer = setTimeout(() => {
       saveTimer = null;
-      save().catch(() => {});
+      lastSaveAt = Date.now();
+      void persistBackground("progress");
     }, 1000);
+    if (saveTimer.unref) saveTimer.unref();
   }
 
   // 对外返回的精简结构：前端只拿展示需要的字段与播放地址。
@@ -209,19 +327,24 @@ export function createDownloads({
       dir: task.dir,
       createdAt: task.createdAt,
       updatedAt: task.updatedAt,
-      episodes: task.episodes.map((ep, index) => ({
-        index,
-        name: ep.name,
-        epId: ep.epId,
-        status: ep.status,
-        bytes: Number(ep.bytes) || 0,
-        total: Number(ep.total) || 0,
-        error: ep.error || "",
-        codec: ep.codec || "",
-        quality: ep.quality || "",
-        fallback: ep.fallback || "",
-        file: ep.status === "done" ? "/api/downloads/" + task.id + "/episodes/" + index : "",
-      })),
+      episodes: task.episodes.map((ep, position) => {
+        // 对外链接用稳定的原始集号（episodeEntry.index），不用排序后的数组下标：
+        // 追加分集重排数组后，旧链接仍然指向原来那一集。
+        const epIndex = Number.isInteger(ep.index) ? ep.index : position;
+        return {
+          index: epIndex,
+          name: ep.name,
+          epId: ep.epId,
+          status: ep.status,
+          bytes: Number(ep.bytes) || 0,
+          total: Number(ep.total) || 0,
+          error: ep.error || "",
+          codec: ep.codec || "",
+          quality: ep.quality || "",
+          fallback: ep.fallback || "",
+          file: ep.status === "done" ? "/api/downloads/" + task.id + "/episodes/" + epIndex : "",
+        };
+      }),
       merged: {
         status: task.merged.status,
         bytes: Number(task.merged.bytes) || 0,
@@ -238,6 +361,7 @@ export function createDownloads({
     return {
       dir: rootDir,
       concurrency,
+      saveError: lastSaveError || "",
       tasks: Array.from(tasks.values())
         .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0))
         .map(publicTask),
@@ -258,24 +382,54 @@ export function createDownloads({
     return count;
   }
 
-  async function load() {
-    if (loaded) return;
-    loaded = true;
+  function load() {
+    if (loaded) return Promise.resolve();
+    if (!loadPromise) {
+      loadPromise = doLoad().catch((error) => {
+        loadPromise = null;
+        throw error;
+      });
+    }
+    return loadPromise;
+  }
+
+  async function doLoad() {
     readSettings();
     await ensureRoot();
     let raw = "";
     try {
       raw = await fsp.readFile(stateFile, "utf8");
-    } catch {
-      return;
+    } catch (error) {
+      if (error && error.code === "ENOENT") {
+        loaded = true;
+        return;
+      }
+      // 读失败（权限/IO）不能当作「没有历史」继续：向上报错，下一次调用重试。
+      throw error;
     }
-    let parsed;
+    let parsed = null;
+    let corrupt = "";
     try {
       parsed = JSON.parse(raw);
-    } catch {
+      if (!parsed || typeof parsed !== "object" || !Array.isArray(parsed.tasks)) corrupt = "状态文件结构不合法";
+    } catch (error) {
+      corrupt = "JSON 解析失败：" + String((error && error.message) || error);
+    }
+    if (corrupt) {
+      // 先原样另存 .corrupt 备份再重建空白状态：损坏文件/历史永远不被新快照覆盖。
+      const backup = stateFile + ".corrupt-" + Date.now() + "-" + crypto.randomBytes(2).toString("hex");
+      try {
+        await fsp.writeFile(backup, raw, { flag: "wx" });
+      } catch (error) {
+        reportSaveError("backup_corrupt", error);
+        throw error;
+      }
+      log(JSON.stringify({ event: "downloads_state_corrupt", reason: corrupt.slice(0, 200), backup }));
+      await persistApi("recover_corrupt");
+      loaded = true;
       return;
     }
-    for (const task of (parsed && parsed.tasks) || []) {
+    for (const task of parsed.tasks) {
       if (!task || !task.id || !Array.isArray(task.episodes)) continue;
       if (!/^dl-[a-z0-9]+-[0-9a-f]{6}$/.test(String(task.id))) continue;
       // 进程重启（含 OTA / 容器重建）时不可能还有任务在跑：标成「已中断」，可一键重试。
@@ -292,7 +446,8 @@ export function createDownloads({
       task.canceled = false;
       tasks.set(task.id, task);
     }
-    await save().catch(() => {});
+    await persistApi("load");
+    loaded = true;
   }
 
   function withAuth(url) {
@@ -308,18 +463,104 @@ export function createDownloads({
     });
   }
 
-  function runFfmpeg(task, args, onProgress) {
+  function makeGuard(task, runToken) {
+    let rejectSignal;
+    const signal = new Promise((_resolve, reject) => { rejectSignal = reject; });
+    // 没有 wait 方时也先挂一个处理函数，避免取消时产生未处理拒绝。
+    signal.catch(() => {});
+    const guard = {
+      canceled: false,
+      signal,
+      cancel() {
+        if (guard.canceled) return;
+        guard.canceled = true;
+        rejectSignal(canceledError());
+      },
+      check() {
+        if (task._runToken !== runToken || guard.canceled || task.canceled) throw canceledError();
+      },
+    };
+    return guard;
+  }
+
+  function whileRunning(task, runToken, promise) {
+    const guard = task._guard;
+    if (task._runToken !== runToken || !guard) return Promise.reject(canceledError());
+    if (guard.canceled || task.canceled) return Promise.reject(canceledError());
+    return Promise.race([Promise.resolve(promise), guard.signal]);
+  }
+
+  function trackChild(task, child) {
+    let resolveExit;
+    const exit = new Promise((resolve) => { resolveExit = resolve; });
+    let exited = false;
+    const markExit = () => {
+      if (exited) return;
+      exited = true;
+      if (task._proc === child) {
+        task._proc = null;
+        task._procExit = null;
+      }
+      resolveExit();
+    };
+    if (child && typeof child.once === "function") {
+      child.once("exit", markExit);
+      child.once("close", markExit);
+      child.once("error", markExit);
+    }
+    task._proc = child;
+    task._procExit = exit;
+    return {
+      exit,
+      // 仅在子进程真的结束（exit/close/error）时才清空句柄；release 供已知已结束的路径调用。
+      release: markExit,
+    };
+  }
+
+  // 取消时先终止并等待子进程真正退出，避免旧进程还在写目录时新 run 已启动。
+  async function stopChild(task) {
+    const child = task._proc;
+    const exit = task._procExit;
+    if (!child) return;
+    try { child.kill("SIGTERM"); } catch { /* already gone */ }
+    if (!exit) return;
+    let finished = false;
+    let timer = null;
+    await new Promise((resolve) => {
+      const done = () => {
+        if (finished) return;
+        finished = true;
+        if (timer) clearTimeout(timer);
+        resolve();
+      };
+      exit.then(done);
+      timer = setTimeout(() => {
+        try { child.kill("SIGKILL"); } catch { /* already gone */ }
+        // SIGKILL 后再等进程真实退出；极少数不可杀状态 1s 后兜底。
+        timer = setTimeout(done, 1000);
+        if (timer.unref) timer.unref();
+      }, 2000);
+      if (timer.unref) timer.unref();
+    });
+  }
+
+  function runFfmpeg(task, runToken, args, onProgress) {
     return new Promise((resolve, reject) => {
+      const guard = task._guard;
+      if (task._runToken !== runToken || task.canceled || (guard && guard.canceled)) {
+        reject(canceledError());
+        return;
+      }
       let child;
       try {
-        child = spawn(ffmpeg, ["-hide_banner", "-nostdin", "-y", "-loglevel", "error", "-progress", "pipe:1", ...args], {
+        child = spawnProcess(ffmpeg, ["-hide_banner", "-nostdin", "-y", "-loglevel", "error", "-progress", "pipe:1", ...args], {
           windowsHide: true,
         });
       } catch (error) {
         reject(new Error("无法启动 ffmpeg：" + String((error && error.message) || error)));
         return;
       }
-      task._proc = child;
+      const tracker = trackChild(task, child);
       let stderr = "";
       let stdout = "";
       child.stdout.on("data", (data) => {
@@ -338,13 +579,17 @@ export function createDownloads({
         if (stderr.length > 8000) stderr = stderr.slice(-8000);
       });
       child.on("error", (error) => {
-        task._proc = null;
+        tracker.release();
         if (error && error.code === "ENOENT") reject(new Error("未找到 ffmpeg：第三方源下载与合并需要 ffmpeg（部署镜像已内置）"));
         else reject(new Error("ffmpeg 启动失败：" + String((error && error.message) || error)));
       });
       child.on("close", (code, signal) => {
-        task._proc = null;
-        if (task.canceled) {
+        tracker.release();
+        if (task._runToken !== runToken) {
+          reject(canceledError());
+          return;
+        }
+        if (task.canceled || (guard && guard.canceled)) {
           reject(canceledError());
           return;
         }
@@ -366,15 +611,21 @@ export function createDownloads({
       ? path.join(path.dirname(ffmpeg), process.platform === "win32" ? "ffprobe.exe" : "ffprobe")
       : "ffprobe");
 
-  function runProbe(file) {
+  function runProbe(file, task = null, runToken = null) {
     return new Promise((resolve) => {
+      const guard = task && task._guard;
+      if (task && (task._runToken !== runToken || task.canceled || (guard && guard.canceled))) {
+        resolve(null);
+        return;
+      }
       let child;
       try {
-        child = spawn(ffprobe, ["-v", "error", "-show_entries", "format=duration,size:stream=codec_type,codec_name,width,height", "-of", "json", file], { windowsHide: true });
+        child = spawnProcess(ffprobe, ["-v", "error", "-show_entries", "format=duration,size:stream=codec_type,codec_name,width,height", "-of", "json", file], { windowsHide: true });
       } catch {
         resolve(null);
         return;
       }
+      if (task) trackChild(task, child);
       let out = "";
       let done = false;
       const finish = (value) => {
@@ -406,20 +657,26 @@ export function createDownloads({
     });
   }
 
-  async function probeEpisode(task, episode) {
-    const meta = await runProbe(path.join(task.dir, episode.file));
-    if (!meta) return;
+  async function probeEpisode(task, episode, runToken) {
+    const meta = await whileRunning(task, runToken, runProbe(path.join(task.dir, episode.file), task, runToken));
+    if (task._runToken !== runToken) throw canceledError();
+    task._guard.check();
+    if (!meta) return null;
     episode.meta = meta;
     episode.codec = meta.codec;
     episode.width = meta.width;
     episode.height = meta.height;
     episode.duration = Math.round(meta.duration * 1000) / 1000;
+    return meta;
   }
 
-  async function downloadBuiltin(task, episode) {
+  async function downloadBuiltin(task, episode, runToken) {
+    const guard = task._guard;
+    guard.check();
     const file = episode.file ? path.join(task.dir, episode.file) : "";
     if (!file) throw new Error("分集文件名缺失");
-    const tmp = file + ".part";
+    // 临时分片按 task id + 本次 runToken 隔离，旧进程/并发任务绝不共用同一个 .part。
+    const tmp = file + "." + task.id + "." + runToken + ".part";
     let stream = null;
     let wanted = task.quality || "auto";
     const open = (quality, fresh) =>
@@ -429,38 +686,46 @@ export function createDownloads({
         "取流超时"
       );
     try {
-      stream = await open(wanted, false);
+      stream = await whileRunning(task, runToken, open(wanted, false));
+      guard.check();
     } catch (error) {
-      if (task.canceled) throw canceledError();
+      if ((error && error.canceled) || task.canceled || guard.canceled) throw canceledError();
+      guard.check();
       if (wanted !== "compat") {
         // 指定档位拿不到（该集没这档 / 上游风控）：退到官网明文 360P，至少能下下来。
-        stream = await open("compat", false);
+        stream = await whileRunning(task, runToken, open("compat", false));
+        guard.check();
         episode.fallback = "该集没有「" + wanted + "」档，已下载 360P 兼容版（H.264）";
         wanted = "compat";
       } else {
         // 上游取址偶发空响应：换新签名重试一次（与播放链路的容错一致）。
-        stream = await open("compat", true);
+        stream = await whileRunning(task, runToken, open("compat", true));
+        guard.check();
       }
     }
     // H.266/VVC 直接换兼容档：VVC 下载下来几乎没播放器能放，也没法和 HEVC/H.264 合并。
     if (String(stream.codec || "").toLowerCase() === "vvc" && wanted !== "compat") {
-      stream = await open("compat", false);
+      stream = await whileRunning(task, runToken, open("compat", false));
+      guard.check();
       episode.fallback = "「" + wanted + "」档是 H.266/VVC 编码，已改下 360P 兼容版（H.264）";
       wanted = "compat";
     }
+    guard.check();
     episode.quality = wanted;
     episode.codec = String(stream.codec || "").toLowerCase();
     episode.channel = stream.channel || "";
     const total = Number(stream.total) || 0;
     if (!total) throw new Error("上游没有返回分集长度");
     episode.total = total;
-    const handle = await fsp.open(tmp, "w");
+    let handle = await fsp.open(tmp, "w");
     try {
+      guard.check();
       let offset = 0;
       while (offset < total) {
-        if (task.canceled) throw canceledError();
+        guard.check();
         const end = Math.min(offset + CHUNK - 1, total - 1);
-        const chunk = Buffer.from(await withTimeout(stream.chunk(offset, end), 30000, "分块读取超时"));
+        const chunk = Buffer.from(await whileRunning(task, runToken, withTimeout(stream.chunk(offset, end), 30000, "分块读取超时")));
+        guard.check();
         const want = end - offset + 1;
         if (chunk.length !== want) throw new Error("分块长度不一致（" + chunk.length + "/" + want + "）");
         if (offset === 0) {
@@ -468,27 +733,37 @@ export function createDownloads({
           if (!probe.ok) throw new Error("首块不是 MP4（" + (probe.reason || probe.box || "unknown") + "）");
         }
         await handle.write(chunk, 0, chunk.length, offset);
+        guard.check();
         offset += chunk.length;
         episode.bytes = offset;
         task.updatedAt = Date.now();
         scheduleSave();
       }
+      guard.check();
       await handle.sync();
+      guard.check();
       await handle.close();
+      handle = null;
+      guard.check();
       await fsp.rm(file, { force: true }).catch(() => {});
+      guard.check();
       await fsp.rename(tmp, file);
+      guard.check();
       episode.bytes = total;
       episode.total = total;
-      await probeEpisode(task, episode);
+      await probeEpisode(task, episode, runToken);
     } catch (error) {
-      await handle.close().catch(() => {});
+      if (handle) await handle.close().catch(() => {});
       await fsp.rm(tmp, { force: true }).catch(() => {});
       throw error;
     }
   }
 
-  async function downloadJs(task, episode) {
-    const play = await withTimeout(proxyUrlFor(task, episode), 60000, "解析播放地址超时");
+  async function downloadJs(task, episode, runToken) {
+    const guard = task._guard;
+    guard.check();
+    const play = await whileRunning(task, runToken, withTimeout(proxyUrlFor(task, episode), 60000, "解析播放地址超时"));
+    guard.check();
     const type = String((play && play.type) || "");
     let url = String((play && play.url) || "");
     if (!url) throw new Error("源没有返回播放地址");
@@ -496,34 +771,67 @@ export function createDownloads({
     if (url.startsWith("/")) url = selfBase + url;
     url = withAuth(url);
     const file = path.join(task.dir, episode.file);
-    const tmp = file + ".part.mp4";
-    await fsp.rm(tmp, { force: true }).catch(() => {});
-    await runFfmpeg(task, ["-i", url, "-c", "copy", "-movflags", "+faststart", tmp], (values) => {
-      const size = Number(values.total_size) || 0;
-      if (size > 0) episode.bytes = size;
-      task.updatedAt = Date.now();
-      scheduleSave();
-    });
-    const stat = await fsp.stat(tmp).catch(() => null);
-    if (!stat || !stat.size) {
+    const tmp = file + "." + task.id + "." + runToken + ".part.mp4";
+    try {
       await fsp.rm(tmp, { force: true }).catch(() => {});
-      throw new Error("下载结果为空（源地址可能已失效）");
+      guard.check();
+      await runFfmpeg(task, runToken, ["-i", url, "-c", "copy", "-movflags", "+faststart", tmp], (values) => {
+        const size = Number(values.total_size) || 0;
+        if (size > 0) episode.bytes = size;
+        task.updatedAt = Date.now();
+        scheduleSave();
+      });
+      guard.check();
+      const stat = await fsp.stat(tmp).catch(() => null);
+      guard.check();
+      if (!stat || !stat.size) {
+        await fsp.rm(tmp, { force: true }).catch(() => {});
+        throw new Error("下载结果为空（源地址可能已失效）");
+      }
+      guard.check();
+      await fsp.rm(file, { force: true }).catch(() => {});
+      guard.check();
+      await fsp.rename(tmp, file);
+      guard.check();
+      episode.bytes = stat.size;
+      episode.total = stat.size;
+      await probeEpisode(task, episode, runToken);
+    } catch (error) {
+      await fsp.rm(tmp, { force: true }).catch(() => {});
+      throw error;
     }
-    await fsp.rm(file, { force: true }).catch(() => {});
-    await fsp.rename(tmp, file);
-    episode.bytes = stat.size;
-    episode.total = stat.size;
-    await probeEpisode(task, episode);
   }
 
-  async function merge(task) {
+  async function merge(task, runToken) {
+    const guard = task._guard;
+    guard.check();
     // 合并顺序必须按分集序号，不能按追加顺序（issue #20 引入追加后可能乱序）。
     const done = task.episodes
       .filter((ep) => ep.status === "done" && ep.file)
       .sort((a, b) => a.index - b.index);
     if (done.length < 2) return;
-    // 编码/分辨率不一致绝对不能 concat：ffmpeg 可能返回 0，产出一个只有第一集能播的坏文件。
-    if (done.every((ep) => ep.meta && ep.meta.codec)) {
+    // 临时清单与输出分片按 task id + runToken 隔离，取消/重试不会与旧进程共用文件。
+    const listFile = path.join(task.dir, ".concat-" + task.id + "-" + runToken + ".txt");
+    const out = path.join(task.dir, safeName(task.title, "merged") + ".mp4");
+    const tmp = out + "." + task.id + "." + runToken + ".part.mp4";
+    let renamedOut = false;
+    try {
+      // 合并前强制重新 probe 每一集（不能信任旧 meta）：缺失、探测失败、零时长或编码/分辨率不一致都不得合并。
+      for (const ep of done) {
+        guard.check();
+        const meta = await whileRunning(task, runToken, runProbe(path.join(task.dir, ep.file), task, runToken));
+        guard.check();
+        if (!meta || !meta.codec || !(Number(meta.duration) > 0)) {
+          const why = !meta ? "探测失败或无法解析" : (!meta.codec ? "缺少视频编码信息" : "时长无效（" + meta.duration + "s）");
+          throw new Error("合并前探测未通过：第 " + (ep.index + 1) + " 集" + why + "，未合并（已保留每集文件）");
+        }
+        ep.meta = meta;
+        ep.codec = meta.codec;
+        ep.width = meta.width;
+        ep.height = meta.height;
+        ep.duration = Math.round(meta.duration * 1000) / 1000;
+      }
+      // 编码/分辨率不一致绝对不能 concat：ffmpeg 可能返回 0，产出一个只有第一集能播的坏文件。
       const sigs = new Set(done.map((ep) => ep.meta.codec + "|" + ep.meta.width + "x" + ep.meta.height));
       if (sigs.size > 1) {
         task.merged = {
@@ -533,126 +841,187 @@ export function createDownloads({
           error: "分集编码/分辨率不一致（" + Array.from(sigs).join("、") + "），已保留每集文件、未合并",
         };
         task.updatedAt = Date.now();
-        await save().catch(() => {});
+        await persistBackground("merge_skipped");
         return;
       }
-    }
-    task.status = "merging";
-    task.merged = { status: "running", file: "", bytes: 0, error: "" };
-    task.updatedAt = Date.now();
-    await save().catch(() => {});
-    const listFile = path.join(task.dir, ".concat.txt");
-    const out = path.join(task.dir, safeName(task.title, "merged") + ".mp4");
-    const tmp = out + ".part.mp4";
-    try {
+      guard.check();
+      task.status = "merging";
+      task.merged = { status: "running", file: "", bytes: 0, error: "" };
+      task.updatedAt = Date.now();
+      await persistBackground("merge_start");
+      guard.check();
       const lines = done.map((ep) => {
         const abs = path.join(task.dir, ep.file).replace(/'/g, "'\\''");
         return "file '" + abs + "'";
       });
       await fsp.writeFile(listFile, lines.join("\n") + "\n");
+      guard.check();
       await fsp.rm(tmp, { force: true }).catch(() => {});
-      await runFfmpeg(task, ["-f", "concat", "-safe", "0", "-i", listFile, "-c", "copy", "-movflags", "+faststart", tmp], (values) => {
+      guard.check();
+      await runFfmpeg(task, runToken, ["-f", "concat", "-safe", "0", "-i", listFile, "-c", "copy", "-movflags", "+faststart", tmp], (values) => {
         const size = Number(values.total_size) || 0;
-        if (size > 0) {
+        if (size > 0 && task._runToken === runToken) {
           task.merged.bytes = size;
           task.updatedAt = Date.now();
           scheduleSave();
         }
       });
+      guard.check();
       const stat = await fsp.stat(tmp).catch(() => null);
+      guard.check();
       if (!stat || !stat.size) throw new Error("合并结果为空");
+      guard.check();
       await fsp.rm(out, { force: true }).catch(() => {});
+      guard.check();
       await fsp.rename(tmp, out);
-      // 合并后校验时长：出现过 ffmpeg 退出码 0 但只写进第一集的静默失败，必须以时长兜底。
-      const mergedMeta = await runProbe(out);
+      renamedOut = true;
+      guard.check();
+      // 合并后校验：probe 失败、零时长或明显短于分集合计（ffmpeg 退出码 0 的静默截断）都标失败，绝不 done。
+      const mergedMeta = await whileRunning(task, runToken, runProbe(out, task, runToken));
+      guard.check();
+      if (!mergedMeta || !mergedMeta.codec || !(Number(mergedMeta.duration) > 0)) {
+        throw new Error("合并校验未通过：合并后探测失败或时长为 0（已保留每集文件）");
+      }
       const expected = done.reduce((sum, ep) => sum + (Number(ep.duration) || 0), 0);
-      if (mergedMeta && expected > 0) {
-        const tolerance = Math.max(2, expected * 0.02);
-        if (mergedMeta.duration < expected - tolerance) {
-          await fsp.rm(out, { force: true }).catch(() => {});
-          throw new Error(
-            "合并校验未通过：合并后 " + mergedMeta.duration.toFixed(1) + "s，分集合计约 " + expected.toFixed(1) + "s（已保留每集文件）"
-          );
-        }
+      if (!(expected > 0)) throw new Error("合并校验未通过：分集总时长无效（已保留每集文件）");
+      const tolerance = Math.max(2, expected * 0.02);
+      if (mergedMeta.duration < expected - tolerance) {
+        throw new Error(
+          "合并校验未通过：合并后 " + mergedMeta.duration.toFixed(1) + "s，分集合计约 " + expected.toFixed(1) + "s（已保留每集文件）"
+        );
       }
       task.merged = {
         status: "done",
         file: path.basename(out),
         bytes: stat.size,
         error: "",
-        codec: mergedMeta ? mergedMeta.codec : "",
-        duration: mergedMeta ? Math.round(mergedMeta.duration * 1000) / 1000 : 0,
+        codec: mergedMeta.codec,
+        duration: Math.round(mergedMeta.duration * 1000) / 1000,
       };
+      task.updatedAt = Date.now();
     } catch (error) {
+      const canceled = !!(error && error.canceled) || guard.canceled || task.canceled || task._runToken !== runToken;
       await fsp.rm(tmp, { force: true }).catch(() => {});
-      if (error && error.canceled) {
-        task.merged = { status: "canceled", file: "", bytes: 0, error: "已取消" };
+      if (renamedOut && task._runToken === runToken) await fsp.rm(out, { force: true }).catch(() => {});
+      if (task._runToken === runToken) {
+        if (canceled) {
+          task.merged = { status: "canceled", file: "", bytes: 0, error: "已取消" };
+          task.updatedAt = Date.now();
+          throw (error && error.canceled) ? error : canceledError();
+        }
+        task.merged = { status: "failed", file: "", bytes: 0, error: String((error && error.message) || error).slice(0, 300) };
+        task.updatedAt = Date.now();
+      } else if (error && error.canceled) {
         throw error;
       }
-      task.merged = { status: "failed", file: "", bytes: 0, error: String((error && error.message) || error).slice(0, 300) };
     } finally {
       await fsp.rm(listFile, { force: true }).catch(() => {});
     }
   }
 
-  async function runTask(task) {
+  function runTask(task) {
+    // 只有仍排队且未取消的任务才真正开始；pump 的微任务与同步 cancel 之间有竞态。
+    if (task.status !== "queued") return Promise.resolve();
+    const runToken = crypto.randomBytes(6).toString("hex");
+    const guard = makeGuard(task, runToken);
+    let resolveRunDone;
+    const runDone = new Promise((resolve) => { resolveRunDone = resolve; });
+    task._runToken = runToken;
+    task._guard = guard;
+    task._runDone = runDone;
+    task.canceled = false;
     task.status = "running";
     task.updatedAt = Date.now();
-    await save().catch(() => {});
-    try {
-      // 用「取下一个 pending」而不是 for..of：追加分集时数组会变长并重排，迭代器会漏项。
-      for (;;) {
-        if (task.canceled) throw canceledError();
-        const episode = task.episodes.find((item) => item.status === "pending");
-        if (!episode) break;
-        episode.status = "running";
-        episode.error = "";
-        task.updatedAt = Date.now();
-        scheduleSave();
-        try {
-          if (task.builtin) await downloadBuiltin(task, episode);
-          else await downloadJs(task, episode);
-          episode.status = "done";
+    return (async () => {
+      try {
+        await persistBackground("run_start");
+        // 用「取下一个 pending」而不是 for..of：追加分集时数组会变长并重排，迭代器会漏项。
+        for (;;) {
+          guard.check();
+          const episode = task.episodes.find((item) => item.status === "pending");
+          if (!episode) break;
+          episode.status = "running";
           episode.error = "";
-        } catch (error) {
-          if (error && error.canceled) {
-            episode.status = "pending";
+          task.updatedAt = Date.now();
+          scheduleSave();
+          try {
+            if (task.builtin) await downloadBuiltin(task, episode, runToken);
+            else await downloadJs(task, episode, runToken);
+            guard.check();
+            episode.status = "done";
             episode.error = "";
-            throw error;
+          } catch (error) {
+            const canceled = !!(error && error.canceled) || task._runToken !== runToken || guard.canceled || task.canceled;
+            if (canceled) {
+              if (task._runToken === runToken) {
+                episode.status = "pending";
+                episode.bytes = 0;
+                episode.error = "";
+              }
+              throw (error && error.canceled) ? error : canceledError();
+            }
+            guard.check();
+            episode.status = "failed";
+            episode.bytes = 0;
+            episode.error = String((error && error.message) || error).slice(0, 300);
+            log(JSON.stringify({ event: "download_episode_failed", taskId: task.id, index: episode.index, message: episode.error }));
           }
-          episode.status = "failed";
-          episode.bytes = 0;
-          episode.error = String((error && error.message) || error).slice(0, 300);
-          log(JSON.stringify({ event: "download_episode_failed", taskId: task.id, index: episode.index, message: episode.error }));
+          guard.check();
+          task.updatedAt = Date.now();
+          await persistBackground("episode");
+        }
+        guard.check();
+        const doneCount = task.episodes.filter((ep) => ep.status === "done").length;
+        if (task.merge && doneCount >= 2) await merge(task, runToken);
+        guard.check();
+        const stat = statusOfTask(task);
+        task.status = stat.done > 0 ? "done" : "failed";
+        if (stat.done === 0) task.error = "全部分集下载失败";
+        else if (stat.failed > 0) task.error = stat.failed + " 集下载失败（可重试）";
+        else task.error = "";
+        if (task.merged && task.merged.status === "failed") {
+          task.error = (task.error ? task.error + "；" : "") + "合并失败：" + task.merged.error;
         }
         task.updatedAt = Date.now();
-        await save().catch(() => {});
+      } catch (error) {
+        const canceled = !!(error && error.canceled) || guard.canceled || task.canceled;
+        if (canceled) {
+          guard.cancel();
+          // 无论是否已收到 close，都先终止并等待子进程真正退出，避免旧进程留在后台写文件。
+          // 只有当前 run 才能动 task._proc，旧 run 的 catch 绝不能误杀新 run 的子进程。
+          if (task._runToken === runToken) await stopChild(task);
+          if (task._runToken === runToken) {
+            task.status = "canceled";
+            task.error = "已取消";
+            for (const ep of task.episodes) {
+              if (ep.status === "running") {
+                ep.status = "pending";
+                ep.bytes = 0;
+                ep.error = "";
+              }
+            }
+            task.updatedAt = Date.now();
+          }
+        } else if (task._runToken === runToken) {
+          task.status = "failed";
+          task.error = String((error && error.message) || error).slice(0, 300);
+          task.updatedAt = Date.now();
+        }
+      } finally {
+        if (task._runToken === runToken) {
+          // 只清理本次 run 的句柄；取消后立即 retry 的新 token/guard/runDone 绝不会被旧 finally 误清。
+          task._proc = null;
+          task._procExit = null;
+          task.canceled = false;
+          task._runToken = null;
+          task._guard = null;
+          task.updatedAt = Date.now();
+          await persistBackground("run_finish");
+        }
+        if (task._runDone === runDone) task._runDone = null;
+        resolveRunDone();
       }
-      const doneCount = task.episodes.filter((ep) => ep.status === "done").length;
-      if (task.canceled) throw canceledError();
-      if (task.merge && doneCount >= 2) await merge(task);
-      const stat = statusOfTask(task);
-      task.status = stat.done > 0 ? "done" : "failed";
-      if (stat.done === 0) task.error = "全部分集下载失败";
-      else if (stat.failed > 0) task.error = stat.failed + " 集下载失败（可重试）";
-      if (task.merged && task.merged.status === "failed") {
-        task.error = (task.error ? task.error + "；" : "") + "合并失败：" + task.merged.error;
-      }
-    } catch (error) {
-      if (error && error.canceled) {
-        task.status = "canceled";
-        task.error = "已取消";
-        for (const ep of task.episodes) if (ep.status === "running") ep.status = "pending";
-      } else {
-        task.status = "failed";
-        task.error = String((error && error.message) || error).slice(0, 300);
-      }
-    } finally {
-      task._proc = null;
-      task.canceled = false;
-      task.updatedAt = Date.now();
-      await save().catch(() => {});
-    }
+    })();
   }
 
   function pump() {
@@ -674,9 +1043,15 @@ export function createDownloads({
   }
 
   async function create(body) {
-    await load();
     const source = String((body && body.source) || "").trim();
     const seriesId = String((body && (body.id || body.seriesId)) || "").trim();
+    // 在第一个 await 之前同步占下 series key 的锁：并发 create 只能串行进入。
+    const key = seriesKeyOf(source, seriesId);
+    return withSeriesLock(key, () => createLocked(body, source, seriesId, key));
+  }
+
+  async function createLocked(body, source, seriesId, key) {
+    await load();
     if (!seriesId) throw fail("BAD_INPUT", "缺少剧 id");
     const detail = await catalog.detail(source, seriesId);
     if (!detail.episodes || !detail.episodes.length) throw fail("NOT_FOUND", "这部剧没有可下载的分集");
@@ -701,7 +1076,6 @@ export function createDownloads({
     } else {
       indexes = detail.episodes.map((_, index) => index);
     }
-    const key = seriesKeyOf(source, seriesId);
     let active = null;
     for (const task of tasks.values()) {
       if (seriesKeyOf(task.source, task.seriesId || task.id) !== key) continue;
@@ -716,11 +1090,19 @@ export function createDownloads({
       const have = new Set(active.episodes.map((ep) => ep.index));
       const added = indexes.filter((index) => !have.has(index));
       if (!added.length) return publicTask(active);
+      const snapshot = { episodes: active.episodes.slice(), mode: active.mode, updatedAt: active.updatedAt };
       for (const index of added) active.episodes.push(episodeEntry(detail, index));
       active.episodes.sort((a, b) => a.index - b.index);
       active.mode = active.episodes.length >= detail.episodes.length ? "all" : "episodes";
       active.updatedAt = Date.now();
-      await save().catch(() => {});
+      try {
+        await persistApi("append");
+      } catch (error) {
+        active.episodes = snapshot.episodes;
+        active.mode = snapshot.mode;
+        active.updatedAt = snapshot.updatedAt;
+        throw error;
+      }
       log(JSON.stringify({ event: "download_append", taskId: active.id, episodes: added.length, title: active.title }));
       return publicTask(active);
     }
@@ -728,93 +1110,176 @@ export function createDownloads({
     const now = Date.now();
     const id = "dl-" + now.toString(36) + "-" + crypto.randomBytes(3).toString("hex");
     const dir = dirForSeries(detail.source || source, seriesId, detail.title, id);
-    await fsp.mkdir(dir, { recursive: true });
-    const line = (detail.lines || [])[0] || {};
-    const task = {
-      id,
-      source: detail.source || source,
-      seriesId,
-      title: String(detail.title || seriesId),
-      cover: detail.cover || "",
-      finished: !!detail.finished,
-      builtin,
-      quality,
-      merge: merged && indexes.length >= 2,
-      lineFlag: line.flag || "flag",
-      mode: indexes.length === detail.episodes.length ? "all" : "episodes",
-      status: "queued",
-      error: "",
-      dir,
-      episodes: indexes.map((index) => episodeEntry(detail, index)),
-      merged: { status: "none", file: "", bytes: 0, error: "" },
-      createdAt: now,
-      updatedAt: now,
-      canceled: false,
-      _proc: null,
-    };
-    tasks.set(task.id, task);
-    await save().catch(() => {});
-    queue.push(task);
-    pump();
-    log(JSON.stringify({ event: "download_created", taskId: task.id, title: task.title, episodes: task.episodes.length, merge: task.merge, quality }));
-    return publicTask(task);
+    reservedDirs.add(dir);
+    try {
+      await fsp.mkdir(dir, { recursive: true });
+      const line = (detail.lines || [])[0] || {};
+      const task = {
+        id,
+        source: detail.source || source,
+        seriesId,
+        title: String(detail.title || seriesId),
+        cover: detail.cover || "",
+        finished: !!detail.finished,
+        builtin,
+        quality,
+        merge: merged && indexes.length >= 2,
+        lineFlag: line.flag || "flag",
+        mode: indexes.length === detail.episodes.length ? "all" : "episodes",
+        status: "queued",
+        error: "",
+        dir,
+        episodes: indexes.map((index) => episodeEntry(detail, index)),
+        merged: { status: "none", file: "", bytes: 0, error: "" },
+        createdAt: now,
+        updatedAt: now,
+        canceled: false,
+        _proc: null,
+      };
+      tasks.set(task.id, task);
+      try {
+        await persistApi("create");
+      } catch (error) {
+        tasks.delete(task.id);
+        await fsp.rmdir(dir).catch(() => {});
+        throw error;
+      }
+      queue.push(task);
+      pump();
+      log(JSON.stringify({ event: "download_created", taskId: task.id, title: task.title, episodes: task.episodes.length, merge: task.merge, quality }));
+      return publicTask(task);
+    } finally {
+      reservedDirs.delete(dir);
+    }
   }
 
   async function cancel(id) {
-    const task = get(id);
-    if (task.status === "done" || task.status === "failed" || task.status === "canceled" || task.status === "interrupted") {
-      return publicTask(task);
+    const initial = get(id);
+    if (initial.status === "done" || initial.status === "failed" || initial.status === "canceled" || initial.status === "interrupted") {
+      return publicTask(initial);
     }
-    task.canceled = true;
-    if (task._proc) {
-      try { task._proc.kill("SIGTERM"); } catch { /* already gone */ }
-    }
-    if (task.status === "queued") {
-      task.status = "canceled";
-      task.error = "已取消";
-      task.canceled = false;
-      await save().catch(() => {});
-    } else {
+    const key = seriesKeyOf(initial.source, initial.seriesId || initial.id);
+    return withSeriesLock(key, async () => {
+      const task = get(id);
+      if (task.status === "done" || task.status === "failed" || task.status === "canceled" || task.status === "interrupted") {
+        return publicTask(task);
+      }
+      task.canceled = true;
       task.updatedAt = Date.now();
-      await save().catch(() => {});
-    }
-    return publicTask(task);
+      const token = task._runToken;
+      const guard = task._guard;
+      const runDone = task._runDone;
+      if (guard) guard.cancel();
+      if (token) {
+        await stopChild(task);
+        if (runDone) await runDone;
+        task.updatedAt = Date.now();
+        await persistApi("cancel");
+      } else if (task.status === "queued") {
+        const snapshot = { status: task.status, error: task.error, canceled: task.canceled, updatedAt: task.updatedAt };
+        task.status = "canceled";
+        task.error = "已取消";
+        task.canceled = false;
+        task.updatedAt = Date.now();
+        try {
+          await persistApi("cancel_queued");
+        } catch (error) {
+          task.status = snapshot.status;
+          task.error = snapshot.error;
+          task.canceled = snapshot.canceled;
+          task.updatedAt = snapshot.updatedAt;
+          throw error;
+        }
+      } else {
+        await persistApi("cancel");
+      }
+      return publicTask(task);
+    });
   }
 
   async function retry(id) {
-    const task = get(id);
-    if (task.status === "running" || task.status === "merging" || task.status === "queued") {
-      throw fail("BUSY", "任务正在进行中的应用中");
-    }
-    task.canceled = false;
-    task.error = "";
-    task.status = "queued";
-    task.merged = { status: "none", file: "", bytes: 0, error: "" };
-    for (const ep of task.episodes) {
-      if (ep.status !== "done") {
-        ep.status = "pending";
-        ep.bytes = 0;
-        ep.error = "";
+    await load();
+    const initial = get(id);
+    const key = seriesKeyOf(initial.source, initial.seriesId || initial.id);
+    return withSeriesLock(key, async () => {
+      const task = get(id);
+      if (task.status === "running" || task.status === "merging" || task.status === "queued") {
+        throw fail("BUSY", "任务正在进行中的应用中");
       }
-    }
-    task.updatedAt = Date.now();
-    await save().catch(() => {});
-    queue.push(task);
-    pump();
-    return publicTask(task);
+      if (task.status !== "failed" && task.status !== "canceled" && task.status !== "interrupted") {
+        throw fail("BAD_INPUT", "只有失败、已取消或已中断的任务可以重试");
+      }
+      // 同剧已有别的活跃任务时不能并行重试，否则会争用同一目录/输出。
+      for (const other of tasks.values()) {
+        if (other === task) continue;
+        if (seriesKeyOf(other.source, other.seriesId || other.id) !== key) continue;
+        if (other.status === "queued" || other.status === "running" || other.status === "merging") {
+          throw fail("BUSY", "这部剧已有任务正在进行中");
+        }
+      }
+      const snapshot = {
+        status: task.status,
+        error: task.error,
+        merged: task.merged,
+        episodes: task.episodes.map((ep) => Object.assign({}, ep)),
+        updatedAt: task.updatedAt,
+        canceled: task.canceled,
+      };
+      task.canceled = false;
+      task.error = "";
+      task.status = "queued";
+      task.merged = { status: "none", file: "", bytes: 0, error: "" };
+      for (const ep of task.episodes) {
+        if (ep.status !== "done") {
+          ep.status = "pending";
+          ep.bytes = 0;
+          ep.error = "";
+        }
+      }
+      task.updatedAt = Date.now();
+      try {
+        await persistApi("retry");
+      } catch (error) {
+        task.status = snapshot.status;
+        task.error = snapshot.error;
+        task.merged = snapshot.merged;
+        task.episodes = snapshot.episodes;
+        task.updatedAt = snapshot.updatedAt;
+        task.canceled = snapshot.canceled;
+        throw error;
+      }
+      queue.push(task);
+      pump();
+      return publicTask(task);
+    });
   }
 
   async function remove(id) {
-    const task = get(id);
-    if (task.status === "running" || task.status === "merging" || task.status === "queued") {
-      throw fail("BUSY", "请先取消任务再删除");
-    }
-    tasks.delete(task.id);
-    // 一剧一目录后，还有别的任务指向同一目录时不能删，否则会把它们已下载的文件一起删掉。
-    const shared = Array.from(tasks.values()).some((item) => item.dir === task.dir);
-    if (!shared) await fsp.rm(task.dir, { recursive: true, force: true }).catch(() => {});
-    await save().catch(() => {});
-    return { ok: true, id: task.id };
+    const initial = get(id);
+    const key = seriesKeyOf(initial.source, initial.seriesId || initial.id);
+    return withSeriesLock(key, async () => {
+      const task = get(id);
+      if (task.status === "running" || task.status === "merging" || task.status === "queued") {
+        throw fail("BUSY", "请先取消任务再删除");
+      }
+      tasks.delete(task.id);
+      try {
+        await persistApi("remove");
+      } catch (error) {
+        tasks.set(task.id, task);
+        throw error;
+      }
+      // 一剧一目录后，还有别的任务指向同一目录时不能删，否则会把它们已下载的文件一起删掉。
+      const shared = Array.from(tasks.values()).some((item) => item.dir === task.dir);
+      if (!shared) {
+        try {
+          await fsp.rm(task.dir, { recursive: true, force: true });
+        } catch (error) {
+          log(JSON.stringify({ event: "download_remove_dir_failed", taskId: task.id, message: String((error && error.message) || error).slice(0, 200) }));
+        }
+      }
+      return { ok: true, id: task.id };
+    });
   }
 
   function fileOf(task, index) {
@@ -822,7 +1287,14 @@ export function createDownloads({
       if (!task.merged || task.merged.status !== "done" || !task.merged.file) throw fail("NOT_FOUND", "合并文件尚未生成");
       return path.join(task.dir, task.merged.file);
     }
-    const ep = task.episodes[Number(index)];
+    const wanted = Number(index);
+    if (!Number.isInteger(wanted) || wanted < 0) throw fail("NOT_FOUND", "分集文件尚未生成");
+    // 优先按稳定原始集号（ep.index）寻址；仅当旧数据缺 index 时才回退数组下标。
+    let ep = task.episodes.find((item) => item.index === wanted);
+    if (!ep) {
+      const legacy = task.episodes[wanted];
+      if (legacy && !Number.isInteger(legacy.index)) ep = legacy;
+    }
     if (!ep || ep.status !== "done" || !ep.file) throw fail("NOT_FOUND", "分集文件尚未生成");
     return path.join(task.dir, ep.file);
   }
