@@ -11,6 +11,7 @@
 import crypto from "node:crypto";
 import axios from "axios";
 import fs from "node:fs";
+import { spawnSync } from "node:child_process";
 import fsp from "node:fs/promises";
 import os from "node:os";
 import zlib from "node:zlib";
@@ -19,9 +20,11 @@ import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import { execFileSync } from "node:child_process";
 
-import { provider, vendor, assertCencSupported } from "./provider.mjs";
+import { provider, vendor, assertCencSupported, buildEpisodes, toEpisodeList } from "./provider.mjs";
 import { createCardMetaStore, mergeCardMetadata, normalizeCoverUrl } from "./card-meta.mjs";
 import { sdkScriptCandidates } from "./sdk-playback.mjs";
+import { isEpisodeId, isTokenEpisodeId, EPISODE_ID_SOURCE } from "./util.mjs";
+import { isTransientUpstreamError, tiersOfModel } from "./official.mjs";
 import { splitPlayUrl, classifyUrl } from "./catalog.mjs";
 import { probeMp4Head } from "./mp4.mjs";
 import {
@@ -112,6 +115,7 @@ const EXPECTED_EXPORTS = [
   "itemToCard",
   "appSearchPage",
   "appSeriesSeasons",
+  "appSeriesEpisodes",
   "appSeriesDetail",
   "appSeriesDirectory",
   "APP_DEVICE",
@@ -128,6 +132,7 @@ const EXPECTED_EXPORTS = [
   "pageCache",
   "appSearchCache",
   "rankPageRich",
+  "rankPayload",
   "rule",
   "CATEGORIES",
   "CATEGORY_CONFIG",
@@ -145,6 +150,73 @@ eq(typeof vendor.remoteRange, "function", "remoteRange 是函数");
 eq(typeof vendor.prepareHeader, "function", "prepareHeader 是函数");
 eq(typeof vendor.registerPlaybackDevice, "function", "registerPlaybackDevice 是函数");
 ok(Array.isArray(vendor.CATEGORIES) && vendor.CATEGORIES.length > 0, "CATEGORIES 是非空数组");
+
+// ------------------------------------------------- 分集 id 兼容上游两种形态
+
+section("分集 id 兼容上游两种形态");
+
+// 2026-11 上游把分集 id 从纯数字换成了 v<版本>_<base64url> 的 vid token
+// （实测 v1_OrVn8y1MeMEceiaS9W_vEwgRLqA）。两种都要放行，
+// 否则所有剧目的详情都抛「分集数据异常」，播放通道整体不可用。
+eq(buildEpisodes(["7710503618658454553"]).length, 1, "纯数字分集 id（历史形态）仍被接受");
+eq(
+  buildEpisodes(["v1_OrVn8y1MeMEceiaS9W_vEwgRLqA"]).length,
+  1,
+  "v1_ token 分集 id（当前上游形态）被接受"
+);
+eq(
+  buildEpisodes(["v1_OrVn8y1MeMEceiaS9W_vEwgRLqA", "v2_pJI0GeMn7pTPZTxhN0yZHzstMLU"]).length,
+  2,
+  "多集 token 全部保留"
+);
+eq(buildEpisodes(["v1_a_b"])[0].id, "v1_a_b", "token 内的下划线不被截断");
+throwsWith(() => buildEpisodes(["v1_a", "v1_a"]), /分集数据异常/, "重复 id 被拒绝");
+throwsWith(() => buildEpisodes([""]), /分集数据异常/, "空 id 被拒绝");
+throwsWith(() => buildEpisodes(["../etc/passwd"]), /分集数据异常/, "路径穿越形态的 id 被拒绝");
+throwsWith(() => buildEpisodes(["a|b"]), /分集数据异常/, "含 | 的 id 被拒绝（播放缓存键会撞）");
+throwsWith(() => buildEpisodes(["v1_a", "v1_a"]), /分集数据异常/, "重复 id 抛的是分集数据异常");
+
+// 分集 id 校验器（util.mjs）：catalog/stream/hls-tc/http 共用同一份口径
+ok(isEpisodeId("7710503618658454553"), "校验器放行纯数字分集 id");
+ok(isEpisodeId("v1_OrVn8y1MeMEceiaS9W_vEwgRLqA"), "校验器放行 v1_ token 分集 id");
+ok(!isEpisodeId(""), "校验器拒绝空 id");
+ok(!isEpisodeId("../etc/passwd"), "校验器拒绝路径穿越形态");
+ok(!isEpisodeId("a|b"), "校验器拒绝含 | 的 id");
+ok(!isEpisodeId("v1_a b"), "校验器拒绝含空格的 id");
+ok(!isEpisodeId(null) && !isEpisodeId(undefined), "校验器拒绝 null/undefined");
+eq(
+  new RegExp("^/api/stream/(" + EPISODE_ID_SOURCE + ")$").test("/api/stream/v1_OrVn8y1MeMEceiaS9W_vEwgRLqA"),
+  true,
+  "播放路由能匹配 token 形态的分集 id"
+);
+
+// 官网 token 形态判定：官网 web 通道（fallback-play-info）只认这种 id，
+// 官方 App 通道给的数字 vid 打过去必然 public_fallback_unavailable。
+ok(isTokenEpisodeId("v1_OrVn8y1MeMEceiaS9W_vEwgRLqA"), "token 形态判定放行 v1_ id");
+ok(!isTokenEpisodeId("7709153182684826686"), "token 形态判定拒绝纯数字 vid");
+ok(!isTokenEpisodeId(""), "token 形态判定拒绝空值");
+
+// 上游瞬态失败判定：风控/会话限流这类失败要重试，且失败缓存要短；
+// 确定性失败（集不存在、参数错误）重试无意义，仍按长缓存处理。
+ok(
+  isTransientUpstreamError(new Error("SDK 取址失败: SdkSessionError: sdk-response-empty")),
+  "SDK 会话空正文判为瞬态"
+);
+ok(
+  isTransientUpstreamError(new Error("SDK 取址失败: ValueError: sdk-exchange-refused:-11")),
+  "SDK 会话被拒（-11）判为瞬态"
+);
+ok(
+  isTransientUpstreamError(new Error("video_tab(v5) 空响应（上游限流）")),
+  "旧链空响应判为瞬态"
+);
+ok(!isTransientUpstreamError(new Error("model 返回错误码 101000")), "确定性错误码不判为瞬态");
+ok(!isTransientUpstreamError(new Error("剧集不存在或已下架")), "下架结论不判为瞬态");
+eq(
+  new RegExp("^/api/stream/(" + EPISODE_ID_SOURCE + ")$").test("/api/stream/v1_a/b"),
+  false,
+  "播放路由不会匹配多段路径"
+);
 
 // ------------------------------------------------------------ 官方季表（多季）
 
@@ -173,6 +245,126 @@ ok(
   "provider.seriesSeasons 非法 id 归一成 BAD_INPUT",
   seriesProviderErr && seriesProviderErr.code
 );
+
+// ------------------------------------------------- 官方 App 全量分集（video_tab）
+
+section("官方 App 全量分集（appSeriesEpisodes）");
+
+// 官网 SSR 只给 accessible_episode_cnt 集（实测 3 集）且分集 id 是 v1_ token，
+// 官方播放接口只认数字 vid；全量 150 集只能走 App 的
+// GET /reading/bookapi/video_tab/multi_video_detail/v?video_series_id=..&vs_id_type=1。
+ok(typeof vendor.appSeriesEpisodes === "function", "本地补丁已暴露 appSeriesEpisodes");
+let episodePatchErr = null;
+try {
+  await vendor.appSeriesEpisodes("abc");
+} catch (error) {
+  episodePatchErr = error;
+}
+ok(
+  !!episodePatchErr && /INVALID_SERIES_ID/.test(String(episodePatchErr.message)),
+  "补丁拒绝非法剧 id（不联网）",
+  episodePatchErr && String(episodePatchErr.message)
+);
+let episodeProviderErr = null;
+try {
+  await provider.seriesEpisodes("abc");
+} catch (error) {
+  episodeProviderErr = error;
+}
+ok(
+  !!episodeProviderErr && episodeProviderErr.code === "BAD_INPUT",
+  "provider.seriesEpisodes 非法 id 归一成 BAD_INPUT",
+  episodeProviderErr && episodeProviderErr.code
+);
+
+// 分集归一（toEpisodeList）：App 通道返回的行 → 内部分集结构。
+const appRows = [
+  { vid: "7709153182684826686", index: 1, duration: 61 },
+  { vid: "7709153182718364734", index: 2, duration: 67 },
+];
+const appEpisodes = toEpisodeList(appRows);
+eq(appEpisodes.length, 2, "App 分集行全部保留");
+eq(appEpisodes[0].id, "7709153182684826686", "App 分集 id 是官方数字 vid");
+eq(appEpisodes[0].title, "第 1 集", "App 分集按 vid_index 命名");
+eq(appEpisodes[1].title, "第 2 集", "App 第二集命名正确");
+eq(appEpisodes[0].duration, 61, "App 分集时长透传");
+throwsWith(() => toEpisodeList([]), /分集数据异常/, "空分集列表被拒绝");
+throwsWith(
+  () => toEpisodeList([{ vid: "7709153182684826686" }, { vid: "7709153182684826686" }]),
+  /分集数据异常/,
+  "重复 vid 被拒绝"
+);
+throwsWith(() => toEpisodeList([{ vid: "" }]), /分集数据异常/, "空 vid 被拒绝");
+throwsWith(() => toEpisodeList([{ vid: "../etc/passwd" }]), /分集数据异常/, "路径穿越形态 vid 被拒绝");
+throwsWith(() => toEpisodeList([{ vid: "a|b" }]), /分集数据异常/, "含 | 的 vid 被拒绝");
+ok(
+  toEpisodeList([{ vid: "7709153182684826686", index: 7 }])[0].title === "第 7 集",
+  "分集名沿用上游 vid_index"
+);
+
+// ------------------------------------ CDN 节点降级（主 URL 403 → 备用 URL）
+
+section("CDN 节点降级（tiersOfModel 保留备用 URL）");
+
+// 上游给同一集分配的 CDN 节点是随机的，实测约 1/6 的节点签名失效（恒 403）。
+// 因此每档必须同时保留 main_url 与 backup_url：主节点 403 时换备用节点重试，
+// 比重新解析模型快一个数量级（重新解析要 1.5–3.6s 子进程且上游有限流）。
+const cdnModel = {
+  video_list: [
+    {
+      main_url: "https://v5-bd-daily-reading-video.qznovelvod.com/main/1080.mp4",
+      backup_url: "https://v95-aw-reading-video-a.qznovelvod.com/backup/1080.mp4",
+      video_meta: { definition: "1080p", vheight: 1080, vwidth: 1920, codec_type: "bytevc1", bitrate: 663988 },
+    },
+    {
+      main_url: "https://v5-ex-reading-video-a.qznovelvod.com/main/720.mp4",
+      backup_url: "https://v95-hzyy-thr-daily-reading-videocdn.qznovelvod.com/backup/720.mp4",
+      video_meta: { definition: "720p", vheight: 720, vwidth: 1280, codec_type: "bytevc1", bitrate: 377725 },
+    },
+  ],
+};
+const cdnTiers = tiersOfModel(cdnModel, () => Buffer.alloc(16));
+eq(cdnTiers.length, 2, "两档都被解析");
+eq(cdnTiers[0].key, "1080p", "档位按高度降序");
+eq(cdnTiers[0].url, "https://v5-bd-daily-reading-video.qznovelvod.com/main/1080.mp4", "主 URL 优先用于取流");
+eq(
+  cdnTiers[0].backupUrl,
+  "https://v95-aw-reading-video-a.qznovelvod.com/backup/1080.mp4",
+  "备用 URL 被保留（主节点 403 时降级用）"
+);
+eq(cdnTiers[0].codec, "hevc", "bytevc1 识别为 hevc");
+eq(cdnTiers[1].backupUrl, "https://v95-hzyy-thr-daily-reading-videocdn.qznovelvod.com/backup/720.mp4", "720P 备用 URL 同样保留");
+
+// 只有 main_url 时，备用位必须为空字符串（不能是 undefined）：
+// provider 侧用 `backupUrl && backupUrl !== url` 判断能否降级，undefined 会让判断失真。
+const cdnMainOnly = tiersOfModel(
+  {
+    video_list: [
+      {
+        main_url: "https://v5-ex-reading-video-a.qznovelvod.com/main/360.mp4",
+        video_meta: { definition: "360p", vheight: 360, vwidth: 640, codec_type: "bytevc1" },
+      },
+    ],
+  },
+  () => Buffer.alloc(16)
+);
+eq(cdnMainOnly[0].backupUrl, "", "无备用地址时 backupUrl 是空字符串");
+eq(cdnMainOnly[0].url, "https://v5-ex-reading-video-a.qznovelvod.com/main/360.mp4", "无备用地址时主 URL 照常使用");
+
+// 只有 backup_url 时（上游偶尔不给 main），也能取到流且不再声称有备用。
+const cdnBackupOnly = tiersOfModel(
+  {
+    video_list: [
+      {
+        backup_url: "https://v95-aw-reading-video-a.qznovelvod.com/backup/540.mp4",
+        video_meta: { definition: "540p", vheight: 540, vwidth: 960, codec_type: "bytevc1" },
+      },
+    ],
+  },
+  () => Buffer.alloc(16)
+);
+eq(cdnBackupOnly[0].url, "https://v95-aw-reading-video-a.qznovelvod.com/backup/540.mp4", "只有备用地址时用备用地址取流");
+eq(cdnBackupOnly[0].backupUrl, "", "只有备用地址时不再重复声明备用");
 
 
 // ------------------------------------------------------ 官方完整分集目录（directory）
@@ -523,23 +715,23 @@ eq(v5Rejected, true, "V5 缺少 cdid 时拒绝签名");
 section("官方取址计划（officialFetchPlan）");
 
 const planDefault = officialFetchPlan({ currentAppMode: "1", sdkAvailable: true });
-eq(planDefault.order.join(","), "preload,sdk,currentAppTab,currentApp,signed", "默认顺序 preload → SDK → video_tab(1080P) → currentApp(720P) → 旧签名链");
+eq(planDefault.order.join(","), "playerTab,signed,preload,sdk,currentAppTab,currentApp", "默认顺序 playerTab(实测可用) → 旧签名链 → preload → SDK → currentAppTab → currentApp");
 eq(planDefault.firstCurrentApp, false, "默认不把 currentApp 提前");
 eq(planDefault.currentApp, true, "默认启用 currentApp");
 eq(planDefault.currentAppTab, true, "默认启用 currentApp 的 video_tab（1080P）");
 eq(planDefault.signed, true, "默认保留旧签名链");
 
 const planFirst = officialFetchPlan({ currentAppMode: "first", sdkAvailable: true });
-eq(planFirst.order.join(","), "currentApp,preload,sdk,currentAppTab,signed", "first 模式 currentApp 提前，video_tab 仍在 SDK 之后");
+eq(planFirst.order.join(","), "currentApp,currentAppTab,playerTab,signed,preload,sdk", "first 模式 currentApp 提前，playerTab 紧随其后");
 eq(planFirst.firstCurrentApp, true, "first 模式标记提前");
 
 const planOff = officialFetchPlan({ currentAppMode: "off", sdkAvailable: true });
-eq(planOff.order.join(","), "preload,sdk,signed", "off 模式完全移除 currentApp");
+eq(planOff.order.join(","), "playerTab,signed,preload,sdk", "off 模式完全移除 currentApp");
 eq(planOff.currentApp, false, "off 模式 currentApp=false");
 eq(planOff.currentAppTab, false, "off 模式 currentAppTab=false");
 
 const planCooling = officialFetchPlan({ currentAppMode: "1", sdkAvailable: true, cooling: true });
-eq(planCooling.order.join(","), "preload,sdk", "冷却期只保留 preload 与 SDK");
+eq(planCooling.order.join(","), "playerTab,preload,sdk", "冷却期只保留 playerTab、preload 与 SDK");
 eq(planCooling.currentApp, false, "冷却期跳过 currentApp");
 eq(planCooling.currentAppTab, false, "冷却期跳过 currentAppTab");
 eq(planCooling.signed, false, "冷却期跳过旧签名链");
@@ -730,8 +922,70 @@ eq(quiet.logs.length, 1, "节流窗口内只打一条日志");
 reportReject(quiet.breaker, "d");
 eq(quiet.logs.length, 1, "节流窗口内后续失败不再打印");
 
+// ------------------------------------- SDK 会话持久化（跨平台复用交换会话）
 
-// ------------------------------------------------------------ 日志节流 / 上游熔断 / 解密缓存
+section("SDK 会话持久化（playback_session_store）");
+
+// 上游对 get_token 有频率限制：每次解析都重新 exchange 会撞限（空正文 / -11），
+// 实测约 1/3 概率失败。复用一次交换来的会话后，实测 8/8 全成功且单次从
+// 1.5–3.6s 降到 0.3s。这组断言锁住「会话能存能取、且被设备绑定保护」。
+const pyBin = path.join(HERE, ".venv", "bin", "python");
+const sessionStorePy = path.join(HERE, "sdk-playback", "phone_account", "playback_session_store.py");
+if (fs.existsSync(pyBin) && fs.existsSync(sessionStorePy)) {
+  const sessionScript = `
+import json, os, sys, tempfile
+sys.path.insert(0, ${JSON.stringify(path.join(HERE, "sdk-playback", "phone_account"))})
+import playback_session_store as store
+
+ctx = {'params': {'aid': '8662', 'device_id': '49891485692268', 'iid': '49891485942124', 'cdid': '12345'}}
+other = {'params': {'aid': '8662', 'device_id': '1', 'iid': '2', 'cdid': '3'}}
+out = {}
+with tempfile.TemporaryDirectory() as tmp:
+    out['empty'] = store.load(tmp, ctx) is None
+    store.save(tmp, ctx, 'tok-123', 42)
+    s = store.load(tmp, ctx)
+    out['token'] = s['token']
+    out['ladon'] = s['ladon']
+    # 设备绑定：别的设备不能复用这个会话
+    out['mismatch'] = store.load(tmp, other) is None
+    # 文件权限必须是 0600（会话是凭据级数据）
+    p = os.path.join(tmp, store.SESSION_FILE)
+    out['mode'] = oct(os.stat(p).st_mode & 0o777)
+    # 损坏文件不能被当成有效会话
+    with open(p, 'w') as f:
+        f.write('{not json')
+    out['corrupt'] = store.load(tmp, ctx) is None
+    # 损坏文件被丢弃后，再存一次并显式清除
+    store.save(tmp, ctx, 'tok-456', 7)
+    out['cleared'] = store.clear(tmp)
+    out['gone'] = store.load(tmp, ctx) is None
+print(json.dumps(out))
+`;
+  const sessionOut = await new Promise((resolve) => {
+    const child = spawnSync(pyBin, ["-c", sessionScript], { encoding: "utf8" });
+    resolve(child.stdout ? child.stdout.trim() : "");
+  });
+  let sessionData = null;
+  try {
+    sessionData = JSON.parse(sessionOut);
+  } catch {
+    sessionData = null;
+  }
+  ok(sessionData !== null, "SDK 会话存储单测可运行", sessionOut.slice(0, 200));
+  if (sessionData) {
+    eq(sessionData.empty, true, "没有会话时返回 None（触发一次 exchange）");
+    eq(sessionData.token, "tok-123", "会话 token 可原样取回");
+    eq(sessionData.ladon, 42, "会话 ladon 可原样取回");
+    eq(sessionData.mismatch, true, "会话被设备绑定保护：别的设备取不到");
+    eq(sessionData.mode, "0o600", "会话文件权限是 0600（仅属主可读写）");
+    eq(sessionData.corrupt, true, "损坏的会话文件被丢弃而不是被使用");
+    eq(sessionData.cleared, true, "会话可显式清除");
+    eq(sessionData.gone, true, "清除后确实取不到会话");
+  }
+} else {
+  ok(false, "SDK 会话存储单测可运行", "缺少 venv python 或会话存储模块");
+}
+
 
 section("log-throttle（日志节流）");
 
@@ -1052,10 +1306,10 @@ try {
     });
     const { official } = makeOfficial(fakeSdk(modelOf(1080), sdkCalls, true));
     const info = await official.info(BEHAVIOR_EP);
-    eq(info.tiers[0].height, 1080, "SDK 失败后 video_tab 返回 1080P，而不是 720P");
-    eq(tabCalls, 1, "video_tab 只打一次");
+    eq(info.tiers[0].height, 1080, "player 签名 video_tab 返回 1080P，而不是 720P");
+    eq(tabCalls, 1, "player 签名 video_tab 只打一次");
     eq(currentAppCalls, 0, "video_tab 成功时不再打单集 POST");
-    eq(official.stats.currentAppTabOk, 1, "video_tab 成功计入 currentAppTabOk");
+    eq(official.stats.currentAppTabOk, 0, "主链已成功，上游 currentAppTab 通道不再被调用");
   }
 
   // 1.6) video_tab 空正文不写全局冷却，仍应回落到单集 POST 的 720P。
@@ -1079,9 +1333,11 @@ try {
     const { official } = makeOfficial(fakeSdk(modelOf(1080), sdkCalls, true));
     const info = await official.info(BEHAVIOR_EP);
     eq(info.tiers[0].height, 720, "video_tab 空正文后回落到单集 POST 的 720P");
-    eq(tabCalls, 1, "video_tab 失败只打一次");
+    eq(tabCalls, 5, "空正文在主链容忍 4 发（换身份×2 + V5 GET×2），上游 currentAppTab 再打 1 发");
     eq(currentAppCalls, 1, "video_tab 空正文后仍会打单集 POST");
     eq(official.stats.currentAppTabFailed, 1, "video_tab 失败计入 currentAppTabFailed");
+    // 关键不变量：空正文只废身份、不写全局冷却 —— 冷却会把唯一能用的 player 签名通道冻住。
+    eq(official.stats.cooldown.active, false, "video_tab 空正文不进入全局冷却");
   }
 
   // 2) SDK 失败后 currentApp 兜底；两次取址复用同一身份（P1 注册风暴）。

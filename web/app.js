@@ -313,6 +313,8 @@
         var v = String(j.version);
         if (!state.serverVersion) { state.serverVersion = v; applyVersion(v); return; }
         // 服务端已换版：只标记「有新版本待刷新」，由可见提示让用户确认，不打断播放/弹窗。
+        // （本地原先是「自动 reload + 30s 冷却」，正是它引发了首页反复重载/白屏；
+        //   上游改成用户确认后再刷，更稳，也不需要冷却闸。）
         if (state.serverVersion !== v) { noteAppUpdateReady('version'); return; }
         applyVersion(v);
       })
@@ -1158,6 +1160,12 @@
     return list.length;
   }
 
+  // 榜单指标：上游给的是「9096万热度」「436.8万点赞」这种带单位的长串，
+  // 卡片上统一只留数字，单位交给图标表达，省地方也更好扫。
+  function metricValue(value) {
+    return String(value == null ? '' : value).replace(/(热度|点赞|收藏|分享|人评分|评分)$/, '').trim();
+  }
+
   function makeCard(item) {
     var card = document.createElement('div'); card.className = 'card';
     // 卡片带上是哪条数据、来自哪个源：便于排障与快速切源后的结果核对
@@ -1183,14 +1191,50 @@
     if (item.score && Number(item.score) > 0) {
       var sb = document.createElement('div'); sb.className = 'scorebadge';
       sb.textContent = '★ ' + Number(item.score).toFixed(1);
+      if (item.scoreCount) sb.title = item.scoreCount;
       wrap.appendChild(sb);
+    }
+    // 名次角标：榜单数据里带真实名次（rank），前三名高亮
+    // （挂到 poster-wrap 上，跟上游重构后的卡片结构对齐；CSS 里 .card.has-rank 负责让位）
+    var rankNo = Number(item.rank || 0);
+    if (rankNo > 0) {
+      var rb = document.createElement('div'); rb.className = 'rankbadge' + (rankNo <= 3 ? ' top' : '');
+      rb.textContent = 'NO.' + rankNo;
+      rb.title = (item.bang || '榜单') + ' 第 ' + rankNo + ' 名';
+      wrap.appendChild(rb);
+      card.classList.add('has-rank');
     }
     var body = document.createElement('div'); body.className = 'cbody';
     var t = document.createElement('div'); t.className = 'ctitle'; t.textContent = item.title || '未命名';
     var r = document.createElement('div'); r.className = 'crem'; r.textContent = item.remarks || '';
     body.appendChild(t); body.appendChild(r);
+    // 热度 / 点赞 / 收藏 / 分享：上游榜单页原样给的，没有就整行不出现
+    var metrics = [];
+    if (item.heat) metrics.push(['🔥', metricValue(item.heat), '热度']);
+    if (item.like) metrics.push(['👍', metricValue(item.like), '点赞']);
+    if (item.favorite) metrics.push(['⭐', metricValue(item.favorite), '收藏']);
+    if (item.share) metrics.push(['↗', metricValue(item.share), '分享']);
+    if (metrics.length) {
+      var cm = document.createElement('div'); cm.className = 'cmetrics';
+      metrics.forEach(function (pair) {
+        if (!pair[1]) return;
+        var s = document.createElement('span'); s.className = 'cmeta';
+        s.textContent = pair[0] + ' ' + pair[1];
+        s.title = pair[2];
+        cm.appendChild(s);
+      });
+      if (cm.children.length) body.appendChild(cm);
+    }
     var ct = document.createElement('div'); ct.className = 'ctags';
     var tagCount = renderTagEls(ct, item.tags, 'ctag', item.reason ? 2 : 3);
+    // 上游的状态角标（如「新剧」）
+    if (Array.isArray(item.statusTags) && item.statusTags.length) {
+      item.statusTags.slice(0, 2).forEach(function (tag) {
+        var st = document.createElement('span'); st.className = 'ctag status';
+        st.textContent = tag;
+        ct.appendChild(st); tagCount += 1;
+      });
+    }
     if (item.reason) {
       var reasonEl = document.createElement('span');
       reasonEl.className = 'ctag reason';
@@ -1264,6 +1308,42 @@
     });
   }
 
+  // ---- 热搜词快捷入口 ----
+  // 上游没有「热搜榜」页面（官网只有 4 个剧集榜路由，App 私有接口拿不到），
+  // 这里用服务端从榜单原始数据里抽出的题材词 + 头部剧名，补一个能点的搜索入口。
+  function renderHotWords(words) {
+    var box = $('hotwords');
+    var list = $('hotwordList');
+    if (!box || !list) return;
+    list.textContent = '';
+    if (!words || !words.length) { box.classList.add('hidden'); return; }
+    words.forEach(function (w) {
+      var word = typeof w === 'string' ? w : w.word;
+      if (!word) return;
+      var b = document.createElement('button');
+      b.className = 'hotword' + (w && w.type === 'title' ? ' title' : '');
+      b.textContent = word;
+      var tip = (w && w.type === 'title') ? (w.heat || '热门剧') : '热门题材';
+      if (w && w.bang) tip += ' · ' + w.bang;
+      b.title = tip;
+      b.addEventListener('click', function () {
+        $('q').value = word;
+        doSearch();
+      });
+      list.appendChild(b);
+    });
+    box.classList.remove('hidden');
+  }
+
+  function loadHotWords() {
+    if (state.source === '__all') { renderHotWords([]); return; }
+    return api('/api/hot-words', { limit: 20 }, { timeoutMs: 20000 }).then(function (r) {
+      renderHotWords(r.words || []);
+    }).catch(function () {
+      // 热搜词是锦上添花，取不到就不显示，别打扰主流程
+      renderHotWords([]);
+    });
+  }
   // ---- 首页/列表页头部 ----
   function sourceLabel(id) {
     var sid = id || (state.source === '__all' ? '' : state.source);
@@ -2446,13 +2526,22 @@
   function renderEps(d, lineIdx) {
     var box = $('dEps'); box.textContent = '';
     var line = d.lines && d.lines[lineIdx];
+    var epCount = $('dEpCount'), epSub = $('dEpsSub');
     if (!line) {
-      $('dEpCount').textContent = '0';
-      $('dEpsSub').textContent = '暂无可播放剧集';
+      if (epCount) epCount.textContent = '0';
+      if (epSub) epSub.textContent = '暂无可播放剧集';
+      var emptyHead = $('epHead');
+      if (emptyHead) emptyHead.textContent = '选集（0 集）';
       return;
     }
-    $('dEpCount').textContent = String(line.episodes.length);
-    $('dEpsSub').textContent = (line.name ? line.name + ' · ' : '') + '点击任意一集开始播放';
+    if (epCount) epCount.textContent = String(line.episodes.length);
+    if (epSub) epSub.textContent = (line.name ? line.name + ' · ' : '') + '点击任意一集开始播放';
+    // 选集标题带真实集数：上游以前「全150集」却只给 3 集，标题与网格必须一致。
+    // 上游重构后选集标题是 dEpsTitle（epHead 已并入该区块）。
+    var epsTitle = $('dEpsTitle');
+    if (epsTitle) epsTitle.textContent = '选集（' + (line.episodes.length || 0) + ' 集）';
+    var head = $('epHead');
+    if (head) head.textContent = '选集（' + (line.episodes.length || 0) + ' 集）';
     var h = histGet(state.viewSource, d.id);
     line.episodes.forEach(function (ep, i) {
       var cls = 'ep';
@@ -2763,6 +2852,12 @@
   function hasRealTiers() {
     return (state.qualityOptions || []).some(function (o) { return o.key !== 'auto' && o.key !== 'compat'; });
   }
+  // 官网 360P 兼容线路（web 端只认 token 分集 id，没有回落能力的集不会下发这个档）。
+  // 取不到就返回 null：不能用 optionByKey 的兜底（它会回落到 opts[0]=auto），
+  // 否则降档逻辑会拿「自动」当兼容档重试，白白再失败一次。
+  function compatOption() {
+    return (state.qualityOptions || []).filter(function (o) { return o.key === 'compat'; })[0] || null;
+  }
   // 比当前档低、且本机可播的最高分辨率档；都不可播时回落 360P 兼容。
   function lowerPlayableOption() {
     var cur = optionByKey(state.qualityKey);
@@ -2773,7 +2868,7 @@
     }).sort(function (a, b) { return (b.height || 0) - (a.height || 0); });
     if (cands[0]) return cands[0];
     if (cur && cur.key === 'compat') return null;
-    return optionByKey('compat');
+    return compatOption();
   }
   // 解码失败时的自动降档：先降到「本机可播的下一档高清」，360P 兼容只做最后一档。
   function autoFallbackOnce() {
@@ -3138,7 +3233,7 @@
     var box = $('playerError'); if (!box) return;
     $('playerErrorText').textContent = msg || '播放失败，请重试或切换数据源。';
     var retry = $('btnPlayerRetry');
-    var compat = optionByKey('compat');
+    var compat = compatOption();
     var canCompat = !!(compat && compat.url && state.qualityKey !== 'compat');
     // 编码类问题（bvc2/hevc）重试同一档没有意义：按钮改成「切到 360P 兼容」，没有兼容档就干脆不给重试。
     if (retry) {
@@ -3433,9 +3528,20 @@
             setTimeout(function () { try { hls.startLoad(); } catch (e) {} }, 2000);
             return;
           }
-          if (!state.hevcFallback && autoFallbackOnce()) return;
-          showPlayerError('HLS 流播放失败：' + (data.details || '流错误'));
-          toast('转码线路播放失败：' + (data.details || '流错误'));
+          // 清单加载失败（manifestLoadError）/ 网络错误 = 上游取流或转码任务出问题，
+          // 每一档都要从同一上游取流，降清晰度解决不了 —— 不要再误报「无法解码」，
+          // 更不要白降一档后仍然失败（旧行为：先说「已切换到 480P」，再报清单失败）。
+          var details = String((data && data.details) || '');
+          var decodeIssue = /decode|buffer|media/i.test(details)
+            || (window.Hls && window.Hls.ErrorTypes && data.type === window.Hls.ErrorTypes.MEDIA_ERROR);
+          if (decodeIssue && !state.hevcFallback && autoFallbackOnce()) return;
+          if (!decodeIssue) {
+            showPlayerError('上游暂时不可用（播放清单加载失败），请稍后重试或换数据源');
+            toast('上游暂时不可用，请稍后重试');
+            return;
+          }
+          showPlayerError('HLS 流播放失败：' + (details || '流错误'));
+          toast('转码线路播放失败：' + (details || '流错误'));
           return;
         }
         if (!recovered) {
@@ -4991,6 +5097,7 @@
       closeMenus();
       closeMobileMenu();
       loadHome();
+      renderHotWords([]);
       return Promise.resolve();
     }
     return postJson('/api/sources/active', { id: id }).then(function () {
@@ -4999,7 +5106,7 @@
       closeMenus();
       closeMobileMenu();
       // loadSources 失败不该变成 unhandled rejection；loadHome 自己会把错误显示出来。
-      return loadSources().catch(function () {}).then(loadHome);
+      return loadSources().catch(function () {}).then(loadHome).then(loadHotWords);
     });
   }
 
@@ -5087,7 +5194,7 @@
   $('btnPlayerRetry').addEventListener('click', function () {
     var btn = $('btnPlayerRetry');
     if (btn && btn.dataset.mode === 'compat') {
-      var compat = optionByKey('compat');
+      var compat = compatOption();
       if (compat && compat.url) {
         hidePlayerError();
         if (switchNativeQuality(compat)) { toast('已切换到 360P 兼容线路'); return; }
@@ -5398,6 +5505,26 @@
   initTheme();
   loadRate(); applyRate(); loadAutoNext(); initDirectMode(); syncFullBtn(); renderAccount(); loadVersion(); loadHealth();
   setInterval(loadHealth, 60 * 1000);
+  // ---- 页面自动刷新保护 ----
+  // service worker 抢占（clients.claim）会触发 controllerchange，而 controllerchange 里
+  // 的 location.reload() 又会让页面重新 register sw.js —— 首次注册那几轮会互相触发，
+  // 表现成首页反复重载、卡片区一直空白（内置浏览器实测直接白屏、DOM 查询全超时）。
+  // 这里给所有「自动」reload 加一道冷却闸：同一标签页 30 秒内最多自动刷一次。
+  // 用户手动刷新不受限制；30 秒后若 SW 真的更新了，也仍能自动刷到新版。
+  var RELOAD_COOLDOWN_MS = 30000;
+  var RELOAD_GUARD_KEY = 'hg_auto_reload_at';
+  function allowAutoReload() {
+    try {
+      var last = Number(sessionStorage.getItem(RELOAD_GUARD_KEY) || '0');
+      var now = Date.now();
+      if (now - last < RELOAD_COOLDOWN_MS) return false;
+      sessionStorage.setItem(RELOAD_GUARD_KEY, String(now));
+      return true;
+    } catch (e) {
+      return true;   // sessionStorage 不可用时不要把刷新功能整个关掉
+    }
+  }
+
   // OTA：启动问一次更新状态，之后每 30 分钟、回到前台（节流 5 分钟）再问，只做提示不自动更新。
   loadOtaHint();
   setInterval(loadOtaHint, 30 * 60 * 1000);
@@ -5431,6 +5558,8 @@
   }
   function reloadForUpdate() {
     if (!appUpdate.ready || !appUpdate.confirmed || appUpdate.applying || !appUpdateCanReload()) return false;
+    // 最后一道冷却闸：同一标签页 30 秒内最多刷一次（用户连点「立即刷新」也不该连刷）。
+    if (!allowAutoReload()) return false;
     appUpdate.applying = true;
     location.reload();
     return true;
@@ -5553,6 +5682,7 @@
     return loadSources().then(function () {
     var sp = new URLSearchParams(location.search);
     if (!bootFromQuery()) loadHome();
+    loadHotWords();   // 热搜词快捷入口：加载失败会自己降级，不阻塞首页
     if (sp.get('manage') === '1') openManage();
     if (sp.get('hist') === '1') openHistory();
     return refreshMe().then(function () {
