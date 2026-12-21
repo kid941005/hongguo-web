@@ -410,6 +410,7 @@ function makeFallbackRuntime() {
     doSearch: () => events.push('doSearch'),
     hidePlayerLoading: () => events.push('hidePlayerLoading'),
     showPlayerUi: (v) => events.push('showPlayerUi:' + v),
+    wakePlayerUi: (v) => events.push('wakePlayerUi:' + v),
     optionByKey: () => null,
     window: { prompt: () => null },
     addEventListener() {}, removeEventListener() {},

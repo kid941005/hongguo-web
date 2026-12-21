@@ -2053,6 +2053,137 @@ section("手机倍速与起播档位（issue #21）");
   eq(desk.liveRateLimited(), false, "hls.js 播转码清单不算倍速失效");
 }
 
+section("自动连播控制层保持静默（issue #38）");
+
+{
+  const appSource = fs.readFileSync(path.join(HERE, "..", "web", "app.js"), "utf8");
+  const uiFrom = appSource.indexOf("  var fsIdleTimer = null;");
+  const uiTo = appSource.indexOf("  function syncFullBtn() {", uiFrom);
+  ok(uiFrom > 0 && uiTo > uiFrom, "app.js 能找到控制层显示/淡出/静默函数段");
+  const uiSlice = appSource.slice(uiFrom, uiTo);
+  ok(uiSlice.includes("function quietPlayerUiForAutoNext") && uiSlice.includes("function wakePlayerUi"),
+    "控制层函数段包含自动续播静默与用户唤醒入口");
+
+  // 用最小 DOM/定时器桩直接跑 app.js 里的控制层函数：ui-idle = 控制层已淡出，ui-sticky = 需要保持显示。
+  const buildUi = () => {
+    const classes = new Set();
+    const box = {
+      classList: {
+        add(...names) { names.forEach((n) => classes.add(n)); },
+        remove(...names) { names.forEach((n) => classes.delete(n)); },
+        contains(name) { return classes.has(name); },
+      },
+    };
+    const timers = new Map();
+    let timerId = 0;
+    const video = { paused: false };
+    const factory = new Function("document", "$", "setTimeout", "clearTimeout", uiSlice +
+      "\n return { showPlayerUi, wakePlayerUi, releasePlayerUi, resetPlayerUi, quietPlayerUiForAutoNext };");
+    const ui = factory(
+      { querySelector: (sel) => sel === ".player-inner" ? box : null },
+      (id) => id === "video" ? video : null,
+      (fn, ms) => { const id = ++timerId; timers.set(id, { fn, ms }); return id; },
+      (id) => { timers.delete(id); }
+    );
+    return { ui, box, video, timers };
+  };
+  const runOnlyTimer = (env) => {
+    const entries = [...env.timers.entries()];
+    eq(entries.length, 1, "播放中应恰好有一个待触发的控制层淡出定时器");
+    const ms = entries[0][1].ms;
+    env.timers.delete(entries[0][0]);
+    entries[0][1].fn();
+    return ms;
+  };
+
+  const auto = buildUi();
+  auto.ui.showPlayerUi();
+  ok(!auto.box.classList.contains("ui-idle"), "普通起播/操作仍会显示控制层");
+  eq([...auto.timers.values()][0].ms, 2600, "无操作仍然 2.6 秒后淡出控制层");
+  runOnlyTimer(auto);
+  ok(auto.box.classList.contains("ui-idle"), "2.6 秒无操作后控制层进入 ui-idle");
+
+  eq(auto.ui.quietPlayerUiForAutoNext(true), true, "自动续播前控制层已淡出 → 进入静默");
+  auto.ui.showPlayerUi(true); // resetPlayerChrome / showPlayerLoading 都会走到这里
+  ok(auto.box.classList.contains("ui-idle"), "静默自动续播时内部 showPlayerUi 不能揭开控制层");
+  ok(!auto.box.classList.contains("ui-sticky"), "静默自动续播期间不能给控制层加 ui-sticky");
+  eq(auto.timers.size, 0, "静默期间不排淡出定时器");
+  auto.ui.showPlayerUi(); // 新流的 play / loadedmetadata / canplay 也会走到这里
+  ok(auto.box.classList.contains("ui-idle"), "新一集起播事件也不能揭开控制层");
+
+  auto.ui.wakePlayerUi();
+  ok(!auto.box.classList.contains("ui-idle"), "用户触摸/鼠标/按键可唤出静默中的控制层");
+  eq(runOnlyTimer(auto), 2600, "用户唤出后仍按 2.6 秒规则淡出");
+  ok(auto.box.classList.contains("ui-idle"), "用户唤出后无操作会再次淡出");
+  auto.ui.wakePlayerUi(true);
+  ok(!auto.box.classList.contains("ui-idle") && auto.box.classList.contains("ui-sticky"),
+    "菜单/拖动等需要保持显示的操作可 sticky 显示");
+  auto.ui.resetPlayerUi();
+  ok(!auto.box.classList.contains("ui-idle") && !auto.box.classList.contains("ui-sticky"), "resetPlayerUi 清空显示状态");
+
+  const visible = buildUi();
+  eq(visible.ui.quietPlayerUiForAutoNext(true), false, "切换前控制层还亮着时保持原显示行为");
+  const manual = buildUi();
+  manual.box.classList.add("ui-idle");
+  eq(manual.ui.quietPlayerUiForAutoNext(true), true, "仅自动续播可进入静默");
+  eq(manual.ui.quietPlayerUiForAutoNext(false), false, "手动换集不进入静默");
+  manual.ui.showPlayerUi();
+  ok(!manual.box.classList.contains("ui-idle"), "手动换集清掉静默并显示控制层");
+  const closed = buildUi();
+  closed.box.classList.add("ui-idle");
+  eq(closed.ui.quietPlayerUiForAutoNext(true), true, "关闭播放器前处于静默");
+  closed.ui.resetPlayerUi();
+  closed.ui.showPlayerUi();
+  ok(!closed.box.classList.contains("ui-idle"), "关闭播放器后解除静默，下次打开正常显示控制层");
+
+  // resetPlayerChrome 在自动续播静默时必须保留 ui-idle（它原来无条件移除），普通换集仍照旧清掉。
+  const chromeFrom = appSource.indexOf("  function resetPlayerChrome() {");
+  const chromeTo = appSource.indexOf("  function seekToRatio(", chromeFrom);
+  ok(chromeFrom > 0 && chromeTo > chromeFrom, "app.js 能找到 resetPlayerChrome");
+  const chromeSlice = appSource.slice(chromeFrom, chromeTo);
+  const makeResetChrome = (env, quiet) => new Function(
+    "fsBox", "fsQuietAutoNext", "showPlayerUi", "hidePlayerLoading", "closeRateMenu", "closeQualityMenu",
+    "closeEpisodePanel", "syncVolumeUi", "syncPlayerTimeline", chromeSlice + "\n return resetPlayerChrome;")(
+      () => env.box, quiet, env.ui.showPlayerUi, () => {}, () => {}, () => {}, () => {}, () => {}, () => {});
+  const quietChrome = buildUi();
+  quietChrome.ui.showPlayerUi();
+  runOnlyTimer(quietChrome);
+  quietChrome.ui.quietPlayerUiForAutoNext(true);
+  makeResetChrome(quietChrome, true)();
+  ok(quietChrome.box.classList.contains("ui-idle"), "自动续播 resetPlayerChrome 不得清掉 ui-idle 重新亮出控制层");
+  eq(quietChrome.timers.size, 0, "自动续播 resetPlayerChrome 后仍保持静默，不排淡出定时器");
+  const loudChrome = buildUi();
+  loudChrome.box.classList.add("ui-idle");
+  makeResetChrome(loudChrome, false)();
+  ok(!loudChrome.box.classList.contains("ui-idle"), "普通换集 resetPlayerChrome 仍照旧显示控制层");
+  ok(appSource.includes("quietPlayerUiForAutoNext(autoNext)"), "playEpisode 在自动续播前记录静默状态");
+
+  // 自然片尾浏览器先 pause 再 ended；这个 pause 不能提前亮工具栏，否则进入下一集前 ui-idle 已经丢了。
+  const naturalFrom = appSource.indexOf("  function naturalEndWillAutoNext(v) {");
+  const naturalTo = appSource.indexOf("  // 末集播完", naturalFrom);
+  ok(naturalFrom > 0 && naturalTo > naturalFrom, "app.js 能找到自然片尾自动连播判定");
+  const naturalSlice = appSource.slice(naturalFrom, naturalTo);
+  const st = { autoNext: true, autoNextLatch: false };
+  let canNext = true, allowed = true, atRealEnd = false;
+  const willAuto = new Function("state", "canAutoNext", "autoNextAllowed", "realEnd", naturalSlice +
+    "\n return naturalEndWillAutoNext;")(st, () => canNext, () => allowed, () => atRealEnd);
+  eq(willAuto({ ended: true }), true, "自然播完（v.ended）且连播开启 → pause 不提前亮出控制层");
+  eq(willAuto({ ended: false }), false, "用户中途暂停不按自然片尾静默处理，照常显示控制层");
+  atRealEnd = true;
+  eq(willAuto({ ended: false }), true, "临近片尾的 pause 也按自动连播处理");
+  atRealEnd = false; st.autoNextLatch = true;
+  eq(willAuto({ ended: false }), true, "timeupdate 已排定自动连播时 pause 不亮出控制层");
+  st.autoNextLatch = false; allowed = false;
+  eq(willAuto({ ended: true }), false, "后台/弹层挡住连播时仍照常显示控制层");
+  allowed = true; canNext = false;
+  eq(willAuto({ ended: true }), false, "末集播完仍照常显示控制层");
+  canNext = true; st.autoNext = false;
+  eq(willAuto({ ended: true }), false, "关闭自动连播后仍照常显示控制层");
+  ok(appSource.includes("var autoEndPending = naturalEndWillAutoNext(v);") &&
+    appSource.includes("if (v.paused && !autoEndPending) showPlayerUi(true);"),
+    "pause 监听按自然片尾自动连播判定决定是否显示控制层");
+}
+
 section("OTA 运行文件清单");
 
 {

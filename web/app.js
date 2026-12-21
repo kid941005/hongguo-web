@@ -2496,6 +2496,8 @@
     var d = state.detail; if (!d) return;
     var line = d.lines[lineIdx]; if (!line) return;
     var ep = line.episodes[epIdx]; if (!ep) return;
+    // issue #38：自动续播时沿用切换前的「工具栏已淡出」状态；手动换集永远照常唤出。
+    quietPlayerUiForAutoNext(autoNext);
     // 新的一集/重试开始：上一集还在途的预取与预热不再属于当前播放目标。
     stopPrefetch();
     // 换集期间先锁住自动连播：旧 video 还停在片尾，/api/play 尚未回来时它的
@@ -2539,7 +2541,7 @@
       state.epSwitching = false;
       state.autoNextLatch = false;
       var msg = (e && e.message) || '未知错误';
-      if (autoNext) toast('下一集播放失败：' + msg);
+      if (autoNext) { wakePlayerUi(true); toast('下一集播放失败：' + msg); }
       else { toast('播放失败：' + msg); showPlayerError(msg); }
     });
   }
@@ -3068,8 +3070,16 @@
   // 播放器控制层自动淡出：播放中 2.6 秒无操作就收起，暂停 / 打开菜单 / 选集面板时保持显示。
   // 以前只在全屏生效，普通窗口里控制条常驻反而压缩画面；现在全尺寸统一。
   var fsIdleTimer = null;
+  var fsQuietAutoNext = false;
+  // issue #38：自动续播前控制层已经淡出，就让新一集也保持静默；用户触摸、鼠标或按键才重新唤出。
+  function quietPlayerUiForAutoNext(auto) {
+    var box = fsBox();
+    fsQuietAutoNext = !!(auto && box && box.classList.contains('ui-idle'));
+    return fsQuietAutoNext;
+  }
   function fsBox() { return document.querySelector('.player-inner'); }
   function showPlayerUi(sticky) {
+    if (fsQuietAutoNext) return;
     var box = fsBox(); if (!box) return;
     box.classList.remove('ui-idle');
     if (sticky) box.classList.add('ui-sticky');
@@ -3083,11 +3093,17 @@
       var vv = $('video'); if (vv && !vv.paused) b.classList.add('ui-idle');
     }, 2600);
   }
+  // 只有真实用户操作 / 错误提示才调用它来解除自动续播的静默；内部事件仍走 showPlayerUi()。
+  function wakePlayerUi(sticky) {
+    fsQuietAutoNext = false;
+    showPlayerUi(sticky);
+  }
   function releasePlayerUi() {
     var box = fsBox(); if (box) box.classList.remove('ui-sticky');
     showPlayerUi();
   }
   function resetPlayerUi() {
+    fsQuietAutoNext = false;
     if (fsIdleTimer) { clearTimeout(fsIdleTimer); fsIdleTimer = null; }
     var box = fsBox(); if (box) box.classList.remove('ui-idle', 'ui-sticky');
   }
@@ -3095,7 +3111,7 @@
     var b = $('btnFull'); if (!b) return;
     b.textContent = isFullscreen() ? '退出全屏' : '全屏';
     b.classList.toggle('on', isFullscreen());
-    if (isFullscreen()) showPlayerUi(); else resetPlayerUi();
+    if (isFullscreen()) wakePlayerUi(); else resetPlayerUi();
   }
 
   function destroyHls() {
@@ -3133,7 +3149,7 @@
     }
     hidePlayerLoading();
     box.classList.remove('hidden');
-    showPlayerUi(true);
+    wakePlayerUi(true);
     loadFallback(); // 顺手找同剧的其它源，播放失败时给一条能直接续上的路
   }
 
@@ -3693,6 +3709,12 @@
     return true;
   }
 
+  // 自然播完到下一集之间，浏览器的 pause 不该把控制层重新亮出来（issue #38）。
+  function naturalEndWillAutoNext(v) {
+    return !!(v && state.autoNext && canAutoNext() && autoNextAllowed() &&
+      (state.autoNextLatch || v.ended || realEnd(v)));
+  }
+
   // 末集播完 / 开关关闭 / 后台：只暂停 + 落盘，绝不跨季（季切换是手动功能，这里不引入任何季级跳转）。
   function finishEpisode(v) {
     state.autoNextLatch = true;
@@ -3940,7 +3962,12 @@
   }
   function resetPlayerChrome() {
     closeRateMenu(); closeQualityMenu(); closeEpisodePanel();
-    var box = fsBox(); if (box) box.classList.remove('is-playing', 'ui-idle', 'ui-sticky');
+    var box = fsBox();
+    if (box) {
+      box.classList.remove('is-playing');
+      // issue #38：自动续播的静默模式不能被 resetPlayerChrome 清掉 ui-idle，否则工具栏刚藏好又亮。
+      if (!fsQuietAutoNext) box.classList.remove('ui-idle', 'ui-sticky');
+    }
     hidePlayerLoading();
     syncVolumeUi(); syncPlayerTimeline(); showPlayerUi();
   }
@@ -3962,7 +3989,7 @@
       e.preventDefault();
       progressDragging = true; el.classList.add('dragging');
       try { el.setPointerCapture(e.pointerId); } catch (err) {}
-      seekToRatio(ratio(e)); showPlayerUi(true);
+      seekToRatio(ratio(e)); wakePlayerUi(true);
     });
     el.addEventListener('pointermove', function (e) { if (progressDragging) seekToRatio(ratio(e)); });
     function end(e) {
@@ -3991,7 +4018,7 @@
     var m = $('rateMenu'); if (!m) return;
     var show = m.classList.contains('hidden');
     closeQualityMenu();
-    if (show) { syncRateMenu(); m.classList.remove('hidden'); showPlayerUi(true); }
+    if (show) { syncRateMenu(); m.classList.remove('hidden'); wakePlayerUi(true); }
     else closeRateMenu();
   }
   function renderEpisodePanel() {
@@ -4020,7 +4047,7 @@
     renderEpisodePanel();
     var panel = $('pEpisodePanel'); if (panel) panel.classList.add('open');
     var box = fsBox(); if (box) box.classList.add('panel-open');
-    showPlayerUi(true);
+    wakePlayerUi(true);
   }
   function closeEpisodePanel() {
     var panel = $('pEpisodePanel'); if (!panel) return;
@@ -4045,9 +4072,9 @@
       if (e.target && e.target.closest && e.target.closest('button, input, .p-drawer, .p-menu, .qmenu, .p-bottom, .p-top')) return;
       var r = stage.getBoundingClientRect();
       // 底部 64px 留给控制条/手势，单击只唤出控制条，不切换播放状态。
-      if (e.clientY >= r.bottom - 64) { showPlayerUi(); return; }
+      if (e.clientY >= r.bottom - 64) { wakePlayerUi(); return; }
       // 控制条淡出时也允许单击切换播放；同时把控制条唤回来，避免「第一下只亮条」。
-      showPlayerUi();
+      wakePlayerUi();
       // 双击的第二次 click 不参与播放/暂停，留给 dblclick 去全屏。
       if (e.detail > 1) {
         if (stageClickTimer) { clearTimeout(stageClickTimer); stageClickTimer = null; }
@@ -4067,13 +4094,13 @@
     });
     var back = $('btnBack10'); if (back) back.addEventListener('click', function () { var v = $('video'); if (v) v.currentTime = Math.max(0, (v.currentTime || 0) - 10); });
     var fwd = $('btnFwd10'); if (fwd) fwd.addEventListener('click', function () { var v = $('video'); if (v) v.currentTime = (v.currentTime || 0) + 10; });
-    var mute = $('btnMute'); if (mute) mute.addEventListener('click', function () { var v = $('video'); if (!v) return; v.muted = !v.muted; syncVolumeUi(); showPlayerUi(true); });
+    var mute = $('btnMute'); if (mute) mute.addEventListener('click', function () { var v = $('video'); if (!v) return; v.muted = !v.muted; syncVolumeUi(); wakePlayerUi(true); });
     var vol = $('pVolume');
     if (vol) vol.addEventListener('input', function () {
       var v = $('video'); if (!v) return;
       v.volume = Number(vol.value);
       if (v.volume > 0) v.muted = false;
-      syncVolumeUi(); showPlayerUi(true);
+      syncVolumeUi(); wakePlayerUi(true);
     });
     var ep = $('btnEpisodes'); if (ep) ep.addEventListener('click', toggleEpisodePanel);
     var epClose = $('btnEpClose'); if (epClose) epClose.addEventListener('click', function (e) { e.stopPropagation(); closeEpisodePanel(); });
@@ -4204,7 +4231,7 @@
     var fsEl = fsBox();
     if (fsEl) {
       ['mousemove', 'pointerdown', 'touchstart'].forEach(function (ev) {
-        fsEl.addEventListener(ev, function () { showPlayerUi(); }, { passive: true });
+        fsEl.addEventListener(ev, function () { wakePlayerUi(); }, { passive: true });
       });
     }
     document.addEventListener('keydown', onPlayerKeyCapture, true);
@@ -4238,9 +4265,12 @@
       state.buffering = false;
       syncPlayUi();
       updateHud();
+      // 自然播完时浏览器先派发 pause 再派发 ended；自动连播马上接下一集，这次 pause 不是用户操作，
+      // 不能在这里把已淡出的控制层重新亮出来（issue #38）。末集 / 关闭连播 / 弹层打开时仍照常显示。
+      var autoEndPending = naturalEndWillAutoNext(v);
       // 起播时 openPlayer 的 v.pause() 可能晚于 play 事件到达：只有真的仍处于暂停才固定控制层，
       // 否则会把刚清掉的 ui-sticky 又加回来，控制条永远不淡出。
-      if (v.paused) showPlayerUi(true);
+      if (v.paused && !autoEndPending) showPlayerUi(true);
     });
     v.addEventListener('volumechange', syncVolumeUi);
     bindPlayerChrome();
@@ -4256,7 +4286,7 @@
     e.preventDefault();
     e.stopImmediatePropagation();
     if (e.repeat) return;
-    showPlayerUi();
+    wakePlayerUi();
     togglePlay();
   }
   function onPlayerKey(e) {
@@ -4265,7 +4295,7 @@
     if (/^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName || '') || t.isContentEditable) return;
     if (e.ctrlKey || e.metaKey || e.altKey) return;
     var v = $('video'), k = e.key;
-    showPlayerUi();
+    wakePlayerUi();
     if (k === 'Escape') {
       var epPanel = $('pEpisodePanel');
       if (epPanel && epPanel.classList.contains('open')) { closeEpisodePanel(); return; }
