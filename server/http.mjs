@@ -517,7 +517,7 @@ export function createServer({ provider, sources, catalog, users = null, monitor
       if (!recommend) throw fail("NOT_FOUND", "推荐服务未启用");
       const body = parseJsonBody(await readBody(ctx.req));
       const user = currentUser(ctx);
-      return ctx.json(200, await recommend.forYou({ user, seeds: body.seeds }));
+      return ctx.json(200, await recommend.forYou({ user, seeds: body.seeds, audience: body.audience }));
     }],
 
     // ---- 源管理 ----
@@ -559,7 +559,7 @@ export function createServer({ provider, sources, catalog, users = null, monitor
     ["GET", /^\/api\/home$/, async ({ json, q }) =>
       json(200, await catalog.home(q.get("source") || undefined, pageOf(q)))],
     ["GET", /^\/api\/recommend$/, async ({ json, q }) =>
-      json(200, await catalog.recommend(pageOf(q)))],
+      json(200, await catalog.recommend(pageOf(q), q.get("audience") || "all"))],
     ["GET", /^\/api\/category$/, async ({ json, q }) => {
       const tid = (q.get("tid") || "").trim();
       if (!tid) throw fail("BAD_INPUT", "缺少分类参数");

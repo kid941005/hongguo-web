@@ -669,6 +669,16 @@ body{
 .chip.active{background:linear-gradient(100deg,var(--brand),var(--brand2));border-color:transparent;color:#fff;
   font-weight:650;box-shadow:0 8px 20px rgba(255,77,109,.24)}
 
+/* 推荐偏好（全部 / 男频 / 女频）：本地启发式重排，不是官方分类 */
+.audience-bar{display:flex;align-items:center;flex-wrap:wrap;gap:8px 10px;margin:-2px 2px 14px}
+.audience-label{flex:0 0 auto;font-size:10px;letter-spacing:.18em;color:var(--muted);font-weight:700}
+.audience-options{display:inline-flex;gap:3px;padding:3px;border:1px solid var(--surface-line);border-radius:11px;background:var(--surface)}
+.audience-btn{border:0;background:transparent;color:var(--muted);padding:7px 13px;border-radius:8px;font:inherit;font-size:12.5px;line-height:1;cursor:pointer;transition:.18s}
+.audience-btn:hover{color:var(--text-strong)}
+.audience-btn.active{background:linear-gradient(100deg,var(--brand),var(--brand2));color:#fff;font-weight:650;box-shadow:0 6px 16px rgba(255,77,109,.24)}
+.audience-btn:focus-visible{outline:2px solid var(--brand);outline-offset:2px}
+.audience-hint{font-size:11px;line-height:1.4;color:var(--muted)}
+
 /* 片库卡片 */
 .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(154px,1fr));gap:22px 17px}
 .card{position:relative;display:flex;flex-direction:column;background:transparent;border:0;border-radius:15px;

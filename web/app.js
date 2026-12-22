@@ -1251,6 +1251,37 @@
     if (bar) bar.classList.add('hidden');
   }
 
+  // ---- 推荐受众偏好（全部 / 男频 / 女频）----
+  // 上游榜单没有可用的性别字段，这里仅按标题/简介关键词本地估算重排，不是官方分类。
+  var AUDIENCE_KEY = 'hg_audience';
+  var AUDIENCE_LABEL = { all: '全部', male: '男频', female: '女频' };
+  function audiencePref() {
+    try {
+      var v = localStorage.getItem(AUDIENCE_KEY) || 'all';
+      return AUDIENCE_LABEL[v] ? v : 'all';
+    } catch (e) { return 'all'; }
+  }
+  function syncAudienceBar() {
+    var bar = $('audienceBar'), box = $('audienceOptions');
+    if (!bar) return;
+    var on = state.mode === 'recommend' || state.mode === 'foryou';
+    bar.classList.toggle('hidden', !on);
+    if (!on || !box) return;
+    var cur = audiencePref(), btns = box.children || [];
+    for (var i = 0; i < btns.length; i += 1) {
+      var onBtn = btns[i].getAttribute('data-audience') === cur;
+      btns[i].classList.toggle('active', onBtn);
+      btns[i].setAttribute('aria-pressed', onBtn ? 'true' : 'false');
+    }
+  }
+  function setAudiencePref(v) {
+    if (!AUDIENCE_LABEL[v]) v = 'all';
+    try { localStorage.setItem(AUDIENCE_KEY, v); } catch (e) {}
+    if (state.mode === 'recommend') loadRecommend();
+    else if (state.mode === 'foryou') loadForYou();
+    else syncAudienceBar();
+  }
+
   function renderChips() {
     var box = $('chips'); box.textContent = '';
     var bar = $('chipbar');
@@ -1282,6 +1313,7 @@
       c.classList.toggle('loading', !!o.loading);
       c.textContent = o.loading ? '…' : (o.count != null ? String(o.count) : '0');
     }
+    syncAudienceBar();
   }
 
   function syncListCount() {
@@ -1991,7 +2023,7 @@
     state.page += 1;
     var p = state.page;
     var req;
-    if (state.mode === 'recommend') req = api('/api/recommend', { page: p }, { timeoutMs: LIST_TIMEOUT_MS });
+    if (state.mode === 'recommend') req = api('/api/recommend', { page: p, audience: audiencePref() }, { timeoutMs: LIST_TIMEOUT_MS });
     else if (state.mode === 'search') req = api('/api/search', { source: cur(), q: state.q, page: p }, { timeoutMs: LIST_TIMEOUT_MS });
     else if (state.mode === 'category') req = api('/api/category', { source: cur(), tid: state.tid, page: p }, { timeoutMs: LIST_TIMEOUT_MS });
     else req = api('/api/home', { source: cur(), page: p }, { timeoutMs: LIST_TIMEOUT_MS });
@@ -2030,18 +2062,19 @@
   // ---- 推荐页（红果各榜单按真实评分合并排序） ----
   function loadRecommend() {
     setView('home'); setNav('recommend'); showNotice('');
+    var aud = audiencePref();
     state.searching = false;
     state.hasMore = false;
     var seq = nextReq();
     state.aggregate = false; state.aggGroups = [];
     state.mode = 'recommend'; state.tid = ''; state.q = ''; state.page = 1; state.classes = [];
     hideHero(); hideChipbar();
-    setListHead({ kicker: '必看榜单', title: '为你推荐', sub: '综合评分、热度与更新排序', unit: '部短剧', loading: true });
+    setListHead({ kicker: '必看榜单', title: '为你推荐', sub: '综合评分、热度与更新排序' + (aud === 'all' ? '' : ' · 已按' + AUDIENCE_LABEL[aud] + '偏好重排（本地估算）'), unit: '部短剧', loading: true });
     $('chips').textContent = ''; $('grid').textContent = ''; $('btnMore').classList.add('hidden');
     setEmptyState('加载推荐中…');
     setAutoMore(true);
     state.loadingMore = true;
-    return api('/api/recommend', { page: 1 }, { timeoutMs: LIST_TIMEOUT_MS }).then(function (r) {
+    return api('/api/recommend', { page: 1, audience: aud }, { timeoutMs: LIST_TIMEOUT_MS }).then(function (r) {
       if (!isCurrent(seq)) { state.loadingMore = false; setAutoMore(false); return; }
       state.failedAction = null;
       state.items = r.items || []; state.hasMore = !!r.hasMore;
@@ -2060,13 +2093,19 @@
   function forYouNote(r) {
     var b = (r && r.basis) || {};
     var head = '✨ 猜你喜欢：';
-    if (b.mode === 'collab') return head + '根据你的 ' + b.seeds + ' 部观看记录，找到 ' + b.coUsers + ' 位看剧口味相近的用户，推荐他们也在追的剧。';
-    if (b.mode === 'similar') return head + '根据你的 ' + b.seeds + ' 部观看记录推荐相似题材（暂无可参考的共同观看数据）。';
-    if (b.seeds) return head + '根据你的 ' + b.seeds + ' 部观看记录暂时没找到相近的剧，先补一些热门；多看几部后推荐会更准。';
-    return head + '还没有观看记录，先给你热门榜单；看几部之后这里会变成专属推荐。';
+    var msg;
+    if (b.mode === 'collab') msg = head + '根据你的 ' + b.seeds + ' 部观看记录，找到 ' + b.coUsers + ' 位看剧口味相近的用户，推荐他们也在追的剧。';
+    else if (b.mode === 'similar') msg = head + '根据你的 ' + b.seeds + ' 部观看记录推荐相似题材（暂无可参考的共同观看数据）。';
+    else if (b.seeds) msg = head + '根据你的 ' + b.seeds + ' 部观看记录暂时没找到相近的剧，先补一些热门；多看几部后推荐会更准。';
+    else msg = head + '还没有观看记录，先给你热门榜单；看几部之后这里会变成专属推荐。';
+    if (b.audience && AUDIENCE_LABEL[b.audience] && b.audience !== 'all') {
+      msg += ' 已按' + AUDIENCE_LABEL[b.audience] + '偏好筛选（本地估算，仅供参考）。';
+    }
+    return msg;
   }
   function loadForYou() {
     setView('home'); setNav('foryou'); showNotice('');
+    var aud = audiencePref();
     state.searching = false;
     state.hasMore = false;
     var seq = nextReq();
@@ -2084,7 +2123,7 @@
     });
     // P3(#7)：无论 0 结果 / 失败 / 超时，占位「正在为你挑选…」都必须被真实空态替换掉。
     var done = function () { state.loadingMore = false; setAutoMore(false); };
-    return postJson('/api/for-you', { seeds: seeds }, { timeoutMs: LIST_TIMEOUT_MS }).then(function (r) {
+    return postJson('/api/for-you', { seeds: seeds, audience: aud }, { timeoutMs: LIST_TIMEOUT_MS }).then(function (r) {
       done();
       if (!isCurrent(seq)) return;
       state.failedAction = null;
@@ -5060,6 +5099,14 @@
   $('btnHome').addEventListener('click', function () { loadHome(); });
   $('btnRecommend').addEventListener('click', function () { loadRecommend(); });
   $('btnForYou').addEventListener('click', function () { loadForYou(); });
+  var audienceOptions = $('audienceOptions');
+  if (audienceOptions) audienceOptions.addEventListener('click', function (e) {
+    var btn = e.target && e.target.closest ? e.target.closest('button[data-audience]') : null;
+    if (!btn) return;
+    var v = btn.getAttribute('data-audience');
+    if (v === audiencePref()) return;
+    setAudiencePref(v);
+  });
   // P1(#2)：滚动只触发「是否该补页」的判断，不再重置自动补页预算
   // （旧实现 autoChain = 0 让 5 页上限失效，源 hasMore 恒真时能一直翻下去）。
   window.addEventListener('scroll', function () { maybeAutoMore(); }, { passive: true });

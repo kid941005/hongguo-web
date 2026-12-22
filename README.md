@@ -33,13 +33,13 @@
 | --- | --- |
 | 内置红果 | V5 签名取址（SM3 + x-helios / x-medusa / x-ss-stub）+ CENC 分块解密 + Range 转发；360P H.264、720P VVC、1080P HEVC 由服务端按需转成 H.264 HLS；系列剧季表切换 |
 | JS 源 | 单文件 spider，独立 worker 线程沙箱；网页内导入 / 自检 / 删除 / 自动更新；多源聚合搜索；播放失败自动换源；直连 / 代理线路一键切换 |
-| 发现 | 首页、分类分页、搜索、推荐（多榜单真实评分合并）、猜你喜欢（协同过滤 + 相似题材 + 热门兜底）、无限滚动 |
+| 发现 | 首页、分类分页、搜索、推荐（多榜单真实评分合并，可按男频 / 女频偏好重排）、猜你喜欢（协同过滤 + 相似题材 + 热门兜底）、无限滚动 |
 | 播放 | HLS 多码率切档、当前分辨率徽标、0.5×–2× 倍速、全屏、上一集 / 下一集、常显进度、单击暂停 / 双击全屏、失败诊断、替代源 |
 | 下载 | 详情页一键下载到 NAS（服务端后台执行，关页面不中断）；选集里每集带 ⬇ 角标可单集直下；完结剧下载全集，可合并为一个长视频；保存目录可自定义；任务列表看进度、取消、重试、删除、直接播放成品 |
 | 个人数据 | 账号登录、观看历史 / 续播、收藏、追剧提醒、倍速偏好，SQLite 跨设备同步 |
 | 界面 | 深色 / 浅色 / 跟随设备、响应式、手机端菜单抽屉、PWA、深链 |
 | 运维 | /health、/api/metrics、/api/alerts、缓存清理、下一集预热、访问日志、Webhook 告警、播放通道探针、在线热更新（OTA） |
-| 质量 | server/selftest.mjs 离线自测（715 断言）+ P2/P3 专项回归，CI 构建镜像前先跑 |
+| 质量 | server/selftest.mjs 离线自测（764 断言）+ P2/P3 专项回归，CI 构建镜像前先跑 |
 
 ## 界面
 
@@ -97,7 +97,7 @@ curl -s http://localhost:8787/health
 正常返回：
 
 ```json
-{"service":"hongguo-web","ok":true,"version":"0.19.3","active":"hongguo","sources":5,"accounts":true,"tokenRequired":false,"update":{"available":false,"version":""}}
+{"service":"hongguo-web","ok":true,"version":"0.19.4","active":"hongguo","sources":5,"accounts":true,"tokenRequired":false,"update":{"available":false,"version":""}}
 ```
 
 也可以跑仓库自带的冒烟脚本（健康、源列表、首页、猜你喜欢、通道探针）：
@@ -293,7 +293,7 @@ GitHub 未认证 API 按出口 IP 限 60 次/小时；即使走不消耗 API 配
 | 关闭官方 SDK 取址 | `HONGGUO_SDK_PLAYBACK: "0"` |
 | 允许代理内网媒体 | `ALLOW_PRIVATE_MEDIA: "1"`（默认拒绝，防 SSRF） |
 | 改时区 | `TZ: "Asia/Shanghai"` |
-| 固定版本 | 镜像改成 `:0.19.3` |
+| 固定版本 | 镜像改成 `:0.19.4` |
 | 开启在线热更新 | 设置 → 系统设置；补丁源默认取镜像内 `UPDATE_REPO` 指向的 GitHub Releases |
 
 <details>
@@ -399,8 +399,9 @@ GitHub 未认证 API 按出口 IP 限 60 次/小时；即使走不消耗 API 配
 
 - **顶栏**：桌面端是「外观 / 账号 / 历史 / 源」四组下拉；手机端收进右上角「☰ 菜单」抽屉，一格一点即达。
 - **首页 / 分类**：首页含今日精选 Hero（6 部轮播）与热播片单；分类页分页浏览，支持无限滚动。
-- **推荐**：把内置红果四个榜单（热播 / 真人 / 漫剧 / AI）按真实评分合并排序，卡片显示评分。
-- **猜你喜欢**：协同过滤、相似题材、热门兜底三路信号合并；登录后跨设备一致。
+- **推荐**：把内置红果四个榜单（热播 / 真人 / 漫剧 / AI）按真实评分合并排序，卡片显示评分。推荐页与猜你喜欢页提供「全部 / 男频 / 女频」受众偏好；跨榜轮流取剧、同一系列只保留一部，选择保存在浏览器 `localStorage` 的 `hg_audience`。
+- **猜你喜欢**：协同过滤、相似题材、热门兜底三路信号合并；登录后跨设备一致；同样支持受众偏好。
+- **受众偏好的边界**：上游榜单没有可用的性别字段，男频 / 女频由标题与简介关键词在本地估算，仅供参考；只排除确定属于另一侧的剧，无法判断的保留，不保证每部都符合偏好。
 - **搜索**：红果内置源按「官网索引 → App 签名通道 → 首页推荐池」三级降级；源下拉选「全部源」可并发聚合，卡片带源名徽标。
 - **多源聚合**：各源并发、先回先展示；顶部提示条显示已返回源数、总条数与失败原因。
 
@@ -581,8 +582,8 @@ var spider = {
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
 | GET | /api/home?source=&page= | 首页（classes + items），带 SWR 语义 |
-| GET | /api/recommend?page= | 推荐页：四榜单按真实评分合并排序 |
-| POST | /api/for-you | 猜你喜欢：`{ seeds?, refresh? }` |
+| GET | /api/recommend?page=&audience= | 推荐页：四榜单按真实评分合并排序；`audience=all\|male\|female`（默认 `all`）按受众偏好重排 |
+| POST | /api/for-you | 猜你喜欢：`{ seeds?, refresh?, audience? }`；`audience` 同推荐接口 |
 | GET | /api/category?source=&tid=&page= | 分类列表 |
 | GET | /api/search?source=&q=&page= | 搜索；`source=__all`（或 `all=1`）为多源聚合 |
 | GET | /api/detail?source=&id= | 详情（标签、线路、剧集；内置红果带 seasons） |
@@ -628,9 +629,10 @@ hongguo-web/
 │  ├─ transcode.mjs / hls-tc.mjs    # VVC / HEVC → H.264 转码与 HLS 任务
 │  ├─ monitor.mjs                   # 通道探针与告警
 │  ├─ recommend.mjs                 # 推荐 / 猜你喜欢排序
+│  ├─ recommend-audience.mjs        # 男频 / 女频本地估算、同系列去重与跨榜打散
 │  ├─ db.mjs / users.mjs            # SQLite 与用户数据
 │  ├─ http.mjs                      # 路由、鉴权、访问日志
-│  ├─ selftest.mjs                  # 离线自测（715 断言）
+│  ├─ selftest.mjs                  # 离线自测（764 断言）
 │  ├─ tests/                        # P2/P3 专项回归（9 套）
 │  └─ scripts/smoke.mjs             # 发布冒烟
 ├─ scripts/                         # make-update-manifest.mjs / make-factory.mjs（补丁包 / 出厂基线）
@@ -668,6 +670,7 @@ hongguo-web/
 - **剧集元数据缓存**：列表/搜索/推荐的卡片标题、封面、简介等按 id 缓存在 `DATA_DIR/card-meta.json`（最多 3000 条，按最近使用淘汰）；详情接口缺元数据时回填。fqnovelpic 的 HEIC 封面统一转为 `p3-novel.byteimg.com` 的可渲染 JPEG。
 - **PWA**：Service Worker 只在 https:// 或 http://localhost 启用；局域网纯 HTTP 可用但没有离线缓存、不能安装。
 - **推荐页首次加载慢**：需抓四个榜单约 20 页（约 10 秒），结果缓存 10 分钟。
+- **受众偏好是本地估算**：`audience=all|male|female` 只影响推荐与猜你喜欢的重排；优先展示关键词判断为所选受众的剧，其余保留在后，不改变首页、分类、搜索。切换偏好在全部、男频、女频各自缓存。
 - **聚合搜索耗时**：各源并发、先回先展示；单源上限 12 秒（内置红果 30 秒），超时只丢该源并注明。
 - **JS 源沙箱**：默认 64MB 内存上限；死循环 / 超时 / 内存超限自动终止该源子进程，下次调用自动重启。
 - **源自动更新**：只对 HTTPS 上游的用户 JS 源生效；内置源随镜像升级，不参与自动更新。
@@ -679,6 +682,7 @@ hongguo-web/
 
 最新发布见 [Releases](https://github.com/kid941005/hongguo-web/releases)。main 对应 `:edge`；正式版本打 v* 标签并同时推 `:版本号` 与 `:latest`。
 
+- **v0.19.4**：优化推荐并新增男频/女频偏好（#39）。推荐页可在「全部 / 男频 / 女频」间切换，默认全部，选择保存在 localStorage 并同步影响「猜你喜欢」；`/api/recommend` 与 `/api/for-you` 支持可选 `audience=all|male|female`，各受众缓存隔离。「全部」在四个榜单间轮流取剧，同系列先推一部、其余季靠后；男频/女频按片名、简介与题材标签本地估算，优先同侧、保留待确认并排除确定属于另一侧的条目，界面标注「本地估算，仅供参考」。上游没有可靠的男女频字段，不改变首页、分类与搜索。selftest 764 assertions。
 - **v0.19.3**：修复 #38。自动续播切换到下一集时继承上一集已淡出的控制层状态，不再重新弹出工具栏；自然播完时浏览器先派发的 `pause` 也不会提前亮出控制层。点按画面、移动鼠标/触摸、按播放器按键或打开菜单仍会正常唤出，手动换集、暂停、关闭连播或播放到末集保持原有显示规则。原 issue 里「播放器定时关闭（睡前设置半小时后停止）」的诉求归并到已有需求 #28，不在本版本实现。selftest 715 assertions。
 - **v0.19.2**：修复 #35、#33、#30。账号菜单新增「删除账号」，需输入当前密码确认，事务删除账号及观看历史、收藏、追剧、偏好与登录令牌，并清除本机相关登录态、观看记录和倍速设置。系统设置新增「手动离线更新」：自动更新源不可用时，可从发布页下载 `update-manifest.json` 与同版本 `.tar.gz` 补丁包后一起上传，仍强制 Ed25519 验签、SHA-256/大小、路径白名单、语法校验与失败回滚，不依赖在线更新源。修复 VVC 低清晰度（720P/540P/480P/360P）转码音画不同步：从源 MP4 的 `stts` 推断真实帧率（实测 30fps，ffmpeg vvc 裸流默认 25fps）再传给转码器，1080P HEVC 路径不受影响。selftest 677 assertions。
 - **v0.19.1**：修复 #32、#34。出厂基线重新包含 `server/sdk-playback` 的 Python 解析器及随附资源（仍排除 `__pycache__`）；为兼容旧更新器的校验白名单，OTA 清单不带这些 Python 文件，运行层缺失时改从镜像内不可变副本读取，重新拉取镜像后完整写入出厂基线。列表、搜索、推荐卡片按 id 将标题、封面等元数据缓存到 `DATA_DIR/card-meta.json`（最多 3000 条），官网/App 详情返回挑战或空元数据时自动回填；fqnovelpic 的 HEIC 封面统一转为可渲染的 byteimg JPEG。升级后访问一次列表或搜索即可逐步积累本地缓存。selftest 583 assertions。

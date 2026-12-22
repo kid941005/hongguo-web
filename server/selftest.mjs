@@ -44,6 +44,8 @@ import { createUpstreamGuard, isRejectStatus, upstreamCooldown } from "./upstrea
 import { createEpisodeCache } from "./episode-cache.mjs";
 import { createDownloads } from "./downloads.mjs";
 import { createServer } from "./http.mjs";
+import { createRecommend } from "./recommend.mjs";
+import { audienceLabel, audienceOf, audienceProfile, arrangeRecommend, familyKey, normalizeAudience } from "./recommend-audience.mjs";
 import {
   buildTarGz,
   compareVersions,
@@ -2607,6 +2609,155 @@ section("手动上传更新包（issue #33）");
   ok(webCss.includes(".ota-manual-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr))"), "手动更新界面：响应式文件选择布局已提供样式");
 }
 
+
+ section("推荐受众偏好与重排（issue #39）");
+
+ {
+   eq(normalizeAudience("male"), "male", "受众：male 原样保留");
+   eq(normalizeAudience("男频"), "male", "受众：男频归一为 male");
+   eq(normalizeAudience(" 女频 "), "female", "受众：女频归一为 female");
+   eq(normalizeAudience("unknown-input"), "all", "受众：不认识的值回落到全部");
+   eq(audienceLabel("female"), "女频", "受众：female 展示为女频");
+
+   const basePool = [
+     { id: "m1", title: "战神归来", bang: "榜一", score: 10 },
+     { id: "m2", title: "战神归来第二季", bang: "榜一", score: 9 },
+     { id: "f1", title: "闪婚老公", bang: "榜二", score: 8 },
+     { id: "u1", title: "无名故事", bang: "榜三", score: 7 },
+     { id: "m3", title: "修仙掌门", bang: "榜二", score: 6 },
+     { id: "f2", title: "千金归来", bang: "榜三", score: 5 },
+   ];
+   eq(audienceProfile({ title: "战神归来" }).audience, "male", "受众：明确男频标题归 male");
+   eq(audienceProfile({ title: "闪婚老公" }).audience, "female", "受众：明确女频标题归 female");
+   eq(audienceProfile({ title: "无名故事" }).audience, "unknown", "受众：没有信号时保持待确认（unknown）");
+   eq(familyKey(basePool[1]), familyKey(basePool[0]), "系列：第二季与第一季归并为一个系列");
+   eq(familyKey({ title: "蜜梨传3" }), "蜜梨传", "系列：尾部数字季数能归并");
+
+   const allOrder = arrangeRecommend(basePool, "all");
+   eq(allOrder.length, basePool.length, "重排：全部模式不丢任何候选");
+   eq(new Set(allOrder).size, basePool.length, "重排：全部模式不复制对象，只重排");
+   eq(allOrder.map((it) => it.id).join(","), "m1,f1,u1,m3,f2,m2", "重排：四榜轮转在前，同系列后续季度放末尾");
+
+   const maleOrder = arrangeRecommend(basePool, "male");
+   eq(maleOrder.map((it) => it.id).join(","), "m1,m3,u1,m2", "男频：有把握的男频优先、待确认保留、确定女频移除");
+   const femaleOrder = arrangeRecommend(basePool, "female");
+   eq(femaleOrder.map((it) => it.id).join(","), "f1,f2,u1", "女频：有把握的女频优先、待确认保留、确定男频移除");
+   eq(femaleOrder.some((it) => it.id.startsWith("m")), false, "女频：不混入确定男频的剧");
+ }
+
+ {
+   const appSource = fs.readFileSync(path.join(HERE, "..", "web", "app.js"), "utf8");
+   const indexHtml = fs.readFileSync(path.join(HERE, "..", "web", "index.html"), "utf8");
+   const styleCss = fs.readFileSync(path.join(HERE, "..", "web", "style.css"), "utf8");
+   ok(indexHtml.includes('id="audienceBar"') && indexHtml.includes('data-audience="male"') && indexHtml.includes('data-audience="female"'), "推荐界面：已加入全部/男频/女频选项");
+   ok(indexHtml.includes("本地估算，仅供参考"), "推荐界面：明确标注偏好是本地关键词估算");
+   ok(styleCss.includes(".audience-options") && styleCss.includes(".audience-btn.active"), "推荐界面：受众选项已有样式与选中态");
+   ok(appSource.includes("api('/api/recommend', { page: 1, audience: aud }") && appSource.includes("postJson('/api/for-you', { seeds: seeds, audience: aud }"), "推荐请求：首次加载与猜你喜欢都携带受众偏好");
+   ok(appSource.includes("audience: audiencePref()"), "推荐请求：翻页也携带当前受众偏好");
+   ok(appSource.includes("syncAudienceBar();") && appSource.includes("var AUDIENCE_KEY = 'hg_audience';"), "推荐界面：列表渲染同步受众条，选择保存在 hg_audience");
+
+   const from = appSource.indexOf("  // ---- 推荐受众偏好（全部 / 男频 / 女频）----");
+   const to = appSource.indexOf("  function renderChips() {", from);
+   ok(from > 0 && to > from, "推荐界面：app.js 能定位受众偏好函数段");
+   const slice = appSource.slice(from, to);
+   const store = new Map();
+   const storage = { getItem(k) { return store.has(k) ? store.get(k) : null; }, setItem(k, v) { store.set(k, String(v)); } };
+   const makeBtn = (value) => {
+     const cls = new Set(value === "all" ? ["active"] : []);
+     const attrs = { "data-audience": value, "aria-pressed": value === "all" ? "true" : "false" };
+     return {
+       classList: { toggle(name, on) { if (on) cls.add(name); else cls.delete(name); }, contains(name) { return cls.has(name); } },
+       getAttribute(name) { return attrs[name]; },
+       setAttribute(name, value) { attrs[name] = String(value); }, attrs,
+     };
+   };
+   const buttons = [makeBtn("all"), makeBtn("male"), makeBtn("female")];
+   const barCls = new Set(["hidden"]);
+   const bar = { classList: { toggle(name, on) { if (on) barCls.add(name); else barCls.delete(name); }, contains(name) { return barCls.has(name); } } };
+   const box = { children: buttons };
+   const elements = { audienceBar: bar, audienceOptions: box };
+   const stateStub = { mode: "home" };
+   const reloads = [];
+   const factory = new Function("localStorage", "$", "state", "loadRecommend", "loadForYou", slice + "\n return { audiencePref, syncAudienceBar, setAudiencePref };");
+   const pref = factory(storage, (id) => elements[id] || null, stateStub, () => reloads.push("recommend"), () => reloads.push("foryou"));
+   eq(pref.audiencePref(), "all", "前端偏好：默认全部");
+   pref.syncAudienceBar();
+   eq(bar.classList.contains("hidden"), true, "前端偏好：非推荐/猜你喜欢视图隐藏受众选项");
+   stateStub.mode = "recommend";
+   pref.syncAudienceBar();
+   eq(bar.classList.contains("hidden"), false, "前端偏好：为你推荐显示受众选项");
+   eq(buttons[0].getAttribute("aria-pressed"), "true", "前端偏好：默认全部按钮为选中态");
+   pref.setAudiencePref("female");
+   eq(storage.getItem("hg_audience"), "female", "前端偏好：选择女频后写入本地持久化");
+   eq(reloads.join(","), "recommend", "前端偏好：切换后重载当前推荐页");
+   pref.syncAudienceBar();
+   eq(buttons[2].getAttribute("aria-pressed"), "true", "前端偏好：女频按钮同步选中态");
+   eq(buttons[0].getAttribute("aria-pressed"), "false", "前端偏好：全部按钮同时取消选中态");
+   stateStub.mode = "foryou";
+   pref.setAudiencePref("male");
+   eq(reloads.join(","), "recommend,foryou", "前端偏好：猜你喜欢页面切换后重载猜你喜欢而非推荐页");
+   pref.setAudiencePref("bogus");
+   eq(storage.getItem("hg_audience"), "all", "前端偏好：非法值回落到全部");
+ }
+
+ {
+   const seenAud = [];
+   const service = createRecommend({
+     catalog: {
+       async recommend(page, aud) { seenAud.push(aud); return { items: [
+         { id: "m1", source: "hongguo", title: "战神归来", cover: "c", tags: [], desc: "" },
+         { id: "m2", source: "hongguo", title: "修仙掌门", cover: "c", tags: [], desc: "" },
+         { id: "f1", source: "hongguo", title: "闪婚老公", cover: "c", tags: [], desc: "" },
+         { id: "u1", source: "hongguo", title: "无名故事", cover: "c", tags: [], desc: "" },
+       ] }; },
+       async home() { return { items: [] }; },
+     },
+     log: { error() {} },
+   });
+   const male = await service.forYou({ seeds: [], audience: "男频" });
+   eq(male.basis.audience, "male", "猜你喜欢：传男频时结果记录 audience=male");
+   eq(male.items.some((it) => audienceOf(it) === "female"), false, "猜你喜欢：男频过滤掉确定女频的候选");
+   ok(male.items.some((it) => audienceOf(it) === "unknown") && male.items.some((it) => audienceOf(it) === "male"), "猜你喜欢：男频保留待确认与已确定男频候选");
+   eq(seenAud.length, 2, "猜你喜欢：男频从推荐目录取两页候选");
+   eq(seenAud.every((aud) => aud === "male"), true, "猜你喜欢：目录推荐同样收到归一化后的 male");
+
+   const all = await service.forYou({ seeds: [], audience: "all" });
+   eq(all.basis.audience, "all", "猜你喜欢：全部值返回 all 结果");
+   eq(all.cached, false, "猜你喜欢：不同受众不会误用前一个受众的缓存");
+   ok(all.items.some((it) => audienceOf(it) === "female"), "猜你喜欢：全部模式仍包含女频候选");
+   const allAgain = await service.forYou({ seeds: [], audience: "all" });
+   eq(allAgain.cached, true, "猜你喜欢：同受众同条件命中缓存");
+   const maleAgain = await service.forYou({ seeds: [], audience: "male" });
+   eq(maleAgain.basis.audience, "male", "猜你喜欢：男频缓存与全部缓存分开保存");
+   ok(maleAgain.cached === true, "猜你喜欢：男频二次请求仍能命中自己的缓存");
+ }
+
+ {
+   let gotGet = null, gotPost = null;
+   const apiServer = createServer({
+     provider: { metrics: () => ({}) },
+     sources: { activeId: "builtin", list: () => ({ sources: [] }) },
+     catalog: { async recommend(page, aud) { gotGet = { page, aud }; return { items: [], page, hasMore: false, total: 0 }; } },
+     recommend: { async forYou(opts) { gotPost = opts; return { items: [], basis: { audience: opts.audience } }; } },
+     webDir: path.join(HERE, "..", "web"),
+     version: "0.0.0",
+   });
+   await new Promise((resolve) => apiServer.listen(0, "127.0.0.1", resolve));
+   const apiBase = "http://127.0.0.1:" + apiServer.address().port;
+   try {
+     let res = await fetch(apiBase + "/api/recommend?page=2&audience=female");
+     await res.json();
+     eq(res.status, 200, "推荐接口：GET 携带 audience 参数正常返回");
+     eq(gotGet && gotGet.aud, "female", "推荐接口：GET audience 原样交给目录层归一化");
+     eq(gotGet && gotGet.page, 2, "推荐接口：GET 仍正确解析 page 参数");
+     res = await fetch(apiBase + "/api/for-you", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ seeds: [], audience: "female" }) });
+     await res.json();
+     eq(res.status, 200, "猜你喜欢接口：POST 携带 audience 正常返回");
+     eq(gotPost && gotPost.audience, "female", "猜你喜欢接口：POST 把 audience 传给推荐服务");
+   } finally {
+     await new Promise((resolve) => apiServer.close(resolve));
+   }
+ }
 
 console.log("");
 if (failures.length) {

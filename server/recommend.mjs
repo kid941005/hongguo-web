@@ -1,4 +1,5 @@
 import { withTimeout, titleKey, titleScore } from "./util.mjs";
+import { audienceOf, normalizeAudience } from "./recommend-audience.mjs";
 
 // 猜你喜欢：基于观看历史的推荐。
 // 三个信号源（按权重叠加）：
@@ -55,7 +56,8 @@ export function createRecommend({ catalog, users = null, sources = null, log = c
     for (let i = 0; i < rows.length - 200; i += 1) cache.delete(rows[i][0]);
   }
 
-  async function build({ user, seeds }) {
+  async function build({ user, seeds, audience = "all" }) {
+    const aud = normalizeAudience(audience);
     const seedKeys = new Set(seeds.map(keyOf));
     const scores = new Map();
 
@@ -63,6 +65,11 @@ export function createRecommend({ catalog, users = null, sources = null, log = c
       if (!item || !item.id || !points) return;
       const k = keyOf(item);
       if (seedKeys.has(k)) return; // 已经看过的剧不再推荐
+      if (aud !== "all") {
+        const kind = audienceOf(item);
+        // 拿不准的剧（unknown）两侧都保留；只去掉确定属于另一侧的候选。
+        if (kind !== "unknown" && kind !== aud) return;
+      }
       let row = scores.get(k);
       if (!row) {
         row = { item: { id: String(item.id), source: String(item.source || ""), title: str(item.title, 200), cover: str(item.cover, 500), remarks: str(item.remarks, 200), tags: Array.isArray(item.tags) ? item.tags.slice(0, 4) : [] }, points: 0, reasons: {}, top: "popular" };
@@ -95,7 +102,7 @@ export function createRecommend({ catalog, users = null, sources = null, log = c
     const pool = [];
     for (const page of [1, 2]) {
       try {
-        const r = await withTimeout(catalog.recommend(page), POOL_TIMEOUT, "推荐池超时");
+        const r = await withTimeout(catalog.recommend(page, aud), POOL_TIMEOUT, "推荐池超时");
         (r.items || []).forEach((it) => pool.push({ ...it, source: it.source || "hongguo" }));
       } catch { /* 推荐池拉取失败只影响填充数量 */ }
     }
@@ -147,23 +154,24 @@ export function createRecommend({ catalog, users = null, sources = null, log = c
     const mode = counts.collab > 0 ? "collab" : counts.similar > 0 ? "similar" : "popular";
     return {
       items,
-      basis: { mode, seeds: seeds.length, coUsers: supporters, total: items.length, counts },
+      basis: { mode, seeds: seeds.length, coUsers: supporters, total: items.length, counts, audience: aud },
       generatedAt: Date.now(),
     };
   }
 
-  async function forYou({ user = null, seeds = [] } = {}) {
+  async function forYou({ user = null, seeds = [], audience = "all" } = {}) {
     const account = user && user.id ? user : null;
+    const aud = normalizeAudience(audience);
     let seedList = [];
     if (account && users) {
       try { seedList = normalizeSeeds(users.listHistory(account.id, MAX_SEEDS)); } catch { seedList = []; }
     } else {
       seedList = normalizeSeeds(seeds).slice(0, MAX_SEEDS);
     }
-    const key = account ? "u" + account.id : "g" + seedList.map(keyOf).sort().join(",");
+    const key = (account ? "u" + account.id : "g" + seedList.map(keyOf).sort().join(",")) + "|" + aud;
     const hit = cache.get(key);
     if (hit && Date.now() - hit.at < CACHE_MS) return { ...hit.value, cached: true };
-    const value = await build({ user: account, seeds: seedList });
+    const value = await build({ user: account, seeds: seedList, audience: aud });
     cache.set(key, { at: Date.now(), value });
     trimCache();
     return { ...value, cached: false };

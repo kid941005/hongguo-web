@@ -1,6 +1,7 @@
 import { fail } from "./errors.mjs";
 import { transcodeAvailable, hevcTranscodeEnabled } from "./transcode.mjs";
 import { withTimeout, titleKey, titleScore } from "./util.mjs";
+import { arrangeRecommend, normalizeAudience } from "./recommend-audience.mjs";
 
 // 统一目录层：把「内置红果解密源」与「糖葫芦 / CatPawOpen 风格 JS 源」归一成同一套接口。
 // 约定：所有对外方法都返回 { source, items|lines|episodes, ... }，字段缺失一律给空值而不是 undefined。
@@ -975,9 +976,11 @@ export function createCatalog({ provider, sources }) {
     };
   }
 
-  // 推荐页：红果各榜单按真实评分合并后的稳定列表，按页切分给前端。
-  async function recommend(page = 1) {
+  // 推荐页：红果各榜单按真实评分合并后，按受众偏好 + 跨榜打散 + 系列去重排列，再分页给前端。
+  // audience 是启发式偏好（见 recommend-audience.mjs），不是上游的官方男女频分类。
+  async function recommend(page = 1, audience = "all") {
     const pageNo = Number(page) || 1;
+    const aud = normalizeAudience(audience);
     let pool = null;
     let stale = false;
     try {
@@ -989,12 +992,15 @@ export function createCatalog({ provider, sources }) {
       pool = recommendGood.pool;
       stale = true;
     }
+    // 先对完整池打散再切页：若先切页再重排，第二页会重新混入第一页的同系列/同榜单内容。
+    const ordered = arrangeRecommend(pool, aud);
     const start = (pageNo - 1) * RECOMMEND_PER_PAGE;
-    const slice = pool.slice(start, start + RECOMMEND_PER_PAGE);
+    const slice = ordered.slice(start, start + RECOMMEND_PER_PAGE);
     return {
       source: "hongguo",
       sourceName: "红果推荐",
       recommend: true,
+      audience: aud,
       page: pageNo,
       items: slice.map((row) => {
         const item = normVod(row);
@@ -1010,8 +1016,8 @@ export function createCatalog({ provider, sources }) {
         };
       }).filter(Boolean),
       // 池子按真实长度判定，并同样受 MAX_PAGE 硬上限约束（空页/末页都为 false）。
-      hasMore: pageNo < MAX_PAGE && start + slice.length < pool.length,
-      total: pool.length,
+      hasMore: pageNo < MAX_PAGE && start + slice.length < ordered.length,
+      total: ordered.length,
       stale,
     };
   }
