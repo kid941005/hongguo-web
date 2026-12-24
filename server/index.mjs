@@ -4,6 +4,7 @@ import { fileURLToPath } from "node:url";
 import { provider } from "./provider.mjs";
 import { SourceManager } from "./sources/manager.mjs";
 import { createCatalog } from "./catalog.mjs";
+import { pruneCatalogCachePartitions } from "./catalog-cache.mjs";
 import { createServer } from "./http.mjs";
 import { createMonitor } from "./monitor.mjs";
 import { createRecommend } from "./recommend.mjs";
@@ -22,8 +23,9 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 // index.mjs（argv[1] 是 start.mjs），因此不会再次进入本分支。
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const factoryDir = String(process.env.UPDATE_FACTORY_DIR || "").trim() || path.join(ROOT, ".factory");
-  if (fs.existsSync(path.join(factoryDir, "factory-meta.json"))) {
-    process.env.UPDATE_FACTORY_DIR = factoryDir;
+  const wantsCluster = !process.env.HG_ROLE && Math.max(1, Math.floor(Number(process.env.WEB_CONCURRENCY || 1) || 1)) > 1;
+  if (fs.existsSync(path.join(factoryDir, "factory-meta.json")) || wantsCluster) {
+    if (fs.existsSync(path.join(factoryDir, "factory-meta.json"))) process.env.UPDATE_FACTORY_DIR = factoryDir;
     const { spawn } = await import("node:child_process");
     const child = spawn(process.execPath, [path.join(ROOT, "server", "start.mjs"), ...process.argv.slice(2)], {
       stdio: "inherit",
@@ -92,7 +94,25 @@ if (!TOKEN) {
 }
 
 const sources = new SourceManager({ builtinDir: BUILTIN_DIR, dataDir: DATA_DIR });
-const catalog = createCatalog({ provider, sources });
+const catalogCacheDir = process.env.CATALOG_CACHE_DIR === "0"
+  ? ""
+  : (process.env.CATALOG_CACHE_DIR || path.join(DATA_DIR, "catalog-cache"));
+// 单进程模式（非集群 worker）清理以前集群模式留下的 backend/read-N 分片目录；集群主进程会自行清理过期分片。
+if (catalogCacheDir && !process.env.HG_CLUSTER) {
+  const pruned = pruneCatalogCachePartitions(catalogCacheDir, null);
+  if (pruned.dirs || pruned.files) console.log(JSON.stringify({ event: "catalog_cache_pruned", ...pruned }));
+}
+const catalog = createCatalog({
+  provider,
+  sources,
+  cacheDir: catalogCacheDir,
+  version,
+  cacheOptions: {
+    maxEntries: Number(process.env.CATALOG_CACHE_MAX_ENTRIES || 512) || 512,
+    maxBytes: Number(process.env.CATALOG_CACHE_MAX_BYTES || 32 * 1024 * 1024) || 32 * 1024 * 1024,
+    maxEntryBytes: Number(process.env.CATALOG_CACHE_MAX_ENTRY_BYTES || 256 * 1024) || 256 * 1024,
+  },
+});
 // 下载落盘目录就在数据卷里（compose 把 NAS 目录挂到 /app/data），因此「保存到 NAS」无需额外配置。
 const downloads = createDownloads({
   catalog,
@@ -234,7 +254,11 @@ function shutdown(signal) {
   };
   // P2-10：显式关停并等待 FFmpeg/HLS 任务与官方 SDK 子进程全部 close 后才退出。
   // 两个模块都幂等且拒绝新任务；任何一项失败也要收尾，不能把子进程留在后台继续跑。
-  Promise.allSettled([shutdownHlsTranscode(String(signal || "shutdown")), shutdownAllSdkPlayback(String(signal || "shutdown"))])
+  Promise.allSettled([
+    shutdownHlsTranscode(String(signal || "shutdown")),
+    shutdownAllSdkPlayback(String(signal || "shutdown")),
+    catalog.flushCache ? catalog.flushCache() : Promise.resolve(),
+  ])
     .then((results) => {
       for (const result of results) {
         if (result.status === "rejected") {

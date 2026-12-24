@@ -15,7 +15,7 @@ function normalizeMaxKeys(value) {
 }
 
 const KNOWN_METHODS = new Set(["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]);
-function normalizeMethod(method) {
+export function normalizeMethod(method) {
   const upper = String(method || "").toUpperCase();
   return KNOWN_METHODS.has(upper) ? upper : "OTHER";
 }

@@ -107,6 +107,22 @@ function prepareRuntime(factoryDir) {
   return runtimeDir;
 }
 
+const clusterRole = String(process.env.HG_ROLE || "").trim();
+const webConcurrency = Math.max(1, Math.floor(Number(process.env.WEB_CONCURRENCY || 1) || 1));
+if (clusterRole === "read") {
+  // 只读副本由主进程直接以运行层路径启动；不做运行层物化/OTA preflight，也不碰数据库与写状态。
+  const readRoot = process.env.HG_APP_ROOT ? path.resolve(process.env.HG_APP_ROOT) : ROOT;
+  await import(pathToFileURL(path.join(readRoot, "server", "read-worker.mjs")).href);
+} else if (!clusterRole && webConcurrency > 1) {
+  // 可选多进程：仅目录读副本横向扩展；单实例语义、并发上限与 OTA 闸门不变。
+  try {
+    const { runCluster } = await import("./cluster.mjs");
+    await runCluster({ root: ROOT, dataDir: DATA_DIR, concurrency: webConcurrency });
+  } catch (error) {
+    console.error(JSON.stringify({ event: "cluster_start_failed", message: String((error && error.message) || error) }));
+    process.exit(1);
+  }
+} else {
 let appRoot = ROOT;
 const factoryDir = String(process.env.UPDATE_FACTORY_DIR || "").trim();
 try {
@@ -138,4 +154,5 @@ try {
     stack: String((error && error.stack) || "").slice(0, 2000),
   }));
   process.exit(1);
+}
 }

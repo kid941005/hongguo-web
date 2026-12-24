@@ -361,6 +361,7 @@ const VENDOR_EXPORTS = [
   "videoInfoCache",
   "pageCache",
   "appSearchCache",
+  "webSearchCache",
   "rankPageRich",
   "rule",
   "CATEGORIES",
@@ -421,6 +422,59 @@ export function loadVendor() {
 const api = loadVendor();
 // 自测（server/selftest.mjs）直接复用这一份已加载的 vendor 上下文，不重复起 vm。
 export const vendor = api;
+
+// ---- P1：vendor 的 5 个缓存是 vm 独立 realm 里 new Map()，宿主侧 instanceof Map 恒为 false。
+// 用 Object.prototype.toString 判 Map，并包一层 get/set 计数 + 容量上限（sweep 只管 TTL/大小）。
+const VENDOR_CACHES = [
+  ["stream", "streamCache", 300000],
+  ["videoInfo", "videoInfoCache", 300000],
+  ["page", "pageCache", 180000],
+  ["appSearch", "appSearchCache", 300000],
+  ["webSearch", "webSearchCache", 120000],
+];
+const VENDOR_CACHE_MAX = 100;
+const VENDOR_CACHE_STATS = new Map();
+function isVendorCacheMap(cache) {
+  return Object.prototype.toString.call(cache) === "[object Map]";
+}
+function instrumentVendorCache(name, cache) {
+  const stat = { hits: 0, misses: 0, sets: 0, evictions: 0, deletes: 0, clears: 0 };
+  VENDOR_CACHE_STATS.set(name, stat);
+  const rawGet = cache.get.bind(cache);
+  const rawSet = cache.set.bind(cache);
+  const rawDelete = cache.delete.bind(cache);
+  const rawClear = cache.clear.bind(cache);
+  const rawKeys = cache.keys.bind(cache);
+  cache.get = function (key) {
+    const value = rawGet(key);
+    if (value === undefined) stat.misses += 1; else stat.hits += 1;
+    return value;
+  };
+  cache.set = function (key, value) {
+    rawSet(key, value);
+    stat.sets += 1;
+    while (cache.size > VENDOR_CACHE_MAX) {
+      const oldest = rawKeys().next().value;
+      if (oldest === undefined) break;
+      rawDelete(oldest);
+      stat.evictions += 1;
+    }
+    return cache;
+  };
+  cache.delete = function (key) {
+    const deleted = rawDelete(key);
+    if (deleted) stat.deletes += 1;
+    return deleted;
+  };
+  cache.clear = function () {
+    rawClear();
+    stat.clears += 1;
+  };
+}
+for (const [name, key] of VENDOR_CACHES) {
+  const cache = api[key];
+  if (isVendorCacheMap(cache)) instrumentVendorCache(name, cache);
+}
 
 // CENC 能力守卫（provider 层错误码映射）：把 cencInspect 的“不支持”结论翻译成本服务的业务码
 // CENC_UNSUPPORTED（见 errors.mjs，502）。供官方通道与自测复用；文案与 vendor 补丁保持一致。
@@ -1166,13 +1220,9 @@ export const provider = {
   // 上游风控/签名变化时，这是排查的第一步：比进容器删文件快一个量级。
   clearCache() {
     const cleared = {};
-    for (const [name, cache] of [
-      ["stream", api.streamCache],
-      ["videoInfo", api.videoInfoCache],
-      ["page", api.pageCache],
-      ["appSearch", api.appSearchCache],
-    ]) {
-      if (!(cache instanceof Map)) continue;
+    for (const [name, cacheName] of VENDOR_CACHES) {
+      const cache = api[cacheName];
+      if (!isVendorCacheMap(cache)) continue;
       cleared[name] = cache.size;
       cache.clear();
     }
@@ -1185,6 +1235,24 @@ export const provider = {
     METRICS.cacheClears += 1;
     METRICS.lastCacheClearAt = Date.now();
     return cleared;
+  },
+  cacheStats() {
+    const caches = {};
+    for (const [name, cacheName, ttlMs] of VENDOR_CACHES) {
+      const cache = api[cacheName];
+      if (!isVendorCacheMap(cache)) { caches[name] = { available: false }; continue; }
+      const stat = VENDOR_CACHE_STATS.get(name) || {};
+      caches[name] = {
+        size: cache.size, max: VENDOR_CACHE_MAX, ttlMs,
+        hits: stat.hits || 0, misses: stat.misses || 0, sets: stat.sets || 0,
+        evictions: stat.evictions || 0, deletes: stat.deletes || 0, clears: stat.clears || 0,
+      };
+    }
+    return {
+      caches,
+      own: { series: seriesCache.size, webSeries: webSeriesCache.size, webEpisodeIds: webEpisodeIds.size,
+        detail: detailCache.size, directory: directoryCache.size },
+    };
   },
   metrics() {
     return {
@@ -1405,16 +1473,30 @@ const METRICS = {
   qualityRetries: 0,
 };
 
-const CACHE_TTL = 300000;
 const CACHE_MAX = 100;
-setInterval(() => {
-  for (const cache of [api.streamCache, api.videoInfoCache, api.pageCache, api.appSearchCache]) {
+// 由定时器调用，也导出给离线测试直接验证 TTL 与容量上限（不等待 60s）。
+export function sweepVendorCaches(now = Date.now()) {
+  const removed = {};
+  for (const [name, cacheName, ttlMs] of VENDOR_CACHES) {
+    const cache = api[cacheName];
     // 上游实现变更时某个缓存可能不存在或不是 Map：跳过而不是让定时器抛异常拖垮进程。
-    if (!(cache instanceof Map)) continue;
+    if (!isVendorCacheMap(cache)) continue;
+    let count = 0;
     for (const [key, value] of cache) {
       const time = value && typeof value.time === "number" ? value.time : 0;
-      if (Date.now() - time > CACHE_TTL) cache.delete(key);
+      if (now - time > ttlMs) {
+        cache.delete(key);
+        count += 1;
+      }
     }
-    while (cache.size > CACHE_MAX) cache.delete(cache.keys().next().value);
+    while (cache.size > CACHE_MAX) {
+      const oldest = cache.keys().next().value;
+      if (oldest === undefined) break;
+      cache.delete(oldest);
+      count += 1;
+    }
+    if (count) removed[name] = count;
   }
-}, 60000).unref();
+  return removed;
+}
+setInterval(() => sweepVendorCaches(), 60000).unref();

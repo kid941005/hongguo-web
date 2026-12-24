@@ -2,6 +2,9 @@ import { fail } from "./errors.mjs";
 import { transcodeAvailable, hevcTranscodeEnabled } from "./transcode.mjs";
 import { withTimeout, titleKey, titleScore } from "./util.mjs";
 import { arrangeRecommend, normalizeAudience } from "./recommend-audience.mjs";
+import { createHash } from "node:crypto";
+import { attachPreparedJson } from "./prepared-json.mjs";
+import { createCatalogDiskCache } from "./catalog-cache.mjs";
 
 // 统一目录层：把「内置红果解密源」与「糖葫芦 / CatPawOpen 风格 JS 源」归一成同一套接口。
 // 约定：所有对外方法都返回 { source, items|lines|episodes, ... }，字段缺失一律给空值而不是 undefined。
@@ -12,6 +15,15 @@ const TIMEOUT_HOME = 40000;
 const HOME_FRESH_MS = 90 * 1000;
 const HOME_STALE_MS = 6 * 60 * 60 * 1000;
 const HOME_CACHE_MAX = 16;
+const CATEGORY_CACHE_TTL = 180 * 1000;
+const SEARCH_CACHE_TTL = 300 * 1000;
+const LOOKUP_CACHE_MAX = 200;
+// P4：home 对外 age 以 1 秒为粒度（仅诊断字段，前端不依赖毫秒）。同一秒内 JSON 字节稳定，
+// 这样预压缩的 brotli 完整响应可按 (payload,stale,age) 命中，而不必每个请求重压缩。
+const HOME_AGE_BUCKET_MS = 1000;
+// P4 预序列化只在中小首页上启用：单条最多保留 5 份字符串/Buffer 表示，16 条 LRU 的最坏额外堆约 24MiB。
+// 更大首页退化为请求时 JSON.stringify，避免把大响应放大成数倍常驻内存。
+const PREPARED_HOME_MAX_BYTES = 256 * 1024;
 const TIMEOUT_SEARCH = 60000;
 const TIMEOUT_AGGREGATE = 12000; // 聚合搜索单源上限：慢源不拖住整体
 const RECOMMEND_PER_PAGE = 24;
@@ -291,8 +303,14 @@ function createBuiltinSearch(provider) {
   return builtinSearch;
 }
 
-export function createCatalog({ provider, sources }) {
+export function createCatalog({ provider, sources, cacheDir = "", cacheOptions = {}, version = "" }) {
   const builtinSearch = createBuiltinSearch(provider);
+  // 持久缓存只保存公开目录数据（home/category），不保存搜索词、用户态或任何播放地址。
+  // 未传 cacheDir 的离线测试/嵌入用法保持纯内存；生产入口 index.mjs 显式传入 DATA_DIR 下的目录。
+  const disk = cacheDir ? createCatalogDiskCache({ dir: cacheDir, ...cacheOptions }) : null;
+  const builtinTag = version ? "builtin:" + version : "builtin";
+  const fingerprintOf = (entry) => entry.contentHash || builtinTag;
+  let catalogEpoch = 0;
   // 推荐池最后一次成功的结果：上游整批失败时用它兜底。
   let recommendGood = null;
 
@@ -303,9 +321,35 @@ export function createCatalog({ provider, sources }) {
   }
 
   // 缓存键：不同源、不同页各自一份，避免切源时串味。
-  const homeCache = new Map(); // key -> { at, payload }
+  const homeCache = new Map(); // key -> { at, payload, ...预序列化字段 }
   const homePending = new Map(); // key -> Promise（防重入：并发只打一次上游）
-  const homeKey = (sourceId, pageNo) => sourceId + ":" + pageNo;
+  // 缓存键带源码内容指纹：安装/更新/删除同 id 源后立即换槽，不会命中旧源结果。
+  const homeKey = (entry, pageNo) => entry.id + ":" + fingerprintOf(entry) + ":" + pageNo;
+  const homeStats = { hits: 0, misses: 0 };
+  // P3：category/search 的单飞 + 短 TTL 结果缓存。只对成功结果写入，错误不缓存。
+  const categoryCache = new Map();
+  const categoryPending = new Map();
+  const categoryStats = { hits: 0, misses: 0, coalesced: 0, evictions: 0 };
+  const searchCache = new Map();
+  const searchPending = new Map();
+  const searchStats = { hits: 0, misses: 0, coalesced: 0, evictions: 0 };
+  function lookupCacheSet(cache, stats, key, payload) {
+    cache.set(key, { at: Date.now(), payload });
+    while (cache.size > LOOKUP_CACHE_MAX) {
+      cache.delete(cache.keys().next().value);
+      stats.evictions += 1;
+    }
+  }
+  function canonicalJson(value) {
+    if (value === null || typeof value !== "object") return JSON.stringify(value);
+    if (Array.isArray(value)) return "[" + value.map((item) => canonicalJson(item === undefined ? null : item)).join(",") + "]";
+    const keys = Object.keys(value).filter((key) => value[key] !== undefined).sort();
+    return "{" + keys.map((key) => JSON.stringify(key) + ":" + canonicalJson(value[key])).join(",") + "}";
+  }
+  function lookupArg(value) {
+    if (value === undefined) return "";
+    try { return canonicalJson(value); } catch { return String(value); }
+  }
 
   // 真正的取数逻辑（原 home 主体）：只负责取，不碰缓存。
   async function fetchHome(entry, pageNo) {
@@ -358,17 +402,70 @@ export function createCatalog({ provider, sources }) {
     };
   }
 
+  // P4：缓存里同时保存打包好的 JSON 与两份只差 stale/age 的预序列化前缀。
+  // 文本等于 JSON.stringify({ ...payload, stale, age })，供 sendJson 直接输出/做 gzip 多成员拼接。
+  function makeHomeRecord(payload) {
+    const payloadJson = JSON.stringify(payload);
+    const cleanShape = payload && typeof payload === "object" &&
+      !Object.prototype.hasOwnProperty.call(payload, "stale") &&
+      !Object.prototype.hasOwnProperty.call(payload, "age") &&
+      typeof payloadJson === "string" && payloadJson.endsWith("}");
+    if (!cleanShape || Buffer.byteLength(payloadJson) > PREPARED_HOME_MAX_BYTES) return { payload };
+    const base = payloadJson.slice(0, -1);
+    const fullDigest = createHash("sha1").update(payloadJson).digest("hex");
+    const digest = fullDigest.slice(0, 16);
+    const freshPrefix = cleanShape ? base + ',"stale":false,"age":' : null;
+    const stalePrefix = cleanShape ? base + ',"stale":true,"age":' : null;
+    return {
+      payload,
+      payloadJson,
+      freshPrefix,
+      stalePrefix,
+      // Buffer 只在这里（冷填充/刷新）生成一次；命中热路径不再拼接 44KB 字符串或复制。
+      freshPrefixBuffer: freshPrefix === null ? null : Buffer.from(freshPrefix),
+      stalePrefixBuffer: stalePrefix === null ? null : Buffer.from(stalePrefix),
+      etag: 'W/"' + digest + '"',
+      staleEtag: 'W/"' + digest + '-stale"',
+      splitKey: fullDigest,
+    };
+  }
+
+  function homeResult(record, stale, age) {
+    const value = { ...record.payload, stale, age };
+    const prefixBuffer = stale ? record.stalePrefixBuffer : record.freshPrefixBuffer;
+    if (Buffer.isBuffer(prefixBuffer)) {
+      const splitPrefix = stale ? record.stalePrefix : record.freshPrefix;
+      const splitSuffix = String(age) + "}";
+      attachPreparedJson(value, {
+        // 仅供诊断/测试读取；发送层直接使用 Buffer，不会触发大字符串拼接。
+        get text() { return splitPrefix + splitSuffix; },
+        splitPrefix,
+        splitSuffix,
+        splitPrefixBuffer: prefixBuffer,
+        splitSuffixBuffer: Buffer.from(splitSuffix),
+        // age 每秒变化；弱 ETag 必须随实际 JSON 变化，避免拿旧 age 的 ETag 误返回 304。
+        etag: (stale ? record.staleEtag : record.etag).slice(0, -1) + "-" + age + '"',
+        splitKey: record.splitKey + (stale ? ":s" : ":f"),
+      });
+    }
+    return value;
+  }
+
   // 刷新并落缓存；同一 key 并发只跑一份。
   function refreshHome(entry, pageNo) {
-    const key = homeKey(entry.id, pageNo);
+    const key = homeKey(entry, pageNo);
     const running = homePending.get(key);
     if (running) return running;
+    const epochAtStart = catalogEpoch;
     const task = fetchHome(entry, pageNo)
       .then((payload) => {
+        if (epochAtStart !== catalogEpoch) return payload;
+        const at = Date.now();
         // 重新插入到队尾，让 Map 的迭代顺序≈最近使用顺序，淘汰时先丢最久没刷新的。
         homeCache.delete(key);
-        homeCache.set(key, { at: Date.now(), payload });
+        homeCache.set(key, { at, ...makeHomeRecord(payload) });
         while (homeCache.size > HOME_CACHE_MAX) homeCache.delete(homeCache.keys().next().value);
+        if (disk) disk.put("home", key, payload, { fetchedAt: at }).catch(() => {});
         return payload;
       })
       .finally(() => {
@@ -381,25 +478,46 @@ export function createCatalog({ provider, sources }) {
   async function home(sourceId, page = 1, options = {}) {
     const entry = entryOf(sourceId);
     const pageNo = Number(page) || 1;
-    const key = homeKey(entry.id, pageNo);
-    const cached = options && options.force ? null : homeCache.get(key);
-    const age = cached ? Date.now() - cached.at : Infinity;
-    if (cached && age < HOME_FRESH_MS) return { ...cached.payload, stale: false, age };
-    if (cached && age < HOME_STALE_MS) {
-      // 过期但还能用：先回上次成功的结果，后台刷新；刷新失败也不影响这次返回。
-      refreshHome(entry, pageNo).catch(() => {});
-      return { ...cached.payload, stale: true, age };
+    const key = homeKey(entry, pageNo);
+    let cached = options && options.force ? null : homeCache.get(key);
+    if (!cached && !(options && options.force) && disk) {
+      // 内存 miss 才读盘；保留原始 fetchedAt，重启后仍按真实年龄走 90s fresh / 6h stale 语义。
+      const persisted = await disk.get("home", key);
+      if (persisted && Date.now() - persisted.fetchedAt < HOME_STALE_MS) {
+        cached = { at: persisted.fetchedAt, ...makeHomeRecord(persisted.payload) };
+        homeCache.delete(key);
+        homeCache.set(key, cached);
+        while (homeCache.size > HOME_CACHE_MAX) homeCache.delete(homeCache.keys().next().value);
+      }
     }
+    const exactAge = cached ? Math.max(0, Date.now() - cached.at) : Infinity;
+    const age = cached ? exactAge - (exactAge % HOME_AGE_BUCKET_MS) : 0;
+    if (cached && exactAge < HOME_FRESH_MS) {
+      homeStats.hits += 1;
+      return homeResult(cached, false, age);
+    }
+    if (cached && exactAge < HOME_STALE_MS) {
+      // 过期但还能用：先回上次成功的结果，后台刷新；刷新失败也不影响这次返回。
+      homeStats.hits += 1;
+      refreshHome(entry, pageNo).catch(() => {});
+      return homeResult(cached, true, age);
+    }
+    homeStats.misses += 1;
     try {
-      return { ...(await refreshHome(entry, pageNo)), stale: false, age: 0 };
+      const payload = await refreshHome(entry, pageNo);
+      const fresh = homeCache.get(key);
+      return fresh ? homeResult(fresh, false, 0) : { ...payload, stale: false, age: 0 };
     } catch (error) {
       // 冷缓存 + 刷新失败才真的报错；有历史结果就退回旧首页（可能已很旧）。
-      if (cached) return { ...cached.payload, stale: true, age };
+      if (cached) {
+        homeStats.hits += 1;
+        return homeResult(cached, true, age);
+      }
       throw error;
     }
   }
 
-  async function category(sourceId, tid, page, extend) {
+  async function loadCategory(sourceId, tid, page, extend) {
     const entry = entryOf(sourceId);
     const pageNo = Number(page) || 1;
     if (entry.type === "builtin") {
@@ -459,6 +577,48 @@ export function createCatalog({ provider, sources }) {
     };
   }
 
+  // P3：category 单飞 + 短 TTL 成功结果缓存；key 包含源/分类/页码/extend，永不跨 key 复用。
+  async function category(sourceId, tid, page, extend) {
+    const entry = entryOf(sourceId);
+    const pageNo = Number(page) || 1;
+    // tid 来自 URL，可能自带冒号；用 JSON 元组编码边界，避免不同 (tid,page,extend) 拼出同一 key。
+    const key = JSON.stringify([entry.id, fingerprintOf(entry), String(tid), pageNo, lookupArg(extend || {})]);
+    let cached = categoryCache.get(key);
+    if (!cached && disk) {
+      const persisted = await disk.get("category", key);
+      if (persisted && Date.now() - persisted.fetchedAt < CATEGORY_CACHE_TTL) {
+        cached = { at: persisted.fetchedAt, payload: persisted.payload };
+        categoryCache.set(key, cached);
+        while (categoryCache.size > LOOKUP_CACHE_MAX) { categoryCache.delete(categoryCache.keys().next().value); categoryStats.evictions += 1; }
+      }
+    }
+    if (cached && Date.now() - cached.at < CATEGORY_CACHE_TTL) {
+      categoryStats.hits += 1;
+      return cached.payload;
+    }
+    if (cached) categoryCache.delete(key);
+    categoryStats.misses += 1;
+    const running = categoryPending.get(key);
+    if (running) {
+      categoryStats.coalesced += 1;
+      return running;
+    }
+    const epochAtStart = catalogEpoch;
+    const task = loadCategory(sourceId, tid, page, extend)
+      .then((payload) => {
+        if (epochAtStart === catalogEpoch) {
+          lookupCacheSet(categoryCache, categoryStats, key, payload);
+          if (disk) disk.put("category", key, payload, { fetchedAt: Date.now() }).catch(() => {});
+        }
+        return payload;
+      })
+      .finally(() => {
+        if (categoryPending.get(key) === task) categoryPending.delete(key);
+      });
+    categoryPending.set(key, task);
+    return task;
+  }
+
   // 搜索三态（内置源与 JS 源统一，前端不用再自己判断）：
   //   a) 过滤后非空：返回过滤结果，hasMore 按源的真实分页判断；
   //   b) 过滤后为空但源有返回：说明这个源根本没按关键词检索（红果无命中会回推荐池、七猫/西饭忽略关键词），
@@ -511,7 +671,7 @@ export function createCatalog({ provider, sources }) {
     };
   }
 
-  async function search(sourceId, keyword, page) {
+  async function loadSearch(sourceId, keyword, page) {
     const entry = entryOf(sourceId);
     const pageNo = Number(page) || 1;
     const kw = String(keyword == null ? "" : keyword);
@@ -533,6 +693,38 @@ export function createCatalog({ provider, sources }) {
       pageNo,
       "search:" + entry.id + ":" + normKeyword(kw),
     );
+  }
+
+  // P3：search 单飞 + 短 TTL 成功结果缓存；请求 key 含原始关键词，不同关键词不串味。
+  async function search(sourceId, keyword, page) {
+    const entry = entryOf(sourceId);
+    const pageNo = Number(page) || 1;
+    const kw = String(keyword == null ? "" : keyword);
+    // 原始关键词可含任意字符，用 JSON 元组而不是冒号拼接编码边界。
+    const key = JSON.stringify([entry.id, fingerprintOf(entry), pageNo, kw]);
+    const cached = searchCache.get(key);
+    if (cached && Date.now() - cached.at < SEARCH_CACHE_TTL) {
+      searchStats.hits += 1;
+      return cached.payload;
+    }
+    if (cached) searchCache.delete(key);
+    searchStats.misses += 1;
+    const running = searchPending.get(key);
+    if (running) {
+      searchStats.coalesced += 1;
+      return running;
+    }
+    const epochAtStart = catalogEpoch;
+    const task = loadSearch(sourceId, keyword, page)
+      .then((payload) => {
+        if (epochAtStart === catalogEpoch) lookupCacheSet(searchCache, searchStats, key, payload);
+        return payload;
+      })
+      .finally(() => {
+        if (searchPending.get(key) === task) searchPending.delete(key);
+      });
+    searchPending.set(key, task);
+    return task;
   }
 
   // 季表查询：多季剧在上游是多个独立作品 id，靠官方季表通道聚合成季列表。
@@ -900,14 +1092,44 @@ export function createCatalog({ provider, sources }) {
     };
   }
 
-  // 运维：清空目录层缓存（首页 SWR 各页 + 推荐页上次成功结果）。
-  // homePending 里的在途请求不清：清掉反而会让同一次刷新跑两份，它自己结束就会出队。
-  function clearCache() {
+  // 运维：清空目录层缓存（首页 SWR、分类/搜索短缓存、推荐页上次成功结果）。
+  // *_Pending 里的在途请求不清：清掉反而会让同一次刷新跑两份，它自己结束就会出队。
+  // 只清本进程内存缓存并推进 epoch（在途刷新完成后不得再回填/写盘）。
+  // 集群只读副本只清自己的内存；磁盘由各副本私有分片在收到 clear-cache/reload-sources 时
+  // 通过 clearCache() 一并清理（见 read-worker.mjs），不与其它进程共享目录。
+  function clearMemoryCache() {
+    catalogEpoch += 1;
     const homes = homeCache.size;
     homeCache.clear();
+    const category = categoryCache.size;
+    categoryCache.clear();
+    const search = searchCache.size;
+    searchCache.clear();
     const recommend = recommendGood ? 1 : 0;
     recommendGood = null;
-    return { homes, recommend };
+    return { homes, category, search, recommend };
+  }
+
+  function clearCache() {
+    const memory = clearMemoryCache();
+    const diskCleared = disk ? disk.clearSync() : { removed: 0, bytes: 0 };
+    return { ...memory, disk: diskCleared };
+  }
+
+  // P0：只读缓存计数器，/api/metrics 直接挂出（不改任何状态）。
+  function cacheStats() {
+    return {
+      home: { size: homeCache.size, max: HOME_CACHE_MAX, hits: homeStats.hits, misses: homeStats.misses },
+      category: { size: categoryCache.size, max: LOOKUP_CACHE_MAX, ttlMs: CATEGORY_CACHE_TTL, ...categoryStats },
+      search: { size: searchCache.size, max: LOOKUP_CACHE_MAX, ttlMs: SEARCH_CACHE_TTL, ...searchStats },
+      recommend: { size: recommendGood ? 1 : 0, max: 1 },
+      disk: disk ? disk.stats() : { enabled: false },
+    };
+  }
+
+  // 运维清缓存/关停时等待已排队的磁盘写入收尾（写盘失败不影响正常响应）。
+  function flushCache() {
+    return disk ? disk.flush() : Promise.resolve({ enabled: false });
   }
 
   // 启动预热：把内置红果推荐池先抓进缓存，避免用户第一次搜索等 5–10 秒。
@@ -1022,5 +1244,5 @@ export function createCatalog({ provider, sources }) {
     };
   }
 
-  return { home, category, search, searchAll, recommend, detail, play, playFallback, health, warmup, clearCache };
+  return { home, category, search, searchAll, recommend, detail, play, playFallback, health, warmup, clearCache, clearMemoryCache, cacheStats, flushCache };
 }

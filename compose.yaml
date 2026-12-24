@@ -25,6 +25,10 @@ services:
       DATA_DIR: "/app/data"                # 配置 + 导入的 JS 源 + 缓存（必须可写，已挂卷）
       SOURCES_DIR: "/app/sources/builtin"  # 内置源目录（镜像自带，只读即可）
       TZ: "Asia/Shanghai"                  # 时区，日志时间用
+      # 多核可选：WEB_CONCURRENCY=2~4 启用共享端口只读边缘副本（另 1 个内部 backend）；默认 1 单进程。
+      # WEB_CONCURRENCY: "2"
+      # 目录持久磁盘缓存可选：默认 DATA_DIR/catalog-cache；CATALOG_CACHE_DIR="0" 关闭；预算见 CATALOG_CACHE_MAX_*。
+      # CATALOG_CACHE_DIR: "/app/data/catalog-cache"
 
       # ---------- 访问控制 ----------
       # 口令保护整站：页面与 /api/* 都要口令，未带口令时只返回一张登录页（连界面外壳都拿不到）；

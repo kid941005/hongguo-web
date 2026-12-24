@@ -245,6 +245,8 @@ export class SourceManager {
           id: meta.id,
           name: meta.name || meta.id,
           version: meta.version || "",
+          // 目录缓存用内容指纹判定源是否已变化（同版本覆盖安装也能立即失效）。
+          contentHash: sha256(code).slice(0, 24),
           type: "js",
           builtin,
           file,
@@ -299,6 +301,15 @@ export class SourceManager {
   close() {
     this.stopAutoUpdate();
     for (const id of Array.from(this.runtimes.keys())) this.disposeRuntime(id);
+  }
+
+  // 只读副本/外部变更后的重载：丢弃全部运行时与状态缓存，重新扫描目录和当前源。
+  // 不启动自动更新、不写任何文件；由集群主进程广播触发。
+  reload() {
+    for (const id of Array.from(this.runtimes.keys())) this.disposeRuntime(id);
+    this.state = null;
+    this.scan();
+    return this.list();
   }
 
   list() {

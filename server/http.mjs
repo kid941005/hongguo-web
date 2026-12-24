@@ -1,18 +1,172 @@
 import http from "node:http";
-import { timingSafeEqual } from "node:crypto";
+import { timingSafeEqual, createHash } from "node:crypto";
+import { performance } from "node:perf_hooks";
+import zlib from "node:zlib";
+import { createHttpMetrics } from "./http-metrics.mjs";
+import { getPreparedJson } from "./prepared-json.mjs";
 import { fail, statusOf, publicMessage, headersOf } from "./errors.mjs";
 import { createStaticHandler } from "./static.mjs";
 import { createStreamHandler, QUALITIES } from "./stream.mjs";
 import { serveTranscodePlaylist, serveTranscodeFile, hlsTranscodeStats } from "./hls-tc.mjs";
 import { transcodeStats, transcodeEncoderConfigured, transcodeEncoderCached } from "./transcode.mjs";
 import { proxyMedia, proxyHls, mediaGuardStats } from "./media.mjs";
-import { createLogThrottle, createAccessLogKey } from "./log-throttle.mjs";
+import { createLogThrottle, createAccessLogKey, normalizeMethod } from "./log-throttle.mjs";
 import { createEpisodeCache } from "./episode-cache.mjs";
 import { BlockList, isIP } from "node:net";
 import { MAX_MANIFEST_BYTES, MAX_ARCHIVE_BYTES } from "./update-limits.mjs";
 
 const MAX_BODY = 3 * 1024 * 1024;
 const MAX_PAGE_PARAM = 500; // 分页参数上限（与 catalog 的 MAX_PAGE=20 翻页硬上限不是一回事）
+
+// CDN/浏览器共享缓存白名单：只覆盖未设访问口令时匿名可读的公共目录接口。
+// 搜索（含用户关键词）、播放地址、下载、账号、更新、源管理、媒体与监控一律不共享。
+const PUBLIC_CATALOG_CACHE = new Map([
+  ["/api/home", "public, max-age=15, s-maxage=60, stale-while-revalidate=120"],
+  ["/api/category", "public, max-age=30, s-maxage=120, stale-while-revalidate=180"],
+  ["/api/recommend", "public, max-age=60, s-maxage=120, stale-while-revalidate=300"],
+  ["/api/detail", "public, max-age=30, s-maxage=120, stale-while-revalidate=300"],
+]);
+function publicCacheControl(req, url, token) {
+  // 口令部署下响应与凭据相关，绝不能进共享缓存；保持原有 no-store。
+  if (token) return "";
+  if (req.headers.authorization || req.headers["x-auth-token"] || req.headers.cookie) return "";
+  if (url.searchParams.get("at") || url.searchParams.get("token")) return "";
+  return PUBLIC_CATALOG_CACHE.get(url.pathname) || "";
+}
+
+// ---- P2 响应压缩 / ETag：只在 sendJson 层做，所有 JSON 公共出口自动生效 ----------------
+const COMPRESS_MIN_BYTES = 1024;
+// 压缩是同步 zlib 调用：给输入设硬上限，超过 1MiB 的 JSON 直接明文发送，避免阻塞事件循环。
+const COMPRESS_MAX_BYTES = 1024 * 1024;
+// Brotli 显式用 q4：默认 q11 在 200KB–3MB 变化响应上实测阻塞 0.25–8.7 秒；q4 与 gzip 同量级，压缩率仍明显更好。
+const BROTLI_QUALITY = 4;
+const COMPRESS_CACHE_MAX_ENTRIES = 96;
+const COMPRESS_CACHE_MAX_BYTES = 8 * 1024 * 1024;
+const compressedCache = new Map(); // key -> Buffer，插入顺序即 LRU 顺序
+let compressedCacheBytes = 0;
+const compressionStats = { hits: 0, misses: 0, savedBytes: 0 };
+const suffixGzipCache = new Map();
+
+function parseAcceptEncoding(header) {
+  const accepted = new Map();
+  for (const part of String(header || "").split(",")) {
+    const pieces = part.trim().split(";");
+    const name = pieces.shift().trim().toLowerCase();
+    if (!name) continue;
+    let q = 1;
+    for (const piece of pieces) {
+      const match = /^\s*q\s*=\s*([0-9.]+)\s*$/i.exec(piece);
+      if (match) q = Number(match[1]);
+    }
+    if (Number.isFinite(q)) accepted.set(name, q);
+  }
+  return accepted;
+}
+
+function chooseEncoding(header, options = {}) {
+  const q = parseAcceptEncoding(header);
+  const weight = (name) => (q.has(name) ? q.get(name) : q.has("*") ? q.get("*") : 0);
+  const gzip = weight("gzip");
+  const br = weight("br");
+  let choice = null;
+  if (br > 0 && br >= gzip) choice = "br";
+  else if (gzip > 0) choice = "gzip";
+  // 预序列化动态响应只有 gzip 多成员差分缓存；两边都可用时优先选 gzip。
+  if (options.preferGzip && choice === "br" && gzip >= br) choice = "gzip";
+  return choice;
+}
+
+function etagMatches(header, etag) {
+  if (!header) return false;
+  const norm = (value) => String(value).trim().replace(/^W\//, "");
+  const wanted = norm(etag);
+  return String(header).split(",").some((part) => part.trim() === "*" || norm(part) === wanted);
+}
+
+function touchCompressed(key) {
+  const found = compressedCache.get(key);
+  if (found) {
+    compressedCache.delete(key);
+    compressedCache.set(key, found);
+  }
+  return found;
+}
+
+function rememberCompressed(key, buf) {
+  if (compressedCache.has(key)) return buf;
+  compressedCache.set(key, buf);
+  compressedCacheBytes += buf.length;
+  while (compressedCache.size > COMPRESS_CACHE_MAX_ENTRIES || compressedCacheBytes > COMPRESS_CACHE_MAX_BYTES) {
+    const oldest = compressedCache.keys().next().value;
+    if (oldest === undefined) break;
+    const evicted = compressedCache.get(oldest);
+    compressedCacheBytes -= evicted.length;
+    compressedCache.delete(oldest);
+  }
+  return buf;
+}
+
+function brotliSync(buffer) {
+  return zlib.brotliCompressSync(buffer, { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: BROTLI_QUALITY } });
+}
+
+function compressedFor(body, encoding) {
+  const hash = createHash("sha1").update(body).digest("hex");
+  const key = encoding + ":" + hash;
+  let found = touchCompressed(key);
+  if (found) {
+    compressionStats.hits += 1;
+    return found;
+  }
+  compressionStats.misses += 1;
+  found = encoding === "br" ? brotliSync(body) : zlib.gzipSync(body);
+  compressionStats.savedBytes += body.length - found.length;
+  return rememberCompressed(key, found);
+}
+
+function gzipSuffix(suffix) {
+  let found = suffixGzipCache.get(suffix);
+  if (found) {
+    suffixGzipCache.delete(suffix);
+    suffixGzipCache.set(suffix, found);
+    return found;
+  }
+  found = zlib.gzipSync(Buffer.from(suffix));
+  suffixGzipCache.set(suffix, found);
+  while (suffixGzipCache.size > 1024) suffixGzipCache.delete(suffixGzipCache.keys().next().value);
+  return found;
+}
+
+// P4：home 的 JSON 前缀在缓存里已是 Buffer（只差 age 这两个数字），
+// 用「预压缩前缀 + 现压缩小后缀」的 gzip 多成员分别写出：不拼接 44KB 字符串、不合并 10KB Buffer。
+function splitGzipFor(prepared, parts) {
+  const prefixKey = "gzip-part:" + prepared.splitKey;
+  let prefix = touchCompressed(prefixKey);
+  if (!prefix) {
+    compressionStats.misses += 1;
+    prefix = zlib.gzipSync(parts.first);
+    rememberCompressed(prefixKey, prefix);
+  } else {
+    compressionStats.hits += 1;
+  }
+  return { first: prefix, second: gzipSuffix(prepared.splitSuffix) };
+}
+
+// P4：br 不支持 gzip 那种多成员拼接；age 已按 1 秒分桶，完整压缩体按 (payload,stale,age) 命中缓存。
+// 缓存未命中时才复制一次整块明文并压缩；未命中由 LRU 上限 96 条 / 8MB 约束。
+function preparedBrotliFor(prepared, parts) {
+  const key = "br-part:" + prepared.splitKey + ":" + prepared.splitSuffix;
+  let found = touchCompressed(key);
+  if (found) {
+    compressionStats.hits += 1;
+    return found;
+  }
+  compressionStats.misses += 1;
+  const plain = Buffer.concat([parts.first, parts.second], parts.first.length + parts.second.length);
+  found = brotliSync(plain);
+  compressionStats.savedBytes += plain.length - found.length;
+  return rememberCompressed(key, found);
+}
 
 function sendJson(res, status, value, extraHeaders) {
   const headers = {
@@ -21,8 +175,66 @@ function sendJson(res, status, value, extraHeaders) {
     "x-content-type-options": "nosniff",
   };
   if (extraHeaders) Object.assign(headers, extraHeaders);
+  if (!headers.vary) headers.vary = "Accept-Encoding";
+
+  const prepared = getPreparedJson(value);
+  const splitPrepared = Boolean(prepared &&
+    Buffer.isBuffer(prepared.splitPrefixBuffer) &&
+    Buffer.isBuffer(prepared.splitSuffixBuffer));
+  let text = null;
+  let parts;
+  if (splitPrepared) {
+    parts = { first: prepared.splitPrefixBuffer, second: prepared.splitSuffixBuffer };
+  } else {
+    text = prepared && typeof prepared.text === "string" ? prepared.text : JSON.stringify(value);
+    parts = { first: Buffer.from(text), second: null };
+  }
+  const plainBytes = parts.first.length + (parts.second ? parts.second.length : 0);
+  const method = String((res.req && res.req.method) || "GET").toUpperCase();
+  const compressible = plainBytes >= COMPRESS_MIN_BYTES && plainBytes <= COMPRESS_MAX_BYTES;
+  if (compressible) {
+    if (!headers.etag) {
+      headers.etag = prepared && prepared.etag
+        ? prepared.etag
+        : 'W/"' + createHash("sha1").update(parts.first).digest("hex").slice(0, 20) + '"';
+    }
+    if ((method === "GET" || method === "HEAD") && status === 200 && etagMatches(res.req && res.req.headers["if-none-match"], headers.etag)) {
+      const notModified = {};
+      for (const [name, value] of Object.entries(headers)) {
+        if (name === "content-type" || name === "content-encoding" || name === "content-length") continue;
+        notModified[name] = value;
+      }
+      res.writeHead(304, notModified);
+      res.end();
+      return;
+    }
+  }
+
+  let encoding = compressible ? chooseEncoding(res.req && res.req.headers["accept-encoding"], { preferGzip: splitPrepared }) : null;
+  let outParts = parts;
+  if (encoding) {
+    try {
+      if (splitPrepared && encoding === "gzip") outParts = splitGzipFor(prepared, parts);
+      else if (splitPrepared && encoding === "br") outParts = { first: preparedBrotliFor(prepared, parts), second: null };
+      else outParts = { first: compressedFor(parts.first, encoding), second: null };
+      headers["content-encoding"] = encoding;
+    } catch {
+      delete headers["content-encoding"];
+      encoding = null;
+      outParts = parts;
+    }
+  }
+  headers["content-length"] = String(outParts.first.length + (outParts.second ? outParts.second.length : 0));
   res.writeHead(status, headers);
-  res.end(JSON.stringify(value));
+  if (outParts.second) {
+    // 两段作为一个 HTTP 响应体；cork 让 Node 合并底层写，不额外分配大 Buffer。
+    res.cork();
+    res.write(outParts.first);
+    res.end(outParts.second);
+    res.uncork();
+  } else {
+    res.end(outParts.first);
+  }
 }
 
 function requireJsonContentType(req) {
@@ -260,6 +472,21 @@ export function resolveClientIp(remoteAddress, forwardedFor = "", options = {}) 
   return addr;
 }
 function clientIp(req) {
+  // 集群模式：对外监听由边缘 read worker 共享，转发到内部 backend 的连接对端恒为回环。
+  // 只接受带本次启动随机密钥、由边缘用真实 socket 对端覆盖写入的内部头；不信任客户端原始 XFF，
+  // 也不要求部署者配置 TRUST_PROXY（默认全部用户共用 127.0.0.1 桶会导致互相限流）。
+  if (process.env.HG_CLUSTER === "1") {
+    const peer = normalizeAddr(req.socket && req.socket.remoteAddress);
+    const expected = String(process.env.HG_EDGE_TOKEN || "");
+    const actual = String((req.headers && req.headers["x-hg-edge-token"]) || "");
+    const isLoopback = peer === "127.0.0.1" || peer === "::1";
+    const expectedBuf = Buffer.from(expected, "utf8");
+    const actualBuf = Buffer.from(actual, "utf8");
+    if (isLoopback && expectedBuf.length > 0 && actualBuf.length === expectedBuf.length && timingSafeEqual(actualBuf, expectedBuf)) {
+      const forwarded = normalizeAddr(req.headers && req.headers["x-hg-client-ip"]);
+      if (isIP(forwarded)) return forwarded;
+    }
+  }
   return resolveClientIp(req.socket && req.socket.remoteAddress, req.headers && req.headers["x-forwarded-for"]);
 }
 function rateLimit(req) {
@@ -295,6 +522,7 @@ export function createServer({ provider, sources, catalog, users = null, monitor
   // 访问日志按「方法+路径+状态」节流：播放一集会产生几十条 Range 请求，
   // 全部原样打出来只会淹没真正的错误；窗口内的重复请求汇总成一条带 suppressed 的记录。
   const accessLog = createLogThrottle({ intervalMs: 30 * 1000, logger: (line) => console.log(line) });
+  const httpMetrics = createHttpMetrics();
 
   function currentUser(ctx) {
     const t = ctx.req.headers["x-auth-token"];
@@ -338,6 +566,13 @@ export function createServer({ provider, sources, catalog, users = null, monitor
       json(200, {
         uptime: Math.round(process.uptime()),
         rss: process.memoryUsage().rss,
+        cpu: process.cpuUsage(),
+        http: httpMetrics.snapshot(),
+        caches: {
+          catalog: typeof catalog.cacheStats === "function" ? catalog.cacheStats() : null,
+          provider: typeof provider.cacheStats === "function" ? provider.cacheStats() : null,
+          httpCompression: { ...compressionStats, entries: compressedCache.size, bytes: compressedCacheBytes },
+        },
         ...(typeof provider.metrics === "function" ? provider.metrics() : {}),
         ...(typeof serveStream.dedupe === "function" ? { dedupe: serveStream.dedupe() } : {}),
         transcode: transcodeStats(),
@@ -758,7 +993,11 @@ export function createServer({ provider, sources, catalog, users = null, monitor
 
   async function dispatch(req, res) {
     const url = new URL(req.url || "/", "http://localhost");
-    const json = (status, value) => sendJson(res, status, value);
+    const publicCache = publicCacheControl(req, url, token);
+    const json = (status, value, extraHeaders) => {
+      const headers = publicCache && status === 200 ? { "cache-control": publicCache, ...(extraHeaders || {}) } : extraHeaders;
+      return sendJson(res, status, value, headers);
+    };
     const ctx = { req, res, url, q: url.searchParams, json, params: [] };
 
     // 写接口做同源校验：浏览器对跨站 POST/PUT/DELETE 会带 Origin（旧客户端至少带 Referer
@@ -835,12 +1074,16 @@ export function createServer({ provider, sources, catalog, users = null, monitor
   // 供 OTA 安全闸门判断「现在能不能自动重启」：有活跃解密流就不动。
   const server = http.createServer((req, res) => {
     const startedAt = Date.now();
+    const startedHr = performance.now();
     // 访问日志：只记 API 与失败的静态请求。一个页面几十个静态资源，全记会把日志刷爆，
     // 而 4xx/5xx 的静态请求（缺文件、路径拼错）恰恰是最需要看到的。
     res.on("finish", () => {
       let pathname = req.url || "/";
       try { pathname = new URL(pathname, "http://localhost").pathname; } catch { /* 非法 URL 原样记 */ }
       const isApi = pathname.startsWith("/api/");
+      if (isApi || pathname === "/health") {
+        httpMetrics.record(normalizeMethod(req.method) + " " + accessLogKey.normalize(pathname, res.statusCode), performance.now() - startedHr, res.statusCode);
+      }
       if (!isApi && res.statusCode < 400) return;
       accessLog(accessLogKey(req.method, pathname, res.statusCode), {
         event: "access",

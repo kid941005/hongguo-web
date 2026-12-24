@@ -44,6 +44,7 @@ import { createUpstreamGuard, isRejectStatus, upstreamCooldown } from "./upstrea
 import { createEpisodeCache } from "./episode-cache.mjs";
 import { createDownloads } from "./downloads.mjs";
 import { createServer } from "./http.mjs";
+import { runPerfRegression } from "./tests/perf-regression.mjs";
 import { createRecommend } from "./recommend.mjs";
 import { audienceLabel, audienceOf, audienceProfile, arrangeRecommend, familyKey, normalizeAudience } from "./recommend-audience.mjs";
 import * as otaLimits from "./update-limits.mjs";
@@ -130,6 +131,7 @@ const EXPECTED_EXPORTS = [
   "videoInfoCache",
   "pageCache",
   "appSearchCache",
+  "webSearchCache",
   "rankPageRich",
   "rule",
   "CATEGORIES",
@@ -3007,6 +3009,8 @@ section("手动上传更新包（issue #33）");
      await new Promise((resolve) => apiServer.close(resolve));
    }
  }
+
+await runPerfRegression({ ok, eq });
 
 console.log("");
 if (failures.length) {

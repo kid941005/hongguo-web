@@ -9,6 +9,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { pipeline } from "node:stream/promises";
 import { fileURLToPath } from "node:url";
 import { fail } from "./errors.mjs";
 import { QUALITIES } from "./stream.mjs";
@@ -30,6 +31,8 @@ const TTL_MS = Math.max(60 * 1000, Number(process.env.HLS_TC_TTL_MS || 30 * 60 *
 const JOB_TIMEOUT_MS = Math.max(60 * 1000, Number(process.env.TRANSCODE_JOB_TIMEOUT_MS || 10 * 60 * 1000) || 10 * 60 * 1000);
 // 空闲扫描间隔默认 15s；允许用环境变量缩短以做确定性测试。
 const SWEEP_INTERVAL_MS = Math.max(10, Number(process.env.HLS_TC_SWEEP_INTERVAL_MS || 15 * 1000) || 15 * 1000);
+// 首片等待上限：仅用于测试注入；默认 25s，超时且任务仍存活时返回 BUSY（而非误报 UPSTREAM_ERROR）。
+const FIRST_SEGMENT_WAIT_MS = Math.max(50, Number(process.env.HLS_TC_FIRST_SEGMENT_WAIT_MS || 25000) || 25000);
 // 目录按 DATA_DIR 派生实例标识隔离：同机不同实例不会扫描/清理对方的 hg-hls 根目录。
 const INSTANCE_ID = createHash("sha256")
   .update(path.resolve(process.env.DATA_DIR || path.join(HERE, "..", "data")))
@@ -95,6 +98,13 @@ export function hlsTranscodeStats() {
 
 function jobKey(epId, quality) {
   return String(epId) + "-" + String(quality);
+}
+
+// 访问刷新：HEAD 清单、GET 清单与分片都算活跃，同时推进 lastAccess 与 touched，供 idle 与 TTL 使用；失败任务不再续命。
+function touchJob(job, now = Date.now()) {
+  if (!job || job.state === "failed") return;
+  job.lastAccess = now;
+  job.touched = now;
 }
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -426,6 +436,7 @@ function playlistHeaders(job) {
 function servePlaylistHead({ epId, quality, res }) {
   const job = jobs.get(jobKey(epId, quality));
   if (!job) throw fail("NOT_FOUND", "转码任务不存在（HEAD 仅查询已有任务，请先 GET 清单）");
+  touchJob(job);
   let ready = false;
   try {
     const stat = fs.statSync(job.playlist);
@@ -452,8 +463,8 @@ export async function serveTranscodePlaylist({ provider, epId, quality, req, res
   checkParams(req, quality, transcodeReady);
   if (!/^\d{1,30}$/.test(String(epId))) throw fail("BAD_INPUT", "剧集 id 无效");
   const job = await createJob({ provider, epId, quality, logger, cache, spawnImpl });
-  job.lastAccess = Date.now();
-  const ok = await waitForPlaylist(job, job.state === "done" ? 2000 : 25000);
+  touchJob(job);
+  const ok = await waitForPlaylist(job, job.state === "done" ? 2000 : FIRST_SEGMENT_WAIT_MS);
   if (!ok) {
     if (job.state === "failed" && job.failureCode === "BUSY") {
       const busy = fail("BUSY", job.error || "同时转码数已达上限，请稍后重试");
@@ -461,6 +472,12 @@ export async function serveTranscodePlaylist({ provider, epId, quality, req, res
       throw busy;
     }
     if (job.state === "failed") throw fail("UPSTREAM_ERROR", "转码失败：" + (job.error || "未知错误"));
+    // 首片等待超时但任务仍在 preparing/running：不是失败，返回 503 BUSY + Retry-After，客户端稍后重试即可复用同一任务。
+    if (job.state === "preparing" || job.state === "running") {
+      const busy = fail("BUSY", "转码仍在进行中（首个分片尚未就绪），请稍后重试");
+      busy.retryAfter = 3;
+      throw busy;
+    }
     throw fail("UPSTREAM_ERROR", "转码超时（首个分片未就绪），请稍后重试");
   }
   const raw = fs.readFileSync(job.playlist, "utf8");
@@ -483,6 +500,34 @@ export async function serveTranscodePlaylist({ provider, epId, quality, req, res
   return res.end(text);
 }
 
+// 已完成分片/初始化段一旦原子落盘即不可变：允许浏览器私有缓存长期复用；带 at 口令也只进私有缓存。
+const IMMUTABLE_CACHE = "private, max-age=31536000, immutable";
+
+// 导出纯函数便于单测：ETag 由「分片文件名 + 字节数 + mtime」构成，文件被重写（新目录/新任务）时必然变化。
+export function transcodeFileEtag(name, stat) {
+  return '"' + String(name) + "-" + Number(stat.size).toString(16) + "-" + Math.floor(Number(stat.mtimeMs)).toString(16) + '"';
+}
+
+export function etagMatches(header, etag) {
+  if (!header) return false;
+  const wanted = String(etag).trim().replace(/^W\//, "");
+  return String(header).split(",").some((part) => {
+    const value = part.trim();
+    return value === "*" || value.replace(/^W\//, "") === wanted;
+  });
+}
+
+// 读文件用 pipeline：读流出错或客户端中途断开时都能收敛，不会留下未处理的 error 事件。
+async function pipeFile(target, res, options) {
+  const stream = fs.createReadStream(target, options);
+  stream.on("error", () => { if (!res.destroyed) res.destroy(); });
+  try {
+    await pipeline(stream, res);
+  } catch {
+    if (!res.destroyed) res.destroy();
+  }
+}
+
 // GET /api/tc/:epId/:q/<segment> —— 按 Range 发分片；还没转出来的分片回 404，hls.js 会自己重试。
 export async function serveTranscodeFile({ epId, quality, file, req, res, logger }) {
   if (!["GET", "HEAD"].includes(req.method)) throw fail("BAD_METHOD", "只支持 GET / HEAD");
@@ -491,40 +536,48 @@ export async function serveTranscodeFile({ epId, quality, file, req, res, logger
   const job = jobs.get(jobKey(epId, quality));
   if (!job) throw fail("NOT_FOUND", "转码任务不存在（清单需先请求）");
   const target = path.join(job.dir, name);
-  job.touched = Date.now();
-  job.lastAccess = Date.now();
   if (!fs.existsSync(target)) {
     // 播放器常常比转码快一步：短暂等一会儿（最多 10 秒），还不行就让它重试。
     const waited = await waitForFile(target, job, 10000);
     if (!waited) throw fail("NOT_FOUND", job.state === "failed" ? "转码失败：" + (job.error || "未知错误") : "分片尚未生成");
   }
-  const size = fs.statSync(target).size;
+  const stat = fs.statSync(target);
+  // 只有确认分片真实存在后才续活跃：反复请求不存在/越界分片的 404 或等待超时不能替卡住的任务续命，
+  // 否则 idle 回收会被无效请求绕过（任务最长拖到 JOB_TIMEOUT_MS 并占满转码槽）。
+  touchJob(job);
+  const size = stat.size;
   const type = name === INIT_NAME ? "video/mp4" : "video/iso.segment";
-  const range = parseRange(req.headers.range, size);
+  const etag = transcodeFileEtag(name, stat);
+  const common = {
+    "content-type": type,
+    "accept-ranges": "bytes",
+    "cache-control": IMMUTABLE_CACHE,
+    "etag": etag,
+  };
+  const reqHeaders = (req && req.headers) || {};
+  const range = parseRange(reqHeaders.range, size);
   if (range === null) {
-    res.writeHead(416, { "content-range": "bytes */" + size, "cache-control": "no-store" });
+    res.writeHead(416, { "content-range": "bytes */" + size, "cache-control": "no-store", "accept-ranges": "bytes" });
+    return res.end();
+  }
+  // 仅 GET 且无 Range 时做条件请求命中；Range/206 保持正常分段语义。
+  if (!range && req.method === "GET" && etagMatches(reqHeaders["if-none-match"], etag)) {
+    res.writeHead(304, { "cache-control": IMMUTABLE_CACHE, "etag": etag, "accept-ranges": "bytes" });
     return res.end();
   }
   if (!range) {
-    res.writeHead(200, {
-      "content-type": type,
-      "content-length": size,
-      "accept-ranges": "bytes",
-      "cache-control": "no-store",
-    });
+    res.writeHead(200, { ...common, "content-length": size });
     if (req.method === "HEAD") return res.end();
-    return fs.createReadStream(target).pipe(res);
+    return pipeFile(target, res);
   }
   const [start, end] = range;
   res.writeHead(206, {
-    "content-type": type,
+    ...common,
     "content-length": end - start + 1,
     "content-range": "bytes " + start + "-" + end + "/" + size,
-    "accept-ranges": "bytes",
-    "cache-control": "no-store",
   });
   if (req.method === "HEAD") return res.end();
-  return fs.createReadStream(target, { start, end }).pipe(res);
+  return pipeFile(target, res, { start, end });
 }
 
 function waitForFile(target, job, timeoutMs) {
@@ -607,9 +660,11 @@ export async function shutdownHlsTranscode(reason = "shutdown") {
 sweeper = setInterval(() => {
   const now = Date.now();
   for (const [key, job] of jobs) {
+    // lastAccess 与 touched 取较大者：HEAD/清单/分片任一访问都算活跃，idle 与 TTL 判定一致。
+    const lastSeen = Math.max(Number(job.lastAccess) || 0, Number(job.touched) || 0);
     // P0-2：正在转但长时间没人取清单/分片（关页面、切走）→ 主动终止，释放槽位与内存。
     if (job.state === "preparing" || job.state === "running") {
-      if (now - (job.lastAccess || job.touched) < IDLE_MS) continue;
+      if (now - lastSeen < IDLE_MS) continue;
       job.cancelled = true;
       job.cancelKind = "idle";
       job.cancelReason = "无人观看，已自动取消转码";
@@ -619,7 +674,7 @@ sweeper = setInterval(() => {
       job.controller.abort(new Error(job.cancelReason));
       continue; // 等 runJob finally 归零 running，再按 TTL 清理目录
     }
-    if (now - job.touched < TTL_MS) continue;
+    if (now - lastSeen < TTL_MS) continue;
     fs.rm(job.dir, { recursive: true, force: true }, () => {});
     jobs.delete(key);
   }

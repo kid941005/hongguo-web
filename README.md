@@ -97,7 +97,7 @@ curl -s http://localhost:8787/health
 正常返回：
 
 ```json
-{"service":"hongguo-web","ok":true,"version":"0.19.5","active":"hongguo","sources":5,"accounts":true,"tokenRequired":false,"update":{"available":false,"version":""}}
+{"service":"hongguo-web","ok":true,"version":"0.20.0","active":"hongguo","sources":5,"accounts":true,"tokenRequired":false,"update":{"available":false,"version":""}}
 ```
 
 也可以跑仓库自带的冒烟脚本（健康、源列表、首页、猜你喜欢、通道探针）：
@@ -296,7 +296,7 @@ GitHub 未认证 API 按出口 IP 限 60 次/小时；即使走不消耗 API 配
 | 关闭官方 SDK 取址 | `HONGGUO_SDK_PLAYBACK: "0"` |
 | 允许代理内网媒体 | `ALLOW_PRIVATE_MEDIA: "1"`（默认拒绝，防 SSRF） |
 | 改时区 | `TZ: "Asia/Shanghai"` |
-| 固定版本 | 镜像改成 `:0.19.5` |
+| 固定版本 | 镜像改成 `:0.20.0` |
 | 开启在线热更新 | 设置 → 系统设置；补丁源默认取镜像内 `UPDATE_REPO` 指向的 GitHub Releases |
 
 <details>
@@ -314,6 +314,18 @@ GitHub 未认证 API 按出口 IP 限 60 次/小时；即使走不消耗 API 配
 | TRUST_PROXY | 空 | 仅设为 1/true/yes 时，且 TCP 对端命中显式 `TRUSTED_PROXIES`，才从 `X-Forwarded-For` 从右往左解析真实客户端。未配置受信代理时始终使用 TCP 对端地址，不默认信任私网，也不取 XFF 最左项 |
 | TRUSTED_PROXIES | 空 | 逗号分隔的可信反向代理 IP 或 CIDR（如 `172.18.0.0/16,127.0.0.1`）；仅在 `TRUST_PROXY=1` 时生效。应只列出你的实际代理地址，并让代理覆盖而非追加不可信的 XFF |
 | RATE_BUCKETS_MAX | 10000 | 登录/敏感接口限流键的桶容量上限；桶满时淘汰最旧的过期/空闲键，避免伪造大量地址使内存增长 |
+
+### 多核与目录缓存
+
+`WEB_CONCURRENCY` 大于 1 时启用共享端口边缘集群：1 个内部 backend 负责账号库、源管理、媒体代理、转码、下载、OTA、监控等全部有状态与写操作；N 个只读边缘 worker 通过 Node cluster 共享公共 `PORT`，只本地直出已鉴权的 `GET/HEAD` 目录接口（home/category/recommend/detail/search），其余请求由边缘代理到内部 backend。公共读请求按边缘看到的真实 TCP 对端 IP 限流，客户端伪造的 `X-Forwarded-For` 不生效。实测 4 个读副本相对单进程约 1.3–2.05×（共享测试机轮间波动明显），建议从 2–4 开始按实际核数与压测调整，不承诺线性。
+
+| 变量 | 默认 | 说明 |
+| --- | --- | --- |
+| WEB_CONCURRENCY | 1 | 对外只读边缘 worker 数；`1` 为单进程。大于 1 时另起 1 个内部 backend，内存/缓存预算按副本数分摊 |
+| CATALOG_CACHE_DIR | DATA_DIR/catalog-cache | 目录公共数据（home/category）持久磁盘缓存目录；`0` 关闭磁盘缓存（仅内存缓存）。集群模式为每个副本使用独立分片，启动时清理不再属于当前拓扑的旧分片 |
+| CATALOG_CACHE_MAX_ENTRIES | 512 | 磁盘缓存总条目预算；集群模式在 backend 与各只读副本间均分 |
+| CATALOG_CACHE_MAX_BYTES | 33554432 | 磁盘缓存总字节预算（32MiB）；集群模式均分，启动扫描即按当前预算淘汰超限旧条目 |
+| CATALOG_CACHE_MAX_ENTRY_BYTES | 262144 | 单条磁盘缓存上限（256KiB），且不超过分片字节预算；超限条目跳过不写盘 |
 
 ### 解密缓存与日志
 
@@ -366,6 +378,10 @@ GitHub 未认证 API 按出口 IP 限 60 次/小时；即使走不消耗 API 配
 | TRANSCODE_JOB_TIMEOUT_MS | 600000 | 单个转码任务硬超时（最小 60000） |
 | HLS_TC_TTL_MS | 1800000 | 转码产物保留时长（30 分钟） |
 | HLS_TC_IDLE_MS | 60000 | 无人观看自动取消阈值（最小 20000） |
+| HLS_TC_FIRST_SEGMENT_WAIT_MS | 25000 | 请求清单时等待首个分片就绪的最长毫秒数（最小 50）；超时返回 `BUSY` 与 `retryAfter`，任务继续保留供重试 |
+| HLS_TC_SWEEP_INTERVAL_MS | 15000 | 空闲取消与过期任务清扫间隔（毫秒，最小 10） |
+
+已落盘的初始化段与分片按不可变内容提供，支持 `ETag`/`304`、`Range`/`206`/`416`、`HEAD` 与私有长期缓存；清单请求与真实存在的分片请求才会刷新任务活跃时间，反复请求不存在分片不能绕过无人观看回收。
 
 ### 下载到 NAS
 
@@ -688,6 +704,7 @@ hongguo-web/
 
 最新发布见 [Releases](https://github.com/kid941005/hongguo-web/releases)。main 对应 `:edge`；正式版本打 v* 标签并同时推 `:版本号` 与 `:latest`。
 
+- **v0.20.0**：性能、缓存与转码路径升级（P0–P6 + CDN/持久缓存）。首页预序列化、gzip/Brotli 协商、弱 ETag/304、category/search 单飞与 TTL、provider 跨 realm 缓存治理与按路由指标；可选 `WEB_CONCURRENCY` 共享端口边缘集群，只读副本本地直出目录接口，backend 独占写与媒体，按真实客户端 IP 限流，故障自动重建与优雅退出；目录公共读支持有界分片磁盘缓存、启动按预算淘汰并清理陈旧分片；匿名无口令部署的公共目录下发 CDN 白名单缓存头；HLS 分片不可变、ETag/304/Range/HEAD、首片慢转码 BUSY 重试与无效请求不续命。selftest 1097 assertions。
 - **v0.19.5**：修复 #40、#41、#42。旧镜像的 OTA 引导层仅转发 `updater.mjs` 的导出，下载清单 / 归档体积上限改为独立的 `server/update-limits.mjs` 导出，避免升级后 `http.mjs` 启动时报缺少 `MAX_ARCHIVE_BYTES`；下载上限按本次所选分集数计算并默认支持 2000 集，单集下载不再被整部剧的集数拦截，追加后同样检查累计上限；观看历史、收藏、追剧、下载任务四个面板新增滚动时置顶的工具条与「列表 / 封面墙」切换（每个面板独立记忆），可用 `Esc` 或点击面板外遮罩关闭。selftest 813 assertions。
 - **v0.19.4**：优化推荐并新增男频/女频偏好（#39）。推荐页可在「全部 / 男频 / 女频」间切换，默认全部，选择保存在 localStorage 并同步影响「猜你喜欢」；`/api/recommend` 与 `/api/for-you` 支持可选 `audience=all|male|female`，各受众缓存隔离。「全部」在四个榜单间轮流取剧，同系列先推一部、其余季靠后；男频/女频按片名、简介与题材标签本地估算，优先同侧、保留待确认并排除确定属于另一侧的条目，界面标注「本地估算，仅供参考」。上游没有可靠的男女频字段，不改变首页、分类与搜索。selftest 764 assertions。
 - **v0.19.3**：修复 #38。自动续播切换到下一集时继承上一集已淡出的控制层状态，不再重新弹出工具栏；自然播完时浏览器先派发的 `pause` 也不会提前亮出控制层。点按画面、移动鼠标/触摸、按播放器按键或打开菜单仍会正常唤出，手动换集、暂停、关闭连播或播放到末集保持原有显示规则。原 issue 里「播放器定时关闭（睡前设置半小时后停止）」的诉求归并到已有需求 #28，不在本版本实现。selftest 715 assertions。
