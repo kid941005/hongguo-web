@@ -757,6 +757,7 @@
   function openFavs() {
     if (!state.user) { toast('登录后可查看收藏'); openAuth('login'); return; }
     $('favModal').classList.remove('hidden');
+    applyLibraryView('fav');
     loadFavs().then(renderFavs).catch(function (e) { toast(e.message); });
   }
   function closeFavs() { $('favModal').classList.add('hidden'); }
@@ -764,6 +765,7 @@
   function openFollows() {
     if (!state.user) { toast('登录后可查看追剧提醒'); openAuth('login'); return; }
     $('followModal').classList.remove('hidden');
+    applyLibraryView('follow');
     loadFollows().then(function () { renderFollows(); return checkUpdates(false, true); }).catch(function (e) { toast(e.message); });
   }
   function closeFollows() { $('followModal').classList.add('hidden'); }
@@ -916,6 +918,7 @@
     closeMenus(); closeMobileMenu();
     loadDlSettings();
     $('downloadsModal').classList.remove('hidden');
+    applyLibraryView('downloads');
     refreshDownloads();
     if (!dlPoll) dlPoll = setInterval(refreshDownloads, 2000);
   }
@@ -944,6 +947,45 @@
     b.textContent = text;
     b.addEventListener('click', fn);
     return b;
+  }
+
+  // #42：观看历史 / 收藏 / 追剧 / 下载四个二级面板的显示方式。每个面板分别记住，默认仍是列表。
+  var LIB_VIEW_KEY = 'hg_library_view';
+  var LIB_VIEW_TARGETS = { hist: 'histModal', fav: 'favModal', follow: 'followModal', downloads: 'downloadsModal' };
+  function libraryViewPrefs() {
+    try {
+      var saved = JSON.parse(localStorage.getItem(LIB_VIEW_KEY) || '{}');
+      return saved && typeof saved === 'object' && !Array.isArray(saved) ? saved : {};
+    } catch (e) { return {}; }
+  }
+  function libraryViewOf(name) {
+    return libraryViewPrefs()[name] === 'wall' ? 'wall' : 'list';
+  }
+  function applyLibraryView(name) {
+    var modal = $(LIB_VIEW_TARGETS[name]); if (!modal) return;
+    var wall = libraryViewOf(name) === 'wall';
+    var list = $({ hist: 'histList', fav: 'favList', follow: 'followList', downloads: 'dlList' }[name]);
+    if (list) list.classList.toggle('wall', wall);
+    var buttons = modal.querySelectorAll('[data-library-view]');
+    for (var i = 0; i < buttons.length; i++) {
+      var on = buttons[i].getAttribute('data-library-view') === (wall ? 'wall' : 'list');
+      buttons[i].classList.toggle('active', on);
+      buttons[i].setAttribute('aria-pressed', on ? 'true' : 'false');
+    }
+  }
+  function setLibraryView(name, view) {
+    if (!Object.prototype.hasOwnProperty.call(LIB_VIEW_TARGETS, name)) return;
+    var prefs = libraryViewPrefs();
+    prefs[name] = view === 'wall' ? 'wall' : 'list';
+    try { localStorage.setItem(LIB_VIEW_KEY, JSON.stringify(prefs)); } catch (e) {}
+    applyLibraryView(name);
+  }
+  function closeVisibleLibraryModal() {
+    if (!$('downloadsModal').classList.contains('hidden')) { closeDownloads(); return true; }
+    if (!$('followModal').classList.contains('hidden')) { closeFollows(); return true; }
+    if (!$('favModal').classList.contains('hidden')) { closeFavs(); return true; }
+    if (!$('histModal').classList.contains('hidden')) { closeHistory(); return true; }
+    return false;
   }
 
   function renderDownloads(tasks) {
@@ -4860,7 +4902,7 @@
     bar.appendChild(txt); bar.appendChild(go); bar.appendChild(del);
   }
 
-  function openHistory() { $('histModal').classList.remove('hidden'); renderHistory(); }
+  function openHistory() { $('histModal').classList.remove('hidden'); applyLibraryView('hist'); renderHistory(); }
   function closeHistory() { $('histModal').classList.add('hidden'); }
 
   function renderHistory() {
@@ -5210,6 +5252,13 @@
   if (mmMask) mmMask.addEventListener('click', closeMobileMenu);
   document.addEventListener('click', function (e) {
     var t = e.target;
+    // #42：只有点到四个二级弹层的遮罩留白才关闭，点弹层内部不关闭。
+    if (t && t.classList && t.classList.contains('modal')) {
+      if (t.id === 'histModal') { closeHistory(); return; }
+      if (t.id === 'favModal') { closeFavs(); return; }
+      if (t.id === 'followModal') { closeFollows(); return; }
+      if (t.id === 'downloadsModal') { closeDownloads(); return; }
+    }
     if (t && t.closest) {
       if (t.closest('.tbmenu')) return; // 面板内部由各自处理器决定何时收起
       if (mobileMenuIsOpen() && t.closest('#tbMenus')) return; // 抽屉标题/留白不触发关闭
@@ -5219,6 +5268,12 @@
     closeMobileMenu();
   });
   document.addEventListener('keydown', function (e) {
+    if (e.key === 'Escape' && closeVisibleLibraryModal()) {
+      // 先关最上层的二级弹层，不让同一下 Esc 又关掉播放器/设置。
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      return;
+    }
     if (e.key === 'Escape') { closeMenus(); closeMobileMenu(); }
   });
   // 转回桌面宽度时清掉抽屉状态，避免 body 滚动锁残留
@@ -5272,6 +5327,12 @@
   $('btnDlClose').addEventListener('click', closeDownloads);
   $('btnFavClose').addEventListener('click', closeFavs);
   $('btnFollowClose').addEventListener('click', closeFollows);
+  Array.prototype.forEach.call(document.querySelectorAll('.library-view-btn'), function (btn) {
+    btn.addEventListener('click', function (ev) {
+      ev.stopPropagation();
+      setLibraryView(btn.getAttribute('data-library-target'), btn.getAttribute('data-library-view'));
+    });
+  });
   $('btnFollowCheck').addEventListener('click', function () { checkUpdates(true, false).then(renderFollows); });
   $('tabLogin').addEventListener('click', function () { setAuthMode('login'); });
   $('tabRegister').addEventListener('click', function () { setAuthMode('register'); });
@@ -5442,6 +5503,7 @@
   bindPlayerEvents();
   // P2(#4)：启动即探测 HEVC 解码能力，清晰度菜单才能给出「HEVC·本机不支持」标注
   probeHevcCap();
+  ['hist', 'fav', 'follow', 'downloads'].forEach(applyLibraryView);
   initTheme();
   loadRate(); applyRate(); loadAutoNext(); initDirectMode(); syncFullBtn(); renderAccount(); loadVersion(); loadHealth();
   setInterval(loadHealth, 60 * 1000);

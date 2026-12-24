@@ -454,11 +454,17 @@
   <div class="modal-box wide">
     <h3>观看历史</h3>
     <p class="hint">未登录时保存在本浏览器，登录后同步到账号（多设备续播）。点条目即可从上次的位置续播。</p>
-    <div id="histList" class="histlist"></div>
-    <div class="modal-actions">
-      <button id="btnHistClear" class="btn ghost danger">清空历史</button>
-      <button id="btnHistClose" class="btn ghost">关闭</button>
+    <div class="library-toolbar">
+      <div class="library-views" role="group" aria-label="显示方式">
+        <button class="library-view-btn" type="button" data-library-target="hist" data-library-view="list" aria-pressed="true">列表</button>
+        <button class="library-view-btn" type="button" data-library-target="hist" data-library-view="wall" aria-pressed="false">封面墙</button>
+      </div>
+      <div class="modal-actions">
+        <button id="btnHistClear" class="btn ghost danger" type="button">清空历史</button>
+        <button id="btnHistClose" class="btn ghost" type="button">关闭</button>
+      </div>
     </div>
+    <div id="histList" class="histlist"></div>
   </div>
 </div>
 
@@ -516,8 +522,14 @@
   <div class="modal-box wide">
     <h3>我的收藏</h3>
     <p class="hint">收藏保存在服务端，换设备登录后依然在。</p>
+    <div class="library-toolbar">
+      <div class="library-views" role="group" aria-label="显示方式">
+        <button class="library-view-btn" type="button" data-library-target="fav" data-library-view="list" aria-pressed="true">列表</button>
+        <button class="library-view-btn" type="button" data-library-target="fav" data-library-view="wall" aria-pressed="false">封面墙</button>
+      </div>
+      <div class="modal-actions"><button id="btnFavClose" class="btn ghost" type="button">关闭</button></div>
+    </div>
     <div id="favList" class="histlist"></div>
-    <div class="modal-actions"><button id="btnFavClose" class="btn ghost">关闭</button></div>
   </div>
 </div>
 
@@ -525,11 +537,17 @@
   <div class="modal-box wide">
     <h3>追剧提醒</h3>
     <p class="hint">追更的剧集有新集时会在这里提示（打开页面和每隔 10 分钟自动检查）。</p>
-    <div id="followList" class="histlist"></div>
-    <div class="modal-actions">
-      <button id="btnFollowCheck" class="btn ghost">立即检查更新</button>
-      <button id="btnFollowClose" class="btn ghost">关闭</button>
+    <div class="library-toolbar">
+      <div class="library-views" role="group" aria-label="显示方式">
+        <button class="library-view-btn" type="button" data-library-target="follow" data-library-view="list" aria-pressed="true">列表</button>
+        <button class="library-view-btn" type="button" data-library-target="follow" data-library-view="wall" aria-pressed="false">封面墙</button>
+      </div>
+      <div class="modal-actions">
+        <button id="btnFollowCheck" class="btn ghost" type="button">立即检查更新</button>
+        <button id="btnFollowClose" class="btn ghost" type="button">关闭</button>
+      </div>
     </div>
+    <div id="followList" class="histlist"></div>
   </div>
 </div>
 
@@ -567,6 +585,16 @@
   <div class="modal-box wide">
     <h3>下载任务</h3>
     <p class="hint" id="dlDirHint">文件保存在服务端 data/downloads 目录（Docker 部署时即挂载的 NAS 目录）。任务在后台进行，可关闭页面。</p>
+    <div class="library-toolbar">
+      <div class="library-views" role="group" aria-label="显示方式">
+        <button class="library-view-btn" type="button" data-library-target="downloads" data-library-view="list" aria-pressed="true">列表</button>
+        <button class="library-view-btn" type="button" data-library-target="downloads" data-library-view="wall" aria-pressed="false">封面墙</button>
+      </div>
+      <div class="modal-actions">
+        <button id="btnDlRefresh" class="btn ghost" type="button">刷新</button>
+        <button id="btnDlClose" class="btn ghost" type="button">关闭</button>
+      </div>
+    </div>
     <div class="dlsetting">
       <label class="lbl" for="dlSubdir">保存目录（相对数据目录，可多级，如 短剧/红果）</label>
       <div class="dlsetting-row">
@@ -576,10 +604,6 @@
       <p class="hint" id="dlDirResolved">实际保存到：—</p>
     </div>
     <div id="dlList" class="histlist"></div>
-    <div class="modal-actions">
-      <button id="btnDlRefresh" class="btn ghost" type="button">刷新</button>
-      <button id="btnDlClose" class="btn ghost" type="button">关闭</button>
-    </div>
   </div>
 </div>
 

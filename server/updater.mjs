@@ -5,6 +5,8 @@ import zlib from "node:zlib";
 import { Readable } from "node:stream";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { MAX_MANIFEST_BYTES, MAX_ARCHIVE_BYTES, MAX_UNPACKED_BYTES, MAX_FILES } from "./update-limits.mjs";
+export { MAX_MANIFEST_BYTES, MAX_ARCHIVE_BYTES, MAX_UNPACKED_BYTES, MAX_FILES } from "./update-limits.mjs";
 
 // 轻量 OTA（应用级热更新）：
 //   - 镜像里带一份只读出厂基线（/app/.factory），发布时把 web/ 与 server/ 打成 tar.gz 补丁；
@@ -29,10 +31,6 @@ const PUBLIC_UPDATE_MIRROR_PREFIXES = [
   "https://gh-proxy.org/",
   "https://ghproxy.imciel.com/",
 ];
-export const MAX_MANIFEST_BYTES = 2 * 1024 * 1024;
-export const MAX_ARCHIVE_BYTES = 64 * 1024 * 1024;
-export const MAX_UNPACKED_BYTES = 128 * 1024 * 1024;
-export const MAX_FILES = 1000;
 const SCHEMA = 1;
 export const UPDATE_SIGNING_KEY_ID = "hongguo-ota-2026-12";
 export const UPDATE_SIGNING_PUBLIC_KEY = "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEA3EivKM642hvG2DvQNu5Xn/Dppud6yBoVJsh4QUBnLYA=\n-----END PUBLIC KEY-----\n";

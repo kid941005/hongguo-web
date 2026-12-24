@@ -12,7 +12,9 @@ import { fail } from "./errors.mjs";
 // 内置红果：走 provider.stream 服务端解密，逐块写 MP4；
 // 第三方 JS 源：让 ffmpeg 读本站代理地址（/api/media 或 /api/hls），复用 SSRF 防护/防盗链/HLS 重写。
 const CHUNK = 4 * 1024 * 1024;
-const MAX_EPISODES = Number(process.env.DOWNLOAD_MAX_EPISODES || 500) || 500;
+// 上限约束单个下载任务最终包含的集数，不是整部剧的集数（issue #41）。
+// 上游存在 1000 集以上的短剧，默认给全集下载留出余量；超长剧可用 env 继续调大。
+const MAX_EPISODES = Number(process.env.DOWNLOAD_MAX_EPISODES || 2000) || 2000;
 // 目录命名：默认一剧一目录、后续任务复用（issue #20）；同名不同剧才追加 -2。
 // 想回到旧版「每个任务一个 剧名-随机后缀 目录」时设 DOWNLOAD_FOLDER_SUFFIX=1。
 const FOLDER_SUFFIX = /^(1|true|yes|on|id|random)$/i.test(String(process.env.DOWNLOAD_FOLDER_SUFFIX || "").trim());
@@ -1055,7 +1057,6 @@ export function createDownloads({
     if (!seriesId) throw fail("BAD_INPUT", "缺少剧 id");
     const detail = await catalog.detail(source, seriesId);
     if (!detail.episodes || !detail.episodes.length) throw fail("NOT_FOUND", "这部剧没有可下载的分集");
-    if (detail.episodes.length > MAX_EPISODES) throw fail("BAD_INPUT", "分集超过上限（" + MAX_EPISODES + " 集）");
     const builtin = !!detail.builtin;
     const quality = builtin ? String((body && body.quality) || "auto") : "auto";
     if (builtin && !["auto", "1080p", "720p", "540p", "480p", "360p", "compat"].includes(quality)) {
@@ -1076,6 +1077,10 @@ export function createDownloads({
     } else {
       indexes = detail.episodes.map((_, index) => index);
     }
+    // 上限只约束本次实际要下载的分集；不能拿整部剧的集数挡住「只下一集」（issue #41）。
+    if (indexes.length > MAX_EPISODES) {
+      throw fail("BAD_INPUT", "所选分集超过上限（" + MAX_EPISODES + " 集），可调大 DOWNLOAD_MAX_EPISODES");
+    }
     let active = null;
     for (const task of tasks.values()) {
       if (seriesKeyOf(task.source, task.seriesId || task.id) !== key) continue;
@@ -1090,6 +1095,9 @@ export function createDownloads({
       const have = new Set(active.episodes.map((ep) => ep.index));
       const added = indexes.filter((index) => !have.has(index));
       if (!added.length) return publicTask(active);
+      if (active.episodes.length + added.length > MAX_EPISODES) {
+        throw fail("BAD_INPUT", "任务累计分集超过上限（" + MAX_EPISODES + " 集），可调大 DOWNLOAD_MAX_EPISODES");
+      }
       const snapshot = { episodes: active.episodes.slice(), mode: active.mode, updatedAt: active.updatedAt };
       for (const index of added) active.episodes.push(episodeEntry(detail, index));
       active.episodes.sort((a, b) => a.index - b.index);

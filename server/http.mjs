@@ -9,7 +9,7 @@ import { proxyMedia, proxyHls, mediaGuardStats } from "./media.mjs";
 import { createLogThrottle, createAccessLogKey } from "./log-throttle.mjs";
 import { createEpisodeCache } from "./episode-cache.mjs";
 import { BlockList, isIP } from "node:net";
-import { MAX_MANIFEST_BYTES, MAX_ARCHIVE_BYTES } from "./updater.mjs";
+import { MAX_MANIFEST_BYTES, MAX_ARCHIVE_BYTES } from "./update-limits.mjs";
 
 const MAX_BODY = 3 * 1024 * 1024;
 const MAX_PAGE_PARAM = 500; // 分页参数上限（与 catalog 的 MAX_PAGE=20 翻页硬上限不是一回事）

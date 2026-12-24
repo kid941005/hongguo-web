@@ -39,7 +39,7 @@
 | 个人数据 | 账号登录、观看历史 / 续播、收藏、追剧提醒、倍速偏好，SQLite 跨设备同步 |
 | 界面 | 深色 / 浅色 / 跟随设备、响应式、手机端菜单抽屉、PWA、深链 |
 | 运维 | /health、/api/metrics、/api/alerts、缓存清理、下一集预热、访问日志、Webhook 告警、播放通道探针、在线热更新（OTA） |
-| 质量 | server/selftest.mjs 离线自测（764 断言）+ P2/P3 专项回归，CI 构建镜像前先跑 |
+| 质量 | server/selftest.mjs 离线自测（813 断言）+ P2/P3 专项回归，CI 构建镜像前先跑 |
 
 ## 界面
 
@@ -97,7 +97,7 @@ curl -s http://localhost:8787/health
 正常返回：
 
 ```json
-{"service":"hongguo-web","ok":true,"version":"0.19.4","active":"hongguo","sources":5,"accounts":true,"tokenRequired":false,"update":{"available":false,"version":""}}
+{"service":"hongguo-web","ok":true,"version":"0.19.5","active":"hongguo","sources":5,"accounts":true,"tokenRequired":false,"update":{"available":false,"version":""}}
 ```
 
 也可以跑仓库自带的冒烟脚本（健康、源列表、首页、猜你喜欢、通道探针）：
@@ -264,6 +264,9 @@ gh release upload v0.16.0 dist/hongguo-web-patch-0.16.0.tar.gz dist/update-manif
 **更新时报 `EROFS: read-only file system, copyfile ... -> '/app/server/xxx.ota-*'`**
 容器绕过了镜像默认的启动命令 `node server/start.mjs`（常见于旧 compose 里的 `command:` 或 NAS 的「执行命令」），OTA 拿不到可写运行层，补丁就会写到只读的 `/app` 并失败。v0.15.2 起 `server/index.mjs` 检测到这种直接启动会自动转交 `start.mjs`，拉取新镜像即可；自定义启动命令时请保持镜像默认 `CMD`，不要覆盖。
 
+**旧镜像 OTA 后启动报缺少 `MAX_ARCHIVE_BYTES` 导出？**
+v0.18.0 / v0.19.1 等旧镜像的引导层只转发 `server/updater.mjs` 的导出，当时体积上限常量没有导出。修复后上限独立在 `server/update-limits.mjs`，由 `http.mjs` 与 `updater.mjs` 直接导入，旧引导无需认识这些名称；该修复随 OTA 补丁生效，不需要先拉新镜像。
+
 **检查更新 / 应用更新失败：`下载失败：HTTP 403`，或 `网页线路也失败：下载失败：fetch failed`**
 GitHub 未认证 API 按出口 IP 限 60 次/小时；即使走不消耗 API 配额、优先取 Releases 页面的网页线路，github.com 或 release 资产也可能被当前网络出口拦截/超时。v0.17.4 起「自动优选」在官方网页与 API 都失败后，会依次尝试带 `{url}` 的自建镜像与内置公共镜像读取清单、下载补丁；也可以直接选「镜像加速」。若仍失败，可换时段重试、设置 `UPDATE_GITHUB_TOKEN` 提高 GitHub API 配额，或把 `UPDATE_MIRROR_URL` 指向你信任且支持 `{url}` 的加速服务。
 
@@ -293,7 +296,7 @@ GitHub 未认证 API 按出口 IP 限 60 次/小时；即使走不消耗 API 配
 | 关闭官方 SDK 取址 | `HONGGUO_SDK_PLAYBACK: "0"` |
 | 允许代理内网媒体 | `ALLOW_PRIVATE_MEDIA: "1"`（默认拒绝，防 SSRF） |
 | 改时区 | `TZ: "Asia/Shanghai"` |
-| 固定版本 | 镜像改成 `:0.19.4` |
+| 固定版本 | 镜像改成 `:0.19.5` |
 | 开启在线热更新 | 设置 → 系统设置；补丁源默认取镜像内 `UPDATE_REPO` 指向的 GitHub Releases |
 
 <details>
@@ -370,7 +373,7 @@ GitHub 未认证 API 按出口 IP 限 60 次/小时；即使走不消耗 API 配
 | --- | --- | --- |
 | DOWNLOAD_DIR | downloads | 默认保存子目录（相对 DATA_DIR）；也可在下载面板里随时改，支持多级如 `短剧/红果` |
 | DOWNLOAD_CONCURRENCY | 1 | 同时下载的任务数；NAS 性能富余可调大 |
-| DOWNLOAD_MAX_EPISODES | 500 | 单个任务最多下载多少集 |
+| DOWNLOAD_MAX_EPISODES | 2000 | 单个下载任务最多包含多少集（默认覆盖 1000 集以上的短剧；只下一集不受整部剧集数影响；更长的剧可自行调大，例如 3000） |
 | DOWNLOAD_FOLDER_SUFFIX | 空（关） | 设为 `1` 恢复旧版目录命名：每个任务一个 `<剧名>-<随机后缀>` 目录；默认同一部剧共用一个 `<剧名>` 目录 |
 | FFMPEG_PATH | ffmpeg | 合并长视频与第三方源取流使用的 ffmpeg |
 | FFPROBE_PATH | 与 ffmpeg 同目录 | 校验分集编码 / 分辨率 / 时长；缺失时跳过合并 |
@@ -420,6 +423,7 @@ GitHub 未认证 API 按出口 IP 限 60 次/小时；即使走不消耗 API 配
 
 - **入口**：详情页标题下的「⬇ 下载」（完结剧显示「下载全集」，连载剧显示「下载」）；选集里每一集右上角的「⬇」角标可直接下载这一集（沿用上次在弹窗里选的清晰度，默认自动）；「历史」菜单里有「⬇ 下载」可打开任务列表。
 - **范围**：默认下载当前线路的全部集数；也可只下「仅当前集」。下载在服务端后台进行，关闭页面、关电脑都不影响。
+- **上限**：单个下载任务默认最多 2000 集（可用 `DOWNLOAD_MAX_EPISODES` 调大）；上限按本次实际选择的分集数计算，只下一集不受整部剧有多少集影响。向已有任务追加分集时按累计总数检查。
 - **清晰度**：内置红果可选自动 / 1080p / 720p / 540p / 480p / 360p / 兼容（H.264）。同一部剧不同分集可能混 HEVC 与 H.266（VVC），VVC 档会自动改下 360P 兼容版，任务里会写明原因。
 - **追加**：同一部剧已经有任务在下载时，再点其它集不会报「该剧已有视频下载中」，而是把这一集追加进正在跑的任务（已经在队列里/已下完的集会自动跳过）。
 - **合并**：勾选「合并为一个长视频」时，全部集下载完成后用 ffmpeg 无损拼接成 `<剧名>.mp4`；分集编码或分辨率不一致时跳过合并并保留每集文件（不会产出坏文件）。
@@ -433,6 +437,7 @@ GitHub 未认证 API 按出口 IP 限 60 次/小时；即使走不消耗 API 配
 - 观看进度每 5 秒、暂停、关闭播放器时落盘（上限 100 条）；详情页显示续播条，已看过的集变暗。
 - 收藏 / 追更在详情页操作；追更定时检查集数变化，有新集时显示角标。
 - 历史、收藏、追更、倍速偏好存服务端 SQLite；本地与服务端按时间戳取新合并，旧进度不会覆盖新进度。
+- **历史 / 收藏 / 追剧 / 下载任务面板**：顶部工具条随滚动保持可见，原来的清空 / 刷新 / 关闭等按钮都在这里；可在「列表 / 封面墙」间切换，每个面板独立记住选择。按 `Esc` 或点击面板外遮罩可关闭。
 
 ### 源管理
 
@@ -455,7 +460,7 @@ Chrome / Edge 地址栏会出现「安装」；手机浏览器「添加到主屏
 | , / . | 减速 / 加速（0.5×–2× 循环） |
 | B | 上一集 |
 | N | 下一集 |
-| Esc | 先关菜单 / 退出全屏，再按一次关闭播放器 |
+| Esc | 先关闭打开的二级面板；否则先关菜单 / 退出全屏，再按一次关闭播放器 |
 
 快捷键在播放器打开时生效；焦点在输入框里时不拦截。
 
@@ -618,6 +623,7 @@ hongguo-web/
 ├─ server/
 │  ├─ start.mjs                     # 引导：物化运行层 → 加载 index（OTA 的可写层）
 │  ├─ updater.mjs                   # 轻量热更新：检查 / 校验 / 应用 / 回滚 / 恢复出厂
+│  ├─ update-limits.mjs             # OTA 清单 / 归档体积上限（独立导出，兼容旧镜像引导）
 │  ├─ index.mjs                     # 入口：装配 provider + 源管理 + HTTP + 监控
 │  ├─ provider.mjs                  # 内置红果取流编排 + 熔断
 │  ├─ official.mjs                  # V5 签名取址、设备身份、档位解析
@@ -632,7 +638,7 @@ hongguo-web/
 │  ├─ recommend-audience.mjs        # 男频 / 女频本地估算、同系列去重与跨榜打散
 │  ├─ db.mjs / users.mjs            # SQLite 与用户数据
 │  ├─ http.mjs                      # 路由、鉴权、访问日志
-│  ├─ selftest.mjs                  # 离线自测（764 断言）
+│  ├─ selftest.mjs                  # 离线自测（813 断言）
 │  ├─ tests/                        # P2/P3 专项回归（9 套）
 │  └─ scripts/smoke.mjs             # 发布冒烟
 ├─ scripts/                         # make-update-manifest.mjs / make-factory.mjs（补丁包 / 出厂基线）
@@ -682,6 +688,7 @@ hongguo-web/
 
 最新发布见 [Releases](https://github.com/kid941005/hongguo-web/releases)。main 对应 `:edge`；正式版本打 v* 标签并同时推 `:版本号` 与 `:latest`。
 
+- **v0.19.5**：修复 #40、#41、#42。旧镜像的 OTA 引导层仅转发 `updater.mjs` 的导出，下载清单 / 归档体积上限改为独立的 `server/update-limits.mjs` 导出，避免升级后 `http.mjs` 启动时报缺少 `MAX_ARCHIVE_BYTES`；下载上限按本次所选分集数计算并默认支持 2000 集，单集下载不再被整部剧的集数拦截，追加后同样检查累计上限；观看历史、收藏、追剧、下载任务四个面板新增滚动时置顶的工具条与「列表 / 封面墙」切换（每个面板独立记忆），可用 `Esc` 或点击面板外遮罩关闭。selftest 813 assertions。
 - **v0.19.4**：优化推荐并新增男频/女频偏好（#39）。推荐页可在「全部 / 男频 / 女频」间切换，默认全部，选择保存在 localStorage 并同步影响「猜你喜欢」；`/api/recommend` 与 `/api/for-you` 支持可选 `audience=all|male|female`，各受众缓存隔离。「全部」在四个榜单间轮流取剧，同系列先推一部、其余季靠后；男频/女频按片名、简介与题材标签本地估算，优先同侧、保留待确认并排除确定属于另一侧的条目，界面标注「本地估算，仅供参考」。上游没有可靠的男女频字段，不改变首页、分类与搜索。selftest 764 assertions。
 - **v0.19.3**：修复 #38。自动续播切换到下一集时继承上一集已淡出的控制层状态，不再重新弹出工具栏；自然播完时浏览器先派发的 `pause` 也不会提前亮出控制层。点按画面、移动鼠标/触摸、按播放器按键或打开菜单仍会正常唤出，手动换集、暂停、关闭连播或播放到末集保持原有显示规则。原 issue 里「播放器定时关闭（睡前设置半小时后停止）」的诉求归并到已有需求 #28，不在本版本实现。selftest 715 assertions。
 - **v0.19.2**：修复 #35、#33、#30。账号菜单新增「删除账号」，需输入当前密码确认，事务删除账号及观看历史、收藏、追剧、偏好与登录令牌，并清除本机相关登录态、观看记录和倍速设置。系统设置新增「手动离线更新」：自动更新源不可用时，可从发布页下载 `update-manifest.json` 与同版本 `.tar.gz` 补丁包后一起上传，仍强制 Ed25519 验签、SHA-256/大小、路径白名单、语法校验与失败回滚，不依赖在线更新源。修复 VVC 低清晰度（720P/540P/480P/360P）转码音画不同步：从源 MP4 的 `stts` 推断真实帧率（实测 30fps，ffmpeg vvc 裸流默认 25fps）再传给转码器，1080P HEVC 路径不受影响。selftest 677 assertions。

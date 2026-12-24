@@ -16,7 +16,7 @@ import os from "node:os";
 import zlib from "node:zlib";
 import path from "node:path";
 import { createRequire } from "node:module";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { execFileSync } from "node:child_process";
 
 import { provider, vendor, assertCencSupported } from "./provider.mjs";
@@ -46,6 +46,7 @@ import { createDownloads } from "./downloads.mjs";
 import { createServer } from "./http.mjs";
 import { createRecommend } from "./recommend.mjs";
 import { audienceLabel, audienceOf, audienceProfile, arrangeRecommend, familyKey, normalizeAudience } from "./recommend-audience.mjs";
+import * as otaLimits from "./update-limits.mjs";
 import {
   buildTarGz,
   compareVersions,
@@ -1818,6 +1819,192 @@ section("下载目录与追加分集（issue #20）");
   ok(dlSource.includes("DOWNLOAD_FOLDER_SUFFIX"), "目录后缀可由 DOWNLOAD_FOLDER_SUFFIX 关闭");
 }
 
+section("下载上限按本次已选分集计算（issue #41）");
+
+{
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "hg-dl41-"));
+  const makeEpisodes = (count) => Array.from({ length: count }, (_, i) => ({ id: String(i + 1), name: "第 " + (i + 1) + " 集" }));
+  const fakeCatalog = {
+    detail: async (source, id) => {
+      const episodes = makeEpisodes(id === "full" ? 1000 : 2001);
+      return { source, id, title: "超长剧", builtin: true, lines: [{ flag: "hg", episodes }], episodes };
+    },
+  };
+  // concurrency=0 让任务只进入队列，验证 createLocked 的判定而不触发真实下载。
+  const manager = createDownloads({
+    catalog: fakeCatalog,
+    provider: {},
+    dataDir: tmpDir,
+    ffmpeg: "ffmpeg",
+    selfBase: "http://127.0.0.1:1",
+    concurrency: 0,
+  });
+  if (manager.ready && manager.ready.catch) await manager.ready.catch(() => {});
+  const dlSource = fs.readFileSync(new URL("./downloads.mjs", import.meta.url), "utf8");
+  ok(dlSource.includes("process.env.DOWNLOAD_MAX_EPISODES || 2000"), "#41 默认上限提高到覆盖 1000 集以上的短剧");
+  ok(!dlSource.includes("detail.episodes.length > MAX_EPISODES"), "#41 不再用整部剧的集数拒绝单集下载");
+  const single = await manager.create({ source: "hongguo", id: "single", mode: "episodes", episodes: [0] });
+  eq(single.episodes.length, 1, "#41 2001 集短剧可以只下载一集");
+  eq(single.merge, false, "#41 单集任务保持不合并");
+  const full = await manager.create({ source: "hongguo", id: "full", mode: "all" });
+  eq(full.episodes.length, 1000, "#41 1000 集短剧可以新建全集下载任务");
+  eq(full.merge, true, "#41 1000 集全集任务保持默认合并");
+  let tooMany = null;
+  try { await manager.create({ source: "hongguo", id: "too-many", mode: "all" }); } catch (error) { tooMany = error; }
+  ok(tooMany && /所选分集超过上限（2000 集）/.test(tooMany.message), "#41 超过上限时拒绝的是实际选择的 2001 集");
+  const appendStart = await manager.create({ source: "hongguo", id: "append", mode: "episodes", episodes: Array.from({ length: 2000 }, (_, i) => i) });
+  eq(appendStart.episodes.length, 2000, "#41 可以建立恰好 2000 集的活跃任务");
+  let appendOver = null;
+  try { await manager.create({ source: "hongguo", id: "append", mode: "episodes", episodes: [2000] }); } catch (error) { appendOver = error; }
+  ok(appendOver && /任务累计分集超过上限（2000 集）/.test(appendOver.message), "#41 追加分集不能绕过任务累计上限");
+  eq(manager.list().tasks.find((task) => task.seriesId === "append").episodes.length, 2000, "#41 被拒绝的追加不改动活跃任务");
+  await fsp.rm(tmpDir, { recursive: true, force: true });
+}
+
+section("二级面板封面墙、顶部工具栏与关闭方式（issue #42）");
+
+{
+  const appSource = fs.readFileSync(path.join(HERE, "..", "web", "app.js"), "utf8");
+  const htmlSource = fs.readFileSync(path.join(HERE, "..", "web", "index.html"), "utf8");
+  const cssSource = fs.readFileSync(path.join(HERE, "..", "web", "style.css"), "utf8");
+  const targets = ["hist", "fav", "follow", "downloads"];
+  const names = { hist: "观看历史", fav: "收藏", follow: "追剧", downloads: "下载" };
+  eq((htmlSource.match(/class="library-view-btn"/g) || []).length, 8, "#42 四个二级面板都有「列表 / 封面墙」切换");
+  for (const name of targets) {
+    ok(htmlSource.includes('data-library-target="' + name + '" data-library-view="list"') &&
+      htmlSource.includes('data-library-target="' + name + '" data-library-view="wall"'),
+      "#42 " + names[name] + "面板的两种视图按钮齐全");
+  }
+  const tops = [
+    ["histModal", "histList", ["btnHistClear", "btnHistClose"]],
+    ["favModal", "favList", ["btnFavClose"]],
+    ["followModal", "followList", ["btnFollowCheck", "btnFollowClose"]],
+    ["downloadsModal", "dlList", ["btnDlRefresh", "btnDlClose"]],
+  ];
+  for (const entry of tops) {
+    const modalAt = htmlSource.indexOf('id="' + entry[0] + '"');
+    const listAt = htmlSource.indexOf('id="' + entry[1] + '"', modalAt);
+    const toolbarAt = htmlSource.indexOf('class="library-toolbar"', modalAt);
+    const allBefore = entry[2].every(function (id) {
+      const at = htmlSource.indexOf('id="' + id + '"', modalAt);
+      const count = htmlSource.split('id="' + id + '"').length - 1;
+      return at > toolbarAt && at < listAt && count === 1;
+    });
+    ok(modalAt >= 0 && toolbarAt > modalAt && listAt > toolbarAt && allBefore,
+      "#42 " + names[entry[0].replace("Modal", "")] + "的工具条和操作按钮位于列表上方且没有重复");
+  }
+  ok(cssSource.includes(".library-toolbar{position:sticky;top:0"), "#42 工具条使用 sticky 固定在二级面板顶部");
+  ok(cssSource.includes(".histlist.wall{display:grid") &&
+    cssSource.includes(".histlist.wall .histrow,.histlist.wall .dlrow{display:flex;flex-direction:column"),
+    "#42 封面墙用网格重排现有行卡片");
+  ok(cssSource.includes(".histlist.wall{grid-template-columns:repeat(2,minmax(0,1fr));gap:9px}"),
+    "#42 窄屏封面墙固定两列，避免横向溢出");
+
+  const from = appSource.indexOf("  var LIB_VIEW_KEY = 'hg_library_view';");
+  const to = appSource.indexOf("  function renderDownloads(tasks) {", from);
+  ok(from > 0 && to > from, "app.js 可定位 #42 视图与弹层关闭代码段");
+  const slice = appSource.slice(from, to);
+  const makeEl = function () {
+    const classes = new Set();
+    return {
+      attrs: {},
+      buttons: [],
+      classList: {
+        add: function () { for (const c of arguments) classes.add(c); },
+        remove: function () { for (const c of arguments) classes.delete(c); },
+        contains: function (c) { return classes.has(c); },
+        toggle: function (c, force) {
+          const on = force === undefined ? !classes.has(c) : !!force;
+          if (on) classes.add(c); else classes.delete(c);
+          return on;
+        },
+      },
+      setAttribute: function (key, value) { this.attrs[key] = String(value); },
+      getAttribute: function (key) { return Object.prototype.hasOwnProperty.call(this.attrs, key) ? this.attrs[key] : null; },
+      querySelectorAll: function (selector) { return selector === "[data-library-view]" ? this.buttons : []; },
+    };
+  };
+  const modalIds = { hist: "histModal", fav: "favModal", follow: "followModal", downloads: "downloadsModal" };
+  const listIds = { hist: "histList", fav: "favList", follow: "followList", downloads: "dlList" };
+  const makeRun = function (savedRaw) {
+    let stored = savedRaw === undefined || savedRaw === null ? null : String(savedRaw);
+    const storage = {
+      getItem: function (key) { return key === "hg_library_view" ? stored : null; },
+      setItem: function (key, value) { if (key === "hg_library_view") stored = String(value); },
+    };
+    const els = {};
+    const buttons = {};
+    for (const name of targets) {
+      const modal = makeEl();
+      const list = makeEl();
+      els[modalIds[name]] = modal;
+      els[listIds[name]] = list;
+      modal.buttons = [makeEl(), makeEl()];
+      modal.buttons[0].setAttribute("data-library-view", "list");
+      modal.buttons[1].setAttribute("data-library-view", "wall");
+      buttons[name] = modal.buttons;
+      modal.classList.add("hidden");
+    }
+    const closed = [];
+    const closeStub = function (name) { return function () { closed.push(name); }; };
+    const factory = new Function("$", "localStorage", "closeDownloads", "closeFollows", "closeFavs", "closeHistory",
+      slice + "\n return { libraryViewPrefs, libraryViewOf, applyLibraryView, setLibraryView, closeVisibleLibraryModal };");
+    const api = factory(
+      function (id) { return els[id] || null; },
+      storage,
+      closeStub("downloads"), closeStub("follow"), closeStub("fav"), closeStub("hist")
+    );
+    return { api: api, els: els, buttons: buttons, closed: closed, saved: function () { return stored; } };
+  };
+
+  const r1 = makeRun(null);
+  r1.api.applyLibraryView("hist");
+  ok(!r1.els.histList.classList.contains("wall") &&
+    r1.buttons.hist[0].classList.contains("active") && r1.buttons.hist[0].getAttribute("aria-pressed") === "true" &&
+    !r1.buttons.hist[1].classList.contains("active") && r1.buttons.hist[1].getAttribute("aria-pressed") === "false",
+    "#42 默认保持列表，选中态与 aria-pressed 同步");
+  r1.api.setLibraryView("hist", "wall");
+  ok(r1.els.histList.classList.contains("wall") &&
+    r1.buttons.hist[1].classList.contains("active") && r1.buttons.hist[1].getAttribute("aria-pressed") === "true" &&
+    !r1.buttons.hist[0].classList.contains("active"),
+    "#42 切到封面墙后更新当前面板的网格类和按钮状态");
+  ok(!r1.els.favList.classList.contains("wall"), "#42 切换观看历史不会联动其它二级面板");
+  eq(JSON.parse(r1.saved()).hist, "wall", "#42 每个面板的选择写入 localStorage");
+  const r2 = makeRun(r1.saved());
+  r2.api.applyLibraryView("hist");
+  r2.api.applyLibraryView("fav");
+  ok(r2.els.histList.classList.contains("wall") && !r2.els.favList.classList.contains("wall"),
+    "#42 重开后观看历史保持封面墙，未选过的收藏仍为列表");
+  r2.api.setLibraryView("fav", "wall");
+  eq(Object.keys(JSON.parse(r2.saved())).sort().join(","), "fav,hist", "#42 多个面板的偏好独立保存");
+
+  const r3 = makeRun("{oops");
+  eq(r3.api.libraryViewOf("hist"), "list", "#42 损坏的本地偏好回到列表视图，不抛错");
+  eq(r3.api.closeVisibleLibraryModal(), false, "#42 四个二级面板都隐藏时 Esc 不消耗");
+  r3.els.histModal.classList.remove("hidden");
+  eq(r3.api.closeVisibleLibraryModal(), true, "#42 历史面板可见时 Esc 触发关闭");
+  eq(r3.closed.join(","), "hist", "#42 Esc 关闭的是当前可见的二级面板");
+  r3.els.favModal.classList.remove("hidden");
+  r3.api.closeVisibleLibraryModal();
+  ok(r3.closed.join(",") === "hist,fav", "#42 收藏面板同样受 Esc 关闭逻辑覆盖");
+
+  ok(appSource.includes("if (e.key === 'Escape' && closeVisibleLibraryModal())") &&
+    appSource.includes("e.stopImmediatePropagation();"), "#42 Esc 优先关闭二级弹层，不再连带触发播放器的 Esc");
+  const guardAt = appSource.indexOf("    // #42：只有点到四个二级弹层的遮罩留白才关闭");
+  const guardEnd = appSource.indexOf("    if (t && t.closest) {", guardAt);
+  const backdrop = appSource.slice(guardAt, guardEnd);
+  ok(guardAt > 0 && backdrop.includes("t.classList.contains('modal')") &&
+    backdrop.includes("t.id === 'histModal'") && backdrop.includes("t.id === 'favModal'") &&
+    backdrop.includes("t.id === 'followModal'") && backdrop.includes("t.id === 'downloadsModal'"),
+    "#42 点击遮罩留白只关闭四个目标二级弹层，内部控件不误关");
+  ok(appSource.includes("document.querySelectorAll('.library-view-btn')") &&
+    appSource.includes("setLibraryView(btn.getAttribute('data-library-target'), btn.getAttribute('data-library-view'));"),
+    "#42 切换按钮绑定到每个面板各自的持久化视图");
+  for (const name of targets) {
+    ok(appSource.includes("applyLibraryView('" + name + "')"), "#42 打开" + names[name] + "面板时先应用已保存的视图");
+  }
+}
+
 section("访问口令保护整站（issue #19）");
 
 {
@@ -2218,6 +2405,68 @@ section("OTA 运行文件清单");
   const mirrorSdk = path.resolve(path.join(fakeRoot, "server", "sdk-playback", "resolve_cli.py"));
   ok(candidates.includes(mirrorSdk), "#32 运行层缺少 SDK 时列出镜像内置解析器作为回退");
   ok(candidates[0] === path.join(fakeHere, "sdk-playback", "resolve_cli.py"), "#32 运行层有 SDK 时仍优先使用运行层副本");
+}
+
+section("旧镜像 OTA 引导层兼容（issue #40）");
+
+{
+  const httpSource = fs.readFileSync(path.join(HERE, "http.mjs"), "utf8");
+  ok(httpSource.includes('from "./update-limits.mjs"'), "http.mjs 从可热更新的 update-limits.mjs 读取 OTA 上限");
+  ok(!/^\s*import[^;\n]*from "\.\/updater\.mjs"/m.test(httpSource), "http.mjs 不再从镜像引导层 updater.mjs import 常量");
+  ok(listPayloadFiles(HERE + "/..").includes("server/update-limits.mjs"), "#40 OTA 补丁清单包含 server/update-limits.mjs");
+  eq(otaLimits.MAX_MANIFEST_BYTES, 2 * 1024 * 1024, "共享清单上限与既定值一致");
+  eq(otaLimits.MAX_ARCHIVE_BYTES, 64 * 1024 * 1024, "共享补丁包上限与既定值一致");
+  eq(otaLimits.MAX_UNPACKED_BYTES, 128 * 1024 * 1024, "共享解包上限与既定值一致");
+  eq(otaLimits.MAX_FILES, 1000, "共享文件数上限与既定值一致");
+
+  const tmp = await fsp.mkdtemp(path.join(os.tmpdir(), "hg-issue40-"));
+  let nodeModulesLink = null;
+  try {
+    const runtimeServer = path.join(tmp, "runtime", "server");
+    await fsp.mkdir(path.dirname(runtimeServer), { recursive: true });
+    await fsp.cp(HERE, runtimeServer, {
+      recursive: true,
+      filter: (src) => {
+        const rel = path.relative(HERE, src).split(path.sep).join("/");
+        return !(rel === "node_modules" || rel.startsWith("node_modules/") || rel === "sdk-playback" || rel.startsWith("sdk-playback/"));
+      },
+    });
+    nodeModulesLink = path.join(runtimeServer, "node_modules");
+    await fsp.symlink(path.join(HERE, "node_modules"), nodeModulesLink, process.platform === "win32" ? "junction" : "dir");
+    const legacyBootstrap = path.join(tmp, "legacy-bootstrap-updater.mjs");
+    await fsp.writeFile(legacyBootstrap,
+      "// 模拟 v0.19.1 及更早镜像内的 updater：有运行 API，但不导出 MAX_* 常量。\n" +
+      "const MAX_MANIFEST_BYTES = 2 * 1024 * 1024;\n" +
+      "const MAX_ARCHIVE_BYTES = 64 * 1024 * 1024;\n" +
+      "export const legacyUpdater = true;\n");
+    await fsp.writeFile(path.join(runtimeServer, "updater.mjs"),
+      "export * from " + JSON.stringify(pathToFileURL(legacyBootstrap).href) + ";\n");
+    const probe = "const http = await import(" + JSON.stringify(pathToFileURL(path.join(runtimeServer, "http.mjs")).href) + ");\n" +
+      "if (typeof http.createServer !== 'function') process.exit(3);\n" +
+      "console.log('legacy-http-import-ok');\n";
+    let out = "";
+    let err = null;
+    try {
+      out = execFileSync(process.execPath, ["--input-type=module", "-e", probe], {
+        encoding: "utf8", stdio: ["ignore", "pipe", "pipe"],
+      });
+    } catch (error) {
+      err = error;
+    }
+    ok(!err && out.trim() === "legacy-http-import-ok",
+      "旧镜像的 updater 转发缺少 MAX_* 导出时，新 http.mjs 仍可加载",
+      err ? String(err.stderr || err.message).slice(0, 500) : out.trim());
+  } finally {
+    // 先移除指向真实依赖的链接，再删临时目录：Windows 上递归删目录可能跟随 junction，
+    // 直接 rm(tmp) 会清空仓库的 server/node_modules。
+    if (nodeModulesLink) {
+      try {
+        if (process.platform === "win32") await fsp.rmdir(nodeModulesLink);
+        else await fsp.unlink(nodeModulesLink);
+      } catch {}
+    }
+    await fsp.rm(tmp, { recursive: true, force: true });
+  }
 }
 
 // ------------------------------------------------------------------- 汇总
