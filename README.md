@@ -34,7 +34,7 @@
 | 内置红果 | V5 签名取址（SM3 + x-helios / x-medusa / x-ss-stub）+ CENC 分块解密 + Range 转发；360P H.264、720P VVC、1080P HEVC 由服务端按需转成 H.264 HLS；系列剧季表切换 |
 | JS 源 | 单文件 spider，独立 worker 线程沙箱；网页内导入 / 自检 / 删除 / 自动更新；多源聚合搜索；播放失败自动换源；直连 / 代理线路一键切换 |
 | 发现 | 首页、分类分页、搜索、推荐（多榜单真实评分合并，可按男频 / 女频偏好重排）、猜你喜欢（协同过滤 + 相似题材 + 热门兜底）、无限滚动 |
-| 播放 | HLS 多码率切档、当前分辨率徽标、0.5×–2× 倍速、全屏、上一集 / 下一集、常显进度、单击暂停 / 双击全屏、失败诊断、替代源 |
+| 播放 | HLS 多码率切档、当前分辨率徽标、0.5×–2× 倍速、全屏、上一集 / 下一集、定时关闭（5–720 分钟或播完本剧）、换集工具栏静默、常显进度、单击暂停 / 双击全屏、失败诊断、替代源 |
 | 下载 | 详情页一键下载到 NAS（服务端后台执行，关页面不中断）；选集里每集带 ⬇ 角标可单集直下；完结剧下载全集，可合并为一个长视频；保存目录可自定义；任务列表看进度、取消、重试、删除、直接播放成品 |
 | 个人数据 | 账号登录、观看历史 / 续播、收藏、追剧提醒、倍速偏好，SQLite 跨设备同步 |
 | 界面 | 深色 / 浅色 / 跟随设备、响应式、手机端菜单抽屉、PWA、深链 |
@@ -97,7 +97,7 @@ curl -s http://localhost:8787/health
 正常返回：
 
 ```json
-{"service":"hongguo-web","ok":true,"version":"0.20.0","active":"hongguo","sources":5,"accounts":true,"tokenRequired":false,"update":{"available":false,"version":""}}
+{"service":"hongguo-web","ok":true,"version":"0.20.1","active":"hongguo","sources":5,"accounts":true,"tokenRequired":false,"update":{"available":false,"version":""}}
 ```
 
 也可以跑仓库自带的冒烟脚本（健康、源列表、首页、猜你喜欢、通道探针）：
@@ -296,7 +296,7 @@ GitHub 未认证 API 按出口 IP 限 60 次/小时；即使走不消耗 API 配
 | 关闭官方 SDK 取址 | `HONGGUO_SDK_PLAYBACK: "0"` |
 | 允许代理内网媒体 | `ALLOW_PRIVATE_MEDIA: "1"`（默认拒绝，防 SSRF） |
 | 改时区 | `TZ: "Asia/Shanghai"` |
-| 固定版本 | 镜像改成 `:0.20.0` |
+| 固定版本 | 镜像改成 `:0.20.1` |
 | 开启在线热更新 | 设置 → 系统设置；补丁源默认取镜像内 `UPDATE_REPO` 指向的 GitHub Releases |
 
 <details>
@@ -704,6 +704,7 @@ hongguo-web/
 
 最新发布见 [Releases](https://github.com/kid941005/hongguo-web/releases)。main 对应 `:edge`；正式版本打 v* 标签并同时推 `:版本号` 与 `:latest`。
 
+- **v0.20.1**：修复 #43、实现 #44。修复 `/api/home` 预序列化 gzip 多 member 拼接导致 Chromium `fetch` 只解出半截 JSON、首页显示「服务返回了非 JSON 响应（HTTP 200）」的问题，改为单个完整压缩体并新增单 member 回归断言。播放器新增定时关闭（5–720 分钟、默认 30 分钟、快捷档/自定义、播完本剧、倒计时与清理）；自动和手动换集均保持工具栏静默，点按画面或移动鼠标仍可唤出；HLS 清单出现 `ENDLIST` 时提前预热下一集。selftest 1185 assertions；真实 Chrome 端到端 31/31。
 - **v0.20.0**：性能、缓存与转码路径升级（P0–P6 + CDN/持久缓存）。首页预序列化、gzip/Brotli 协商、弱 ETag/304、category/search 单飞与 TTL、provider 跨 realm 缓存治理与按路由指标；可选 `WEB_CONCURRENCY` 共享端口边缘集群，只读副本本地直出目录接口，backend 独占写与媒体，按真实客户端 IP 限流，故障自动重建与优雅退出；目录公共读支持有界分片磁盘缓存、启动按预算淘汰并清理陈旧分片；匿名无口令部署的公共目录下发 CDN 白名单缓存头；HLS 分片不可变、ETag/304/Range/HEAD、首片慢转码 BUSY 重试与无效请求不续命。selftest 1097 assertions。
 - **v0.19.5**：修复 #40、#41、#42。旧镜像的 OTA 引导层仅转发 `updater.mjs` 的导出，下载清单 / 归档体积上限改为独立的 `server/update-limits.mjs` 导出，避免升级后 `http.mjs` 启动时报缺少 `MAX_ARCHIVE_BYTES`；下载上限按本次所选分集数计算并默认支持 2000 集，单集下载不再被整部剧的集数拦截，追加后同样检查累计上限；观看历史、收藏、追剧、下载任务四个面板新增滚动时置顶的工具条与「列表 / 封面墙」切换（每个面板独立记忆），可用 `Esc` 或点击面板外遮罩关闭。selftest 813 assertions。
 - **v0.19.4**：优化推荐并新增男频/女频偏好（#39）。推荐页可在「全部 / 男频 / 女频」间切换，默认全部，选择保存在 localStorage 并同步影响「猜你喜欢」；`/api/recommend` 与 `/api/for-you` 支持可选 `audience=all|male|female`，各受众缓存隔离。「全部」在四个榜单间轮流取剧，同系列先推一部、其余季靠后；男频/女频按片名、简介与题材标签本地估算，优先同侧、保留待确认并排除确定属于另一侧的条目，界面标注「本地估算，仅供参考」。上游没有可靠的男女频字段，不改变首页、分类与搜索。selftest 764 assertions。

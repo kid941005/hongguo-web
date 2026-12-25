@@ -263,6 +263,24 @@ html.player-open,html.player-open body{overflow:hidden;overscroll-behavior:none}
 .p-rateopt{height:34px;border:1px solid transparent;border-radius:8px;background:transparent;color:#e9edf6;font-size:12.5px;cursor:pointer;font-variant-numeric:tabular-nums}
 .p-rateopt:hover{background:rgba(255,255,255,.1)}
 .p-rateopt.active{color:#ffd3de;border-color:rgba(255,77,109,.5);background:rgba(255,77,109,.16);font-weight:700}
+/* ---- 定时关闭 ---- */
+.sleepwrap{position:relative;display:inline-flex}
+#btnSleep{min-width:52px;font-variant-numeric:tabular-nums}
+#btnSleep.on{color:#ffd3de;border-color:rgba(255,77,109,.55);background:rgba(255,77,109,.17)}
+.p-menu.sleep-menu{width:214px;left:auto;right:0}
+.sleep-modes{display:grid;grid-template-columns:1fr 1fr;gap:4px}
+.sleep-mode{display:inline-flex;align-items:center;justify-content:center}
+.sleep-section-title{margin:8px 2px 4px;font-size:11px;color:rgba(255,255,255,.5);letter-spacing:.3px}
+.sleep-presets{display:grid;grid-template-columns:1fr 1fr;gap:4px}
+.sleep-presets .sleep-opt{display:inline-flex;align-items:center;justify-content:center;gap:4px}
+.sleep-def{font-size:9px;line-height:1;padding:2px 4px;border-radius:4px;background:rgba(255,255,255,.14);color:rgba(255,255,255,.72);font-weight:400}
+.sleep-custom{display:flex;align-items:center;gap:6px;margin-top:8px}
+.sleep-input{width:64px;height:32px;padding:0 7px;border:1px solid rgba(255,255,255,.18);border-radius:8px;background:rgba(255,255,255,.08);color:#fff;font-size:12.5px;font-variant-numeric:tabular-nums;outline:none}
+.sleep-input:focus{border-color:rgba(255,255,255,.45)}
+.sleep-unit{font-size:11.5px;color:rgba(255,255,255,.65);flex:0 0 auto}
+.p-sleep-start{flex:1 1 auto;height:32px;border:1px solid rgba(255,77,109,.55);border-radius:8px;background:rgba(255,77,109,.2);color:#fff;font-size:12.5px;cursor:pointer}
+.p-sleep-start:hover{background:rgba(255,77,109,.32)}
+.sleep-hint{margin-top:8px;font-size:11px;line-height:1.5;color:rgba(255,255,255,.55)}
 .player-inner.ui-idle .p-ui{opacity:0;pointer-events:none}
 .player-inner.ui-idle .p-top,.player-inner.ui-idle .p-bottom{pointer-events:none}
 .player-inner.ui-idle{cursor:none}

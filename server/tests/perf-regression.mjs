@@ -1,6 +1,6 @@
 // P0–P4 性能改造的离线回归测试（由 server/selftest.mjs 调用，不联网）。
 // 覆盖：路由延迟/CPU/cache 指标；VM 跨 realm Map 清理与容量/TTL；gzip/br/ETag/304；
-// category/search 单飞与短缓存；home 预序列化文本（gzip 多成员与 identity 字节一致）。
+// category/search 单飞与短缓存；home 预序列化文本（gzip 单个完整 member 与 identity 字节一致）。
 import http from "node:http";
 import zlib from "node:zlib";
 import crypto from "node:crypto";
@@ -512,6 +512,8 @@ export async function runPerfRegression({ ok, eq }) {
     const gzPlain = zlib.gunzipSync(gz.body);
     eq(gzPlain.toString("utf8"), identityText, "P2 gzip：解压后文本与 identity 完全一致");
     eq(sha256(gzPlain), identitySha, "P2 gzip：解压后 sha256 与原文一致");
+    // issue #43：Chromium fetch 只解压第一个 gzip member；整块 gzipSync 的字节必须与完整明文单成员一致。
+    eq(Buffer.compare(gz.body, zlib.gzipSync(gzPlain)), 0, "issue #43：home gzip 是单个完整 member，不是前缀+后缀多成员拼接");
 
     const br = await rawRequest(perf.base + "/api/home?source=perf", { headers: Object.assign({}, AUTH, { "accept-encoding": "br" }) });
     eq(br.headers["content-encoding"], "br", "P2 br：协商为 brotli");

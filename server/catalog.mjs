@@ -403,7 +403,7 @@ export function createCatalog({ provider, sources, cacheDir = "", cacheOptions =
   }
 
   // P4：缓存里同时保存打包好的 JSON 与两份只差 stale/age 的预序列化前缀。
-  // 文本等于 JSON.stringify({ ...payload, stale, age })，供 sendJson 直接输出/做 gzip 多成员拼接。
+  // 文本等于 JSON.stringify({ ...payload, stale, age })，供 sendJson 直接输出，或合并后输出单个完整压缩体。
   function makeHomeRecord(payload) {
     const payloadJson = JSON.stringify(payload);
     const cleanShape = payload && typeof payload === "object" &&

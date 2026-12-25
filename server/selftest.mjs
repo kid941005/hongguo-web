@@ -2256,7 +2256,7 @@ section("自动连播控制层保持静默（issue #38）");
     "控制层函数段包含自动续播静默与用户唤醒入口");
 
   // 用最小 DOM/定时器桩直接跑 app.js 里的控制层函数：ui-idle = 控制层已淡出，ui-sticky = 需要保持显示。
-  const buildUi = () => {
+  const buildUi = (playerOpen = true) => {
     const classes = new Set();
     const box = {
       classList: {
@@ -2268,11 +2268,13 @@ section("自动连播控制层保持静默（issue #38）");
     const timers = new Map();
     let timerId = 0;
     const video = { paused: false };
+    // 本地定制按「播放器是否已打开」决定静默；真实页面里对应 #player 是否带 hidden。
+    const player = { classList: { contains: (name) => name === "hidden" ? !playerOpen : false } };
     const factory = new Function("document", "$", "setTimeout", "clearTimeout", uiSlice +
       "\n return { showPlayerUi, wakePlayerUi, releasePlayerUi, resetPlayerUi, quietPlayerUiForAutoNext };");
     const ui = factory(
       { querySelector: (sel) => sel === ".player-inner" ? box : null },
-      (id) => id === "video" ? video : null,
+      (id) => id === "video" ? video : (id === "player" ? player : null),
       (fn, ms) => { const id = ++timerId; timers.set(id, { fn, ms }); return id; },
       (id) => { timers.delete(id); }
     );
@@ -2312,15 +2314,20 @@ section("自动连播控制层保持静默（issue #38）");
   auto.ui.resetPlayerUi();
   ok(!auto.box.classList.contains("ui-idle") && !auto.box.classList.contains("ui-sticky"), "resetPlayerUi 清空显示状态");
 
-  const visible = buildUi();
-  eq(visible.ui.quietPlayerUiForAutoNext(true), false, "切换前控制层还亮着时保持原显示行为");
-  const manual = buildUi();
+  // 本地定制：只要换集前播放器已经打开（自动或手动），新一集都保持静默；
+  // 首次从详情页打开（播放器仍隐藏）才照常显示控制层。
+  const visible = buildUi(true);
+  eq(visible.ui.quietPlayerUiForAutoNext(true), true, "播放器已打开时即使工具栏亮着，自动换集也进入静默");
+  ok(visible.box.classList.contains("ui-idle"), "进入静默时立即收起正在显示的工具栏");
+  const manual = buildUi(true);
   manual.box.classList.add("ui-idle");
-  eq(manual.ui.quietPlayerUiForAutoNext(true), true, "仅自动续播可进入静默");
-  eq(manual.ui.quietPlayerUiForAutoNext(false), false, "手动换集不进入静默");
+  eq(manual.ui.quietPlayerUiForAutoNext(true), true, "自动换集（播放器已打开）进入静默");
+  eq(manual.ui.quietPlayerUiForAutoNext(false), true, "手动换集（播放器已打开）也进入静默");
   manual.ui.showPlayerUi();
-  ok(!manual.box.classList.contains("ui-idle"), "手动换集清掉静默并显示控制层");
-  const closed = buildUi();
+  ok(manual.box.classList.contains("ui-idle"), "手动换集期间控制层保持收起");
+  const firstOpen = buildUi(false);
+  eq(firstOpen.ui.quietPlayerUiForAutoNext(true), false, "首次从详情页打开播放器时不进入静默，照常显示控制层");
+  const closed = buildUi(true);
   closed.box.classList.add("ui-idle");
   eq(closed.ui.quietPlayerUiForAutoNext(true), true, "关闭播放器前处于静默");
   closed.ui.resetPlayerUi();
@@ -2332,15 +2339,17 @@ section("自动连播控制层保持静默（issue #38）");
   const chromeTo = appSource.indexOf("  function seekToRatio(", chromeFrom);
   ok(chromeFrom > 0 && chromeTo > chromeFrom, "app.js 能找到 resetPlayerChrome");
   const chromeSlice = appSource.slice(chromeFrom, chromeTo);
+  let sleepMenuClosedByReset = 0;
   const makeResetChrome = (env, quiet) => new Function(
     "fsBox", "fsQuietAutoNext", "showPlayerUi", "hidePlayerLoading", "closeRateMenu", "closeQualityMenu",
-    "closeEpisodePanel", "syncVolumeUi", "syncPlayerTimeline", chromeSlice + "\n return resetPlayerChrome;")(
-      () => env.box, quiet, env.ui.showPlayerUi, () => {}, () => {}, () => {}, () => {}, () => {}, () => {});
+    "closeEpisodePanel", "syncVolumeUi", "syncPlayerTimeline", "closeSleepMenu", chromeSlice + "\n return resetPlayerChrome;")(
+      () => env.box, quiet, env.ui.showPlayerUi, () => {}, () => {}, () => {}, () => {}, () => {}, () => {}, () => { sleepMenuClosedByReset += 1; });
   const quietChrome = buildUi();
   quietChrome.ui.showPlayerUi();
   runOnlyTimer(quietChrome);
   quietChrome.ui.quietPlayerUiForAutoNext(true);
   makeResetChrome(quietChrome, true)();
+  eq(sleepMenuClosedByReset, 1, "换集 resetPlayerChrome 会收起定时关闭菜单");
   ok(quietChrome.box.classList.contains("ui-idle"), "自动续播 resetPlayerChrome 不得清掉 ui-idle 重新亮出控制层");
   eq(quietChrome.timers.size, 0, "自动续播 resetPlayerChrome 后仍保持静默，不排淡出定时器");
   const loudChrome = buildUi();
@@ -2373,6 +2382,210 @@ section("自动连播控制层保持静默（issue #38）");
   ok(appSource.includes("var autoEndPending = naturalEndWillAutoNext(v);") &&
     appSource.includes("if (v.paused && !autoEndPending) showPlayerUi(true);"),
     "pause 监听按自然片尾自动连播判定决定是否显示控制层");
+}
+
+
+section("定时关闭与 HLS 完成预取（issue #44）");
+
+{
+  const appSource = fs.readFileSync(path.join(HERE, "..", "web", "app.js"), "utf8");
+
+  // 定时关闭：直接执行 app.js 中的真实函数段，用最小 DOM/时钟桩验证边界、倒计时与清理。
+  const sleepFrom = appSource.indexOf("  // ---- 定时关闭（睡眠定时器）----");
+  const sleepTo = appSource.indexOf("  function renderEpisodePanel() {", sleepFrom);
+  ok(sleepFrom > 0 && sleepTo > sleepFrom, "app.js 能找到定时关闭函数段");
+  const sleepSlice = appSource.slice(sleepFrom, sleepTo);
+  const buildSleep = () => {
+    const mk = (hidden) => {
+      const cls = new Set(hidden ? ["hidden"] : []);
+      return {
+        textContent: "", value: "30",
+        classList: {
+          add(...names) { names.forEach((n) => cls.add(n)); },
+          remove(...names) { names.forEach((n) => cls.delete(n)); },
+          contains(n) { return cls.has(n); },
+          toggle(n, force) {
+            if (force === undefined) { if (cls.has(n)) { cls.delete(n); return false; } cls.add(n); return true; }
+            if (force) cls.add(n); else cls.delete(n);
+            return !!force;
+          },
+        },
+      };
+    };
+    const els = { player: mk(false), sleepMenu: mk(true), btnSleep: mk(false), sleepHint: mk(false), sleepCustom: mk(false) };
+    let now = 1700000000000;
+    let nextId = 1;
+    const timers = new Map();
+    const calls = { toast: [], closed: 0, released: 0, woken: 0, rate: 0, quality: 0, panel: 0 };
+    const state = { sleepDeadline: 0, sleepTimer: null, sleepMinutes: 0, sleepMode: "off" };
+    const factory = new Function("state", "$", "setInterval", "clearInterval", "fmtDur", "toast", "closePlayer",
+      "releasePlayerUi", "wakePlayerUi", "closeRateMenu", "closeQualityMenu", "closeEpisodePanel", "Date",
+      sleepSlice + "\n return { sleepRemainingSec, sleepLabel, sleepHintText, updateSleepUi, clearSleepTimer, tickSleep, startSleep, startSleepSeries, cancelSleep, closeSleepMenu, toggleSleepMenu };");
+    const api = factory(
+      state, (id) => els[id] || null,
+      (fn, ms) => { const id = nextId++; timers.set(id, { fn, ms }); return id; },
+      (id) => { timers.delete(id); },
+      (sec) => { const m = Math.floor(sec / 60); const s = sec % 60; return m + ":" + String(s).padStart(2, "0"); },
+      (msg) => calls.toast.push(msg),
+      () => { calls.closed += 1; }, () => { calls.released += 1; }, () => { calls.woken += 1; },
+      () => { calls.rate += 1; }, () => { calls.quality += 1; }, () => { calls.panel += 1; },
+      { now: () => now }
+    );
+    return { api, state, els, timers, calls, advance(ms) { now += ms; }, now() { return now; } };
+  };
+
+  const a = buildSleep();
+  a.els.sleepMenu.classList.remove("hidden");
+  eq(a.api.startSleep(4), false, "定时关闭拒绝少于 5 分钟");
+  ok(a.calls.toast.includes("定时关闭最短 5 分钟"), "少于 5 分钟提示最短 5 分钟");
+  eq(a.state.sleepMode, "off", "非法短时间不启动定时");
+  eq(a.timers.size, 0, "非法短时间不创建倒计时");
+  ok(!a.els.sleepMenu.classList.contains("hidden"), "非法输入保留菜单供用户修改");
+  eq(a.api.startSleep(721), false, "定时关闭拒绝超过 720 分钟");
+  ok(a.calls.toast.includes("定时关闭最长 12 小时"), "超过 720 分钟提示最长 12 小时");
+  eq(a.api.startSleep(NaN), false, "定时关闭拒绝非数字输入");
+  eq(a.api.startSleep(30), true, "默认 30 分钟可启动");
+  eq(a.state.sleepMode, "time", "启动后进入倒计时模式");
+  eq(a.state.sleepMinutes, 30, "记录 30 分钟");
+  eq(a.state.sleepDeadline, a.now() + 30 * 60000, "截止时间为当前时间 + 30 分钟");
+  eq(a.timers.size, 1, "启动后恰好一个每秒计时器");
+  eq(a.timers.values().next().value.ms, 1000, "倒计时每秒 tick 一次");
+  eq(a.els.btnSleep.textContent, "30:00", "工具栏按钮显示剩余 30:00");
+  ok(a.els.btnSleep.classList.contains("on"), "倒计时中按钮高亮");
+  ok(a.els.sleepMenu.classList.contains("hidden"), "启动后收起菜单");
+  eq(a.calls.released, 1, "收起菜单后释放控制层");
+  ok(a.els.sleepHint.textContent.includes("30:00"), "提示行显示剩余时间");
+  eq(a.calls.toast[a.calls.toast.length - 1], "将在 30 分钟后关闭播放器", "启动提示 30 分钟");
+  a.advance(61000);
+  a.timers.values().next().value.fn();
+  eq(a.els.btnSleep.textContent, "28:59", "61 秒后剩余 28:59（按绝对截止时间）");
+  eq(a.calls.closed, 0, "倒计时未到不关闭播放器");
+  a.advance(30 * 60000 - 61000);
+  a.timers.values().next().value.fn();
+  eq(a.calls.closed, 1, "倒计时到期关闭播放器");
+  eq(a.state.sleepMode, "off", "到期后模式复位 off");
+  eq(a.state.sleepDeadline, 0, "到期后清空截止时间");
+  eq(a.state.sleepMinutes, 0, "到期后清空分钟数");
+  eq(a.state.sleepTimer, null, "到期后清空计时器句柄");
+  eq(a.timers.size, 0, "到期后 interval 已清除");
+  eq(a.els.btnSleep.textContent, "定时", "到期后按钮恢复「定时」");
+  ok(!a.els.btnSleep.classList.contains("on"), "到期后按钮取消高亮");
+  eq(a.calls.toast[a.calls.toast.length - 1], "定时关闭：已退出播放", "到期提示已退出播放");
+
+  const b = buildSleep();
+  eq(b.api.startSleep(5), true, "5 分钟快捷档可启动");
+  const firstTimer = b.timers.keys().next().value;
+  b.advance(1000);
+  eq(b.api.startSleep(10), true, "重新设置 10 分钟");
+  eq(b.timers.size, 1, "重新设定不会留下两个计时器");
+  ok(!b.timers.has(firstTimer), "重新设定先清除旧计时器");
+  eq(b.state.sleepDeadline, b.now() + 10 * 60000, "重新设定按新的截止时间计算");
+  b.api.cancelSleep(false);
+  eq(b.state.sleepMode, "off", "取消后模式复位");
+  eq(b.timers.size, 0, "取消后计时器清除");
+  eq(b.calls.closed, 0, "手动取消不会关闭播放器");
+  eq(b.calls.toast[b.calls.toast.length - 1], "已取消定时关闭", "取消给出提示");
+  const toastCount = b.calls.toast.length;
+  b.api.cancelSleep(false);
+  eq(b.calls.toast.length, toastCount, "本来未开启时取消不重复提示");
+
+  const c = buildSleep();
+  c.api.startSleepSeries();
+  eq(c.state.sleepMode, "series", "播完本剧进入 series 模式");
+  eq(c.state.sleepDeadline, 0, "series 模式不使用截止时间");
+  eq(c.timers.size, 0, "series 模式不创建倒计时");
+  eq(c.els.btnSleep.textContent, "定时 本剧", "按钮显示「定时 本剧」");
+  ok(c.els.btnSleep.classList.contains("on"), "series 模式按钮高亮");
+  eq(c.els.sleepHint.textContent, "当前：播完本剧后关闭播放器", "series 模式提示文案");
+  eq(c.calls.toast[c.calls.toast.length - 1], "已设置：播完本剧后关闭播放器", "series 启动提示");
+  eq(c.calls.closed, 0, "设置播完本剧不会立刻关闭播放器");
+  c.api.tickSleep();
+  eq(c.state.sleepMode, "series", "倒计时 tick 不干扰 series 模式");
+  c.api.toggleSleepMenu();
+  ok(!c.els.sleepMenu.classList.contains("hidden"), "定时按钮可打开菜单");
+  eq(c.els.sleepCustom.value, "30", "未开启时自定义框默认 30 分钟");
+  eq(c.calls.rate, 1, "打开定时菜单会收起倍速菜单");
+  eq(c.calls.quality, 1, "打开定时菜单会收起清晰度菜单");
+  eq(c.calls.panel, 1, "打开定时菜单会收起选集面板");
+  ok(c.calls.woken > 0, "打开定时菜单会唤出控制层");
+  c.api.closeSleepMenu();
+  c.api.startSleep(45);
+  c.api.toggleSleepMenu();
+  eq(c.els.sleepCustom.value, "45", "倒计时中重新打开菜单回填已设分钟数");
+  ok(c.els.sleepHint.textContent.includes("45:00"), "重新打开菜单显示剩余时间");
+  c.api.toggleSleepMenu();
+  ok(c.els.sleepMenu.classList.contains("hidden"), "再次点定时按钮收起菜单");
+  eq(c.state.sleepMode, "time", "收起菜单不影响正在运行的定时");
+
+  // 末集结束：定时关闭分支调用 finishEpisode 后关闭播放器；未设置定时则只停在末集。
+  const schedFrom = appSource.indexOf("  function scheduleAutoNext() {");
+  const schedTo = appSource.indexOf("  // ---- 播放失败三级阶梯", schedFrom);
+  ok(schedFrom > 0 && schedTo > schedFrom, "app.js 能找到 scheduleAutoNext");
+  const schedSlice = appSource.slice(schedFrom, schedTo);
+  const makeSched = (sleepMode, hasNext, allowed = true) => {
+    const st = { epSwitching: false, autoNextLatch: false, sleepMode, line: 0, epIdx: 0 };
+    const calls = { finished: 0, closed: 0, toast: [], next: [], timers: [] };
+    const player = { classList: { contains: () => false } };
+    const fn = new Function("state", "$", "autoNextAllowed", "canAutoNext", "finishEpisode", "closePlayer", "toast", "nextEpisode", "setTimeout",
+      schedSlice + "\n return scheduleAutoNext;")(
+      st, (id) => id === "player" ? player : {}, () => allowed, () => hasNext,
+      () => { calls.finished += 1; }, () => { calls.closed += 1; }, (m) => calls.toast.push(m),
+      (opts) => calls.next.push(opts), (f, ms) => { calls.timers.push({ f, ms }); return calls.timers.length; });
+    return { st, calls, fn };
+  };
+  const lastSeries = makeSched("series", false);
+  lastSeries.fn();
+  eq(lastSeries.calls.finished, 1, "末集 + 播完本剧：先 finishEpisode 落盘暂停");
+  eq(lastSeries.calls.closed, 1, "末集 + 播完本剧：随后关闭播放器");
+  eq(lastSeries.calls.toast[lastSeries.calls.toast.length - 1], "定时关闭：已播完本剧", "末集关闭给出已播完本剧提示");
+  eq(lastSeries.calls.timers.length, 0, "末集不再安排下一集");
+  const lastOff = makeSched("off", false);
+  lastOff.fn();
+  eq(lastOff.calls.finished, 1, "未设定时：末集照常 finishEpisode");
+  eq(lastOff.calls.closed, 0, "未设定时：末集不关闭播放器");
+  const midSeries = makeSched("series", true);
+  midSeries.fn();
+  eq(midSeries.calls.closed, 0, "播完本剧：非末集不提前关闭播放器");
+  eq(midSeries.calls.timers.length, 1, "播完本剧：非末集安排自动续播");
+  eq(midSeries.calls.timers[0].ms, 300, "自动续播沿用 300ms 延迟");
+  midSeries.calls.timers[0].f();
+  eq(midSeries.calls.next.length, 1, "300ms 后切到下一集");
+  eq(midSeries.calls.next[0].auto, true, "非末集以自动方式续播");
+  ok(appSource.includes("if (state.sleepMode === 'series' && !canAutoNext()) {"), "ended 监听同样处理末集 + 播完本剧");
+
+  // HLS：只有 live → VOD（ENDLIST）那一刻触发一次 prefetchNext，重复的 VOD 更新不重复预取。
+  const liveFrom = appSource.indexOf("      function syncLive(d) {");
+  const liveTo = appSource.indexOf("      hls.on(window.Hls.Events.LEVEL_LOADED", liveFrom);
+  ok(liveFrom > 0 && liveTo > liveFrom, "app.js 能找到 attachHls 的 syncLive");
+  const liveSlice = appSource.slice(liveFrom, liveTo);
+  const makeLive = (initial) => {
+    const st = { hlsLive: initial };
+    let count = 0;
+    let seen = null;
+    const video = {};
+    const fn = new Function("state", "$", "prefetchNext", liveSlice + "\n return syncLive;")(
+      st, (id) => id === "video" ? video : null, (v) => { count += 1; seen = v; });
+    return { st, fn, count: () => count, seen: () => seen, video };
+  };
+  const l = makeLive(true);
+  l.fn(null); l.fn({});
+  eq(l.count(), 0, "无 details 的事件不触发预取");
+  eq(l.st.hlsLive, true, "无 details 的事件不改变直播状态");
+  l.fn({ details: { live: true } });
+  eq(l.count(), 0, "直播中（无 ENDLIST）不提前预取下一集");
+  l.fn({ details: { live: false } });
+  eq(l.st.hlsLive, false, "ENDLIST 后 hlsLive 置 false");
+  eq(l.count(), 1, "直播转 VOD 时调用 prefetchNext 一次");
+  ok(l.seen() === l.video, "prefetchNext 收到当前 video 元素");
+  l.fn({ details: { live: false } });
+  l.fn({ details: { live: false } });
+  eq(l.count(), 1, "后续 LEVEL_UPDATED 仍为 VOD 不重复预取");
+  const l2 = makeLive(true);
+  l2.fn({ details: { live: false } });
+  eq(l2.count(), 1, "首份清单已带 ENDLIST 时也触发一次预取");
+  const l3 = makeLive(false);
+  l3.fn({ details: { live: false } });
+  eq(l3.count(), 0, "本来就是 VOD 状态时不重复触发");
 }
 
 section("OTA 运行文件清单");

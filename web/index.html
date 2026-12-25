@@ -392,6 +392,33 @@
                 <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M4 6h2v2H4zM8 6h12v2H8zM4 11h2v2H4zM8 11h12v2H8zM4 16h2v2H4zM8 16h12v2H8z" fill="currentColor"/></svg><span>选集</span>
               </button>
               <button id="btnAutoNext" class="p-pill" type="button" aria-pressed="true" title="自动连播：开启时一集播完自动接下一集，关闭后播完停在当前集（会记住你的选择）">连播 开</button>
+              <div class="sleepwrap">
+                <button id="btnSleep" class="p-pill" type="button" title="定时关闭（默认 30 分钟，最短 5 分钟）">定时</button>
+                <div id="sleepMenu" class="p-menu sleep-menu hidden" role="dialog" aria-label="定时关闭">
+                  <div class="p-menu-title">定时关闭</div>
+                  <div class="sleep-modes">
+                    <button id="btnSleepOff" class="p-rateopt sleep-mode" type="button">不开启</button>
+                    <button id="btnSleepSeries" class="p-rateopt sleep-mode" type="button">播完本剧</button>
+                  </div>
+                  <div class="sleep-section-title">倒计时时间</div>
+                  <div class="sleep-presets">
+                    <button type="button" class="p-rateopt sleep-opt" data-min="5">5 分钟</button>
+                    <button type="button" class="p-rateopt sleep-opt" data-min="10">10 分钟</button>
+                    <button type="button" class="p-rateopt sleep-opt" data-min="15">15 分钟</button>
+                    <button type="button" class="p-rateopt sleep-opt" data-min="30">30 分钟<span class="sleep-def">默认</span></button>
+                    <button type="button" class="p-rateopt sleep-opt" data-min="45">45 分钟</button>
+                    <button type="button" class="p-rateopt sleep-opt" data-min="60">60 分钟</button>
+                    <button type="button" class="p-rateopt sleep-opt" data-min="90">90 分钟</button>
+                    <button type="button" class="p-rateopt sleep-opt" data-min="120">120 分钟</button>
+                  </div>
+                  <div class="sleep-custom">
+                    <input id="sleepCustom" class="sleep-input" type="number" min="5" max="720" step="5" value="30" inputmode="numeric" aria-label="自定义关闭分钟数" />
+                    <span class="sleep-unit">分钟</span>
+                    <button id="btnSleepStart" class="p-sleep-start" type="button">开始</button>
+                  </div>
+                  <div id="sleepHint" class="sleep-hint">当前：不开启 · 默认 30 分钟，最短 5 分钟</div>
+                </div>
+              </div>
               <button id="btnPrev" class="p-pill" type="button" title="上一集（快捷键 B）">
                 <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M19 5l-9 7 9 7V5zM5 5h2v14H5z" fill="currentColor"/></svg><span>上一集</span>
               </button>

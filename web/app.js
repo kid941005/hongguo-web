@@ -20,6 +20,8 @@
     loadingMore: false, autoNextLatch: false, aggregate: false, aggGroups: [],
     // 自动连播：开关（本地持久化）、假结束恢复一次性标志、最后稳定播放位置
     autoNext: true, falseEndRecovered: false, lastPos: 0,
+    // 定时关闭：截止时间戳（ms）、倒计时句柄、当前设置的分钟数、模式（off/time/series）
+    sleepDeadline: 0, sleepTimer: null, sleepMinutes: 0, sleepMode: 'off',
     // 播放线路：directMode=直连优先（第三方源直连源站，失败自动回退代理）；directFallback=当前直连的代理兜底信息
     directMode: true, directFallback: null,
     fallback: null, fallbackLoading: false,
@@ -2577,7 +2579,7 @@
     var d = state.detail; if (!d) return;
     var line = d.lines[lineIdx]; if (!line) return;
     var ep = line.episodes[epIdx]; if (!ep) return;
-    // issue #38：自动续播时沿用切换前的「工具栏已淡出」状态；手动换集永远照常唤出。
+    // 本地调整：quietPlayerUiForAutoNext 已放宽为「只要播放器原本已打开，换集就静默」（自动/手动都算）
     quietPlayerUiForAutoNext(autoNext);
     // 新的一集/重试开始：上一集还在途的预取与预热不再属于当前播放目标。
     stopPrefetch();
@@ -3068,6 +3070,7 @@
     var m = $('qualityMenu'); if (!m) return;
     var willShow = m.classList.contains('hidden');
     if (willShow) {
+      closeSleepMenu();
       if (m.parentElement !== document.body) document.body.appendChild(m);
       m.classList.remove('hidden');
       buildQualityMenu();
@@ -3152,10 +3155,15 @@
   // 以前只在全屏生效，普通窗口里控制条常驻反而压缩画面；现在全尺寸统一。
   var fsIdleTimer = null;
   var fsQuietAutoNext = false;
-  // issue #38：自动续播前控制层已经淡出，就让新一集也保持静默；用户触摸、鼠标或按键才重新唤出。
+  // 本地调整（原 issue #38：自动续播且控制层已淡出才静默）：只要是从已打开的播放器切到新一集
+  // （自动连播或手动换集），新一集开播就保持静默；首次从详情页打开播放器（播放器仍是隐藏的）照常显示。
   function quietPlayerUiForAutoNext(auto) {
-    var box = fsBox();
-    fsQuietAutoNext = !!(auto && box && box.classList.contains('ui-idle'));
+    fsQuietAutoNext = !!($('player') && !$('player').classList.contains('hidden'));
+    if (fsQuietAutoNext) {
+      // 上游只沿用「已淡出」的状态；本地要求新一集始终静默，所以即使切换前工具栏正显示也立刻收起。
+      var box = fsBox();
+      if (box) { box.classList.add('ui-idle'); box.classList.remove('ui-sticky'); }
+    }
     return fsQuietAutoNext;
   }
   function fsBox() { return document.querySelector('.player-inner'); }
@@ -3486,7 +3494,17 @@
         updateQualityBtn();
       });
       // 清单里出现 EXT-X-ENDLIST 后 hls.js 会把 details.live 置 false：那一刻起 duration 才是真实总长。
-      function syncLive(d) { if (d && d.details) state.hlsLive = d.details.live !== false; }
+      function syncLive(d) {
+        if (!d || !d.details) return;
+        var wasLive = state.hlsLive;
+        state.hlsLive = d.details.live !== false;
+        // 本地增强：当前集转码一完成（清单出现 ENDLIST）就提前预热下一集的转码，
+        // 不再等到片尾前 20 秒；否则切到下一集后总时长/进度条要等转码完成才出现。
+        if (wasLive && !state.hlsLive) {
+          var pv = $('video');
+          if (pv) prefetchNext(pv);
+        }
+      }
       hls.on(window.Hls.Events.LEVEL_LOADED, function (_e, data) { syncLive(data); });
       hls.on(window.Hls.Events.LEVEL_UPDATED, function (_e, data) { syncLive(data); });
       hls.on(window.Hls.Events.LEVEL_SWITCHED, function () {
@@ -3799,6 +3817,8 @@
   // 末集播完 / 开关关闭 / 后台：只暂停 + 落盘，绝不跨季（季切换是手动功能，这里不引入任何季级跳转）。
   function finishEpisode(v) {
     state.autoNextLatch = true;
+    // 停在末集/关闭连播时要把控制层放出来（暂停态本来就是常显），不能被静默换集标志压住。
+    fsQuietAutoNext = false;
     try { v.pause(); } catch (e) {} // 无条件暂停：起播 promise 尚未 resolve 时 v.paused 可能还是 true，按状态判断会漏停
     var dur = Math.floor(v.duration || 0);
     if (state.histKey && dur > 0) histUpdate(dur, dur, true);
@@ -3823,7 +3843,12 @@
     var v = $('video');
     if (!v) return;
     if (!autoNextAllowed()) return;           // 开关关闭 / 后台 / 弹层打开：不切集
-    if (!canAutoNext()) { finishEpisode(v); return; } // 末集：只暂停 + 落盘
+    if (!canAutoNext()) {
+      // 末集：本来只暂停 + 落盘；如果设置了「播完本剧」，播完这一集就关闭播放器
+      finishEpisode(v);
+      if (state.sleepMode === 'series') { closePlayer(); toast('定时关闭：已播完本剧'); }
+      return;
+    }
     var key = String(state.line) + ':' + String(state.epIdx);
     state.autoNextLatch = true;
     setTimeout(function () {
@@ -4042,12 +4067,14 @@
     else v.pause();
   }
   function resetPlayerChrome() {
-    closeRateMenu(); closeQualityMenu(); closeEpisodePanel();
+    closeRateMenu(); closeQualityMenu(); closeEpisodePanel(); closeSleepMenu();
     var box = fsBox();
     if (box) {
       box.classList.remove('is-playing');
       // issue #38：自动续播的静默模式不能被 resetPlayerChrome 清掉 ui-idle，否则工具栏刚藏好又亮。
+      // 本地调整：如果静默开始时工具栏并没有淡出（切换前正显示），这里也要把它收起。
       if (!fsQuietAutoNext) box.classList.remove('ui-idle', 'ui-sticky');
+      else { box.classList.add('ui-idle'); box.classList.remove('ui-sticky'); }
     }
     hidePlayerLoading();
     syncVolumeUi(); syncPlayerTimeline(); showPlayerUi();
@@ -4099,9 +4126,113 @@
     var m = $('rateMenu'); if (!m) return;
     var show = m.classList.contains('hidden');
     closeQualityMenu();
+    closeSleepMenu();
     if (show) { syncRateMenu(); m.classList.remove('hidden'); wakePlayerUi(true); }
     else closeRateMenu();
   }
+  // ---- 定时关闭（睡眠定时器）----
+  // 模式：off=不开启 / time=倒计时（最短 5 分钟、默认 30 分钟）/ series=播完本剧后关闭。
+  // 倒计时按绝对截止时间计算，标签页在后台被节流时倒计时也不会走偏。
+  var SLEEP_MIN_MINUTES = 5;
+  var SLEEP_MAX_MINUTES = 720;
+  var SLEEP_DEFAULT_MINUTES = 30;
+  function sleepRemainingSec() {
+    if (!state.sleepDeadline) return 0;
+    return Math.max(0, Math.ceil((state.sleepDeadline - Date.now()) / 1000));
+  }
+  function sleepLabel() {
+    if (state.sleepMode === 'series') return '定时 本剧';
+    if (state.sleepMode === 'time' && state.sleepDeadline) return fmtDur(sleepRemainingSec());
+    return '定时';
+  }
+  function sleepHintText() {
+    if (state.sleepMode === 'series') return '当前：播完本剧后关闭播放器';
+    if (state.sleepMode === 'time' && state.sleepDeadline) return '当前：将在 ' + fmtDur(sleepRemainingSec()) + ' 后关闭播放器';
+    return '当前：不开启 · 默认 ' + SLEEP_DEFAULT_MINUTES + ' 分钟，最短 ' + SLEEP_MIN_MINUTES + ' 分钟';
+  }
+  function updateSleepUi() {
+    var btn = $('btnSleep');
+    if (btn) {
+      btn.textContent = sleepLabel();
+      // 只有工具栏的「定时」按钮显示选中状态；菜单里的选项不做常驻高亮，当前状态看提示行
+      btn.classList.toggle('on', state.sleepMode !== 'off');
+    }
+    var hint = $('sleepHint');
+    if (hint) hint.textContent = sleepHintText();
+  }
+  function clearSleepTimer() {
+    if (state.sleepTimer) { clearInterval(state.sleepTimer); state.sleepTimer = null; }
+    state.sleepDeadline = 0;
+    state.sleepMinutes = 0;
+    state.sleepMode = 'off';
+  }
+  function tickSleep() {
+    if (state.sleepMode !== 'time' || !state.sleepDeadline) return;
+    var left = sleepRemainingSec();
+    updateSleepUi();
+    if (left > 0) return;
+    clearSleepTimer();
+    updateSleepUi();
+    if ($('player') && !$('player').classList.contains('hidden')) {
+      closePlayer();
+      toast('定时关闭：已退出播放');
+    }
+  }
+  function startSleep(minutes) {
+    var n = Number(minutes);
+    if (!isFinite(n) || Math.floor(n) < SLEEP_MIN_MINUTES) {
+      toast('定时关闭最短 ' + SLEEP_MIN_MINUTES + ' 分钟');
+      return false;
+    }
+    n = Math.floor(n);
+    if (n > SLEEP_MAX_MINUTES) {
+      toast('定时关闭最长 ' + (SLEEP_MAX_MINUTES / 60) + ' 小时');
+      return false;
+    }
+    clearSleepTimer();
+    state.sleepMode = 'time';
+    state.sleepMinutes = n;
+    state.sleepDeadline = Date.now() + n * 60000;
+    state.sleepTimer = setInterval(tickSleep, 1000);
+    updateSleepUi();
+    closeSleepMenu();
+    toast('将在 ' + n + ' 分钟后关闭播放器');
+    return true;
+  }
+  function startSleepSeries() {
+    clearSleepTimer();
+    state.sleepMode = 'series';
+    updateSleepUi();
+    closeSleepMenu();
+    toast('已设置：播完本剧后关闭播放器');
+  }
+  function cancelSleep(silent) {
+    var had = state.sleepMode !== 'off';
+    clearSleepTimer();
+    updateSleepUi();
+    if (had && !silent) toast('已取消定时关闭');
+  }
+  function closeSleepMenu() {
+    var m = $('sleepMenu'); if (!m) return;
+    var wasOpen = !m.classList.contains('hidden');
+    m.classList.add('hidden');
+    if (wasOpen) releasePlayerUi();
+  }
+  function toggleSleepMenu(e) {
+    if (e) e.stopPropagation();
+    var m = $('sleepMenu'); if (!m) return;
+    var show = m.classList.contains('hidden');
+    closeRateMenu();
+    closeQualityMenu();
+    closeEpisodePanel();
+    if (!show) { closeSleepMenu(); return; }
+    var input = $('sleepCustom');
+    if (input) input.value = String(state.sleepMode === 'time' && state.sleepDeadline ? state.sleepMinutes : SLEEP_DEFAULT_MINUTES);
+    updateSleepUi();
+    m.classList.remove('hidden');
+    wakePlayerUi(true);
+  }
+
   function renderEpisodePanel() {
     var d = state.detail; if (!d) return;
     var line = d.lines[state.line] || d.lines[0]; if (!line) return;
@@ -4125,6 +4256,7 @@
   }
   function openEpisodePanel() {
     if (!state.detail) { toast('请先选择剧集'); return; }
+    closeSleepMenu();
     renderEpisodePanel();
     var panel = $('pEpisodePanel'); if (panel) panel.classList.add('open');
     var box = fsBox(); if (box) box.classList.add('panel-open');
@@ -4271,6 +4403,12 @@
       state.buffering = false; updateHud();
       var dur = Math.floor(v.duration || 0);
       if (state.histKey) histUpdate(dur, dur, true);
+      // 播完本剧：本集就是当前剧集（当前线路/季）的最后一集时，播完直接关闭播放器
+      if (state.sleepMode === 'series' && !canAutoNext()) {
+        closePlayer();
+        toast('定时关闭：已播完本剧');
+        return;
+      }
       scheduleAutoNext();
     });
     // HEVC 在 Chrome/Edge 上常见「有声音没画面」：容器与音轨能解，视频轨不支持，且不触发 error。
@@ -4382,6 +4520,8 @@
       if (epPanel && epPanel.classList.contains('open')) { closeEpisodePanel(); return; }
       var rateMenu = $('rateMenu');
       if (rateMenu && !rateMenu.classList.contains('hidden')) { closeRateMenu(); return; }
+      var sleepMenu = $('sleepMenu');
+      if (sleepMenu && !sleepMenu.classList.contains('hidden')) { closeSleepMenu(); return; }
       closeQualityMenu();
       // 正常浏览器 Esc 会自己退出元素全屏；PWA / iframe 里不一定，这里补一刀保证退得掉。
       if (isFullscreen()) { toggleFullscreen(); return; }
@@ -4793,6 +4933,8 @@
     closeQualityMenu();
     closeRateMenu();
     closeEpisodePanel();
+    closeSleepMenu();
+    cancelSleep(true);
     hidePlayerError();
     hidePlayerLoading();
     resetPlayerUi();
@@ -5294,6 +5436,51 @@
     var w = document.querySelector('.qwrap'); var m = $('qualityMenu');
     if ((!w || !w.contains(e.target)) && (!m || !m.contains(e.target))) closeQualityMenu();
   });
+  // ---- 定时关闭 ----
+  var sleepBtnEl = $('btnSleep');
+  if (sleepBtnEl) sleepBtnEl.addEventListener('click', toggleSleepMenu);
+  var sleepMenuEl = $('sleepMenu');
+  if (sleepMenuEl) sleepMenuEl.addEventListener('click', function (e) {
+    var t = e.target && e.target.closest ? e.target.closest('button') : null;
+    if (!t) return;
+    if (t.classList.contains('sleep-opt')) {
+      e.stopPropagation();
+      startSleep(Number(t.getAttribute('data-min')));
+      return;
+    }
+    if (t.id === 'btnSleepStart') {
+      e.stopPropagation();
+      var input = $('sleepCustom');
+      startSleep(parseInt(String(input ? input.value : ''), 10));
+      return;
+    }
+    if (t.id === 'btnSleepOff') {
+      e.stopPropagation();
+      cancelSleep(false);
+      closeSleepMenu();
+      return;
+    }
+    if (t.id === 'btnSleepSeries') {
+      e.stopPropagation();
+      startSleepSeries();
+    }
+  });
+  var sleepCustomEl = $('sleepCustom');
+  if (sleepCustomEl) sleepCustomEl.addEventListener('keydown', function (e) {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      e.stopPropagation();
+      startSleep(parseInt(String(sleepCustomEl.value || ''), 10));
+    }
+  });
+  document.addEventListener('click', function (e) {
+    var w = document.querySelector('.sleepwrap'); var m = $('sleepMenu');
+    if ((!w || !w.contains(e.target)) && (!m || !m.contains(e.target))) closeSleepMenu();
+  });
+  document.addEventListener('visibilitychange', function () {
+    // 后台标签页的定时器会被浏览器节流：回到前台时立刻按绝对截止时间复查一次
+    if (document.visibilityState === 'visible' && state.sleepDeadline) tickSleep();
+  });
   $('btnFull').addEventListener('click', toggleFullscreen);
   $('btnHistory').addEventListener('click', openHistory);
   $('btnHistClose').addEventListener('click', closeHistory);
@@ -5527,7 +5714,7 @@
     var tb = document.querySelector ? document.querySelector('.topbar.menu-open') : null;
     var tm = document.querySelector ? document.querySelector('.tbmenu.open') : null;
     if (tb || tm) return false;
-    var menus = ['rateMenu', 'qualityMenu'];
+    var menus = ['rateMenu', 'qualityMenu', 'sleepMenu'];
     for (var i = 0; i < menus.length; i++) {
       var m = $(menus[i]); if (m && !m.classList.contains('hidden')) return false;
     }

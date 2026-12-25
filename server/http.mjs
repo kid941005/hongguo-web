@@ -45,7 +45,6 @@ const COMPRESS_CACHE_MAX_BYTES = 8 * 1024 * 1024;
 const compressedCache = new Map(); // key -> Buffer，插入顺序即 LRU 顺序
 let compressedCacheBytes = 0;
 const compressionStats = { hits: 0, misses: 0, savedBytes: 0 };
-const suffixGzipCache = new Map();
 
 function parseAcceptEncoding(header) {
   const accepted = new Map();
@@ -71,7 +70,7 @@ function chooseEncoding(header, options = {}) {
   let choice = null;
   if (br > 0 && br >= gzip) choice = "br";
   else if (gzip > 0) choice = "gzip";
-  // 预序列化动态响应只有 gzip 多成员差分缓存；两边都可用时优先选 gzip。
+  // 预序列化动态响应同权重时沿用 gzip（与既有协商结果一致）；完整压缩体按 age 分桶缓存。
   if (options.preferGzip && choice === "br" && gzip >= br) choice = "gzip";
   return choice;
 }
@@ -124,38 +123,12 @@ function compressedFor(body, encoding) {
   return rememberCompressed(key, found);
 }
 
-function gzipSuffix(suffix) {
-  let found = suffixGzipCache.get(suffix);
-  if (found) {
-    suffixGzipCache.delete(suffix);
-    suffixGzipCache.set(suffix, found);
-    return found;
-  }
-  found = zlib.gzipSync(Buffer.from(suffix));
-  suffixGzipCache.set(suffix, found);
-  while (suffixGzipCache.size > 1024) suffixGzipCache.delete(suffixGzipCache.keys().next().value);
-  return found;
-}
-
-// P4：home 的 JSON 前缀在缓存里已是 Buffer（只差 age 这两个数字），
-// 用「预压缩前缀 + 现压缩小后缀」的 gzip 多成员分别写出：不拼接 44KB 字符串、不合并 10KB Buffer。
-function splitGzipFor(prepared, parts) {
-  const prefixKey = "gzip-part:" + prepared.splitKey;
-  let prefix = touchCompressed(prefixKey);
-  if (!prefix) {
-    compressionStats.misses += 1;
-    prefix = zlib.gzipSync(parts.first);
-    rememberCompressed(prefixKey, prefix);
-  } else {
-    compressionStats.hits += 1;
-  }
-  return { first: prefix, second: gzipSuffix(prepared.splitSuffix) };
-}
-
-// P4：br 不支持 gzip 那种多成员拼接；age 已按 1 秒分桶，完整压缩体按 (payload,stale,age) 命中缓存。
-// 缓存未命中时才复制一次整块明文并压缩；未命中由 LRU 上限 96 条 / 8MB 约束。
-function preparedBrotliFor(prepared, parts) {
-  const key = "br-part:" + prepared.splitKey + ":" + prepared.splitSuffix;
+// P4：home 的 JSON 前缀在缓存里已是 Buffer（只差 age 这两个数字）。压缩输出必须是单个完整 member：
+// 拼接多个 gzip member 虽符合 RFC 1952，但 Chromium 的 fetch 只解压第一个 member（issue #43），
+// 得到缺 age 与结尾 } 的半截 JSON。gzip 与 br 一样按 (payload,stale,age) 缓存完整压缩体；
+// 未命中时才合并一次明文并压缩，缓存受 LRU 上限 96 条 / 8MB 约束。
+function preparedCompressedFor(prepared, parts, encoding) {
+  const key = encoding + "-part:" + prepared.splitKey + ":" + prepared.splitSuffix;
   let found = touchCompressed(key);
   if (found) {
     compressionStats.hits += 1;
@@ -163,7 +136,7 @@ function preparedBrotliFor(prepared, parts) {
   }
   compressionStats.misses += 1;
   const plain = Buffer.concat([parts.first, parts.second], parts.first.length + parts.second.length);
-  found = brotliSync(plain);
+  found = encoding === "br" ? brotliSync(plain) : zlib.gzipSync(plain);
   compressionStats.savedBytes += plain.length - found.length;
   return rememberCompressed(key, found);
 }
@@ -214,8 +187,7 @@ function sendJson(res, status, value, extraHeaders) {
   let outParts = parts;
   if (encoding) {
     try {
-      if (splitPrepared && encoding === "gzip") outParts = splitGzipFor(prepared, parts);
-      else if (splitPrepared && encoding === "br") outParts = { first: preparedBrotliFor(prepared, parts), second: null };
+      if (splitPrepared) outParts = { first: preparedCompressedFor(prepared, parts, encoding), second: null };
       else outParts = { first: compressedFor(parts.first, encoding), second: null };
       headers["content-encoding"] = encoding;
     } catch {
