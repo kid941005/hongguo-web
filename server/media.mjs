@@ -1,6 +1,6 @@
 import { Readable } from "node:stream";
 import { fail } from "./errors.mjs";
-import { safeFetch } from "./net.mjs";
+import { safeFetch, mediaAllowPrivate } from "./net.mjs";
 import { createUpstreamGuard, isRejectStatus, upstreamCooldown } from "./upstream-guard.mjs";
 
 const UA =
@@ -9,6 +9,15 @@ const UA =
 // 浏览器只连本站、服务端转发时，才有机会在上游连续 403/429/5xx 后主动停手。
 // 按 origin 分桶：一个图床挂了不能连累另一个 CDN；/api/media 与 /api/hls 共用同一桶。
 const UPSTREAM = createUpstreamGuard({ name: "media" });
+// 媒体流空闲超时（毫秒）：默认 20 秒；仅用于把“下游背压不应误杀”的行为做成可快速复现的测试，非法值回退默认。
+function mediaIdleMs() {
+  const raw = process.env.MEDIA_IDLE_TIMEOUT_MS;
+  if (raw === undefined || String(raw).trim() === "") return 20000;
+  const value = Number(raw);
+  if (!Number.isFinite(value) || value <= 0) return 20000;
+  return Math.max(50, Math.min(600000, Math.floor(value)));
+}
+const MEDIA_IDLE_TIMEOUT_MS = mediaIdleMs();
 
 export function mediaGuardStats() {
   return UPSTREAM.stats();
@@ -77,8 +86,8 @@ function sendFallbackImage(res, reason) {
     "content-type": "image/svg+xml; charset=utf-8",
     "content-security-policy": "default-src 'none'; script-src 'none'; object-src 'none'; sandbox",
     "content-length": body.length,
-    // 短缓存：上游恢复后一分钟内就能换回真海报，不会一直占位。
-    "cache-control": "public, max-age=60",
+    // 短缓存：上游恢复后一分钟内就能换回真海报，不会一直占位；只进浏览器私有缓存，避免共享缓存投毒。
+    "cache-control": "private, max-age=60",
     "access-control-allow-origin": "*",
     "x-media-fallback": String(reason || "error").slice(0, 40),
   });
@@ -96,6 +105,11 @@ export async function proxyMedia(req, res, { url, referer, ua }) {
   const headers = upstreamHeaders(referer, userAgent ? { "user-agent": userAgent } : null);
   if (req.headers.range) headers.range = boundRange(req.headers.range);
 
+  // 客户端断开时中断上游请求/响应体，避免继续下载与占用连接；只在抓取响应头阶段监听，进入流式阶段后换成本地清理。
+  const ac = new AbortController();
+  const onClientClose = () => { if (!res.writableEnded) ac.abort(); };
+  if (typeof res.once === "function") res.once("close", onClientClose);
+  const detachClientClose = () => { if (typeof res.off === "function") res.off("close", onClientClose); };
   let upstream;
   try {
     // safeFetch 对每次连接和每次重定向都做 DNS 校验，并把连接固定到已校验的地址。
@@ -104,14 +118,26 @@ export async function proxyMedia(req, res, { url, referer, ua }) {
       headers,
       redirect: "follow",
       timeoutMs: 20000,
-      message: "不允许代理内网地址（如确需内网媒体服务器，设置 ALLOW_PRIVATE_MEDIA=1）",
+      signal: ac.signal,
+      // 仅当 ALLOW_PRIVATE_MEDIA=1 且目标主机命中 MEDIA_PRIVATE_ALLOWLIST 时放行内网；每一跳重定向都重新判定。
+      allowPrivate: mediaAllowPrivate,
+      message: "不允许代理内网地址（如确需内网媒体服务器，需同时设置 ALLOW_PRIVATE_MEDIA=1 并把目标主机加入 MEDIA_PRIVATE_ALLOWLIST）",
     });
   } catch (error) {
+    detachClientClose();
+    // 客户端自己断开触发的中止不是上游故障，不计入熔断并安静结束。
+    if (error && error.code === "ABORTED") return;
     UPSTREAM.transient(gate);
     if (error && error.code === "BAD_URL") throw error;
     // 图片请求连不上上游时回占位图，别让整排海报因为一个图床挂掉而全红。
     if (image) return sendFallbackImage(res, "error");
     throw fail(error && error.code === "TIMEOUT" ? "TIMEOUT" : "UPSTREAM", "媒体上游请求失败");
+  }
+  detachClientClose();
+  // 抓响应头期间客户端已断开：不再写响应，并丢弃刚拿到的上游响应体。
+  if (ac.signal.aborted || res.destroyed) {
+    try { upstream.discard(); } catch { /* 已关闭 */ }
+    return;
   }
 
   // 上游 4xx/5xx（416 除外）不是可透传的媒体内容，直接按代理失败处理，避免浏览器把错误页当视频。
@@ -133,7 +159,8 @@ export async function proxyMedia(req, res, { url, referer, ua }) {
   const upstreamType = String(upstream.headers.get("content-type") || "").split(";")[0].trim();
   const isMedia = MEDIA_TYPE.test(upstreamType);
   out["content-type"] = isMedia ? upstream.headers.get("content-type") : "application/octet-stream";
-  out["cache-control"] = "public, max-age=1800";
+  // 代理 URL 由用户输入决定，上游响应不可信；禁止共享缓存存储，避免缓存投毒/跨用户串内容。
+  out["cache-control"] = "private, no-store";
   out["x-content-type-options"] = "nosniff";
   out["content-security-policy"] = MEDIA_CSP;
   if (ACTIVE_MEDIA_TYPE.test(upstreamType)) {
@@ -147,17 +174,35 @@ export async function proxyMedia(req, res, { url, referer, ua }) {
 
   const body = Readable.fromWeb(upstream.body);
   // 上游只回了响应头却不再吐数据时，20 秒空闲就断开，别让连接与播放槽位永久挂住。
+  // 空闲只按“上游是否吐数据且下游可接收”计时：下游背压（pipe 因 res.write 返回 false 而 pause）期间暂停计时，
+  // 否则慢速客户端/大文件下载会被误判成上游卡死并中途断流。
   let idleTimer = null;
+  let paused = false;
+  const clearIdle = () => {
+    if (idleTimer) { clearTimeout(idleTimer); idleTimer = null; }
+  };
   const armIdle = () => {
-    if (idleTimer) clearTimeout(idleTimer);
-    idleTimer = setTimeout(() => body.destroy(new Error("媒体上游读取超时")), 20000);
+    clearIdle();
+    if (paused) return;
+    idleTimer = setTimeout(() => { body.destroy(new Error("媒体上游读取超时")); }, MEDIA_IDLE_TIMEOUT_MS);
     if (idleTimer.unref) idleTimer.unref();
   };
-  armIdle();
   body.on("data", armIdle);
-  body.on("end", () => { if (idleTimer) clearTimeout(idleTimer); });
-  body.on("error", () => { if (idleTimer) clearTimeout(idleTimer); res.destroy(); });
-  res.on("close", () => { if (idleTimer) clearTimeout(idleTimer); body.destroy(); });
+  body.on("pause", () => { paused = true; clearIdle(); });
+  body.on("resume", () => { paused = false; armIdle(); });
+  body.on("end", () => { clearIdle(); });
+  body.on("error", () => {
+    clearIdle();
+    ac.abort();
+    if (!res.destroyed) res.destroy();
+  });
+  const onResClose = () => {
+    clearIdle();
+    if (!res.writableEnded) ac.abort();
+    body.destroy();
+  };
+  res.once("close", onResClose);
+  armIdle();
   body.pipe(res);
 }
 
@@ -187,20 +232,35 @@ export async function proxyHls(req, res, { url, referer, token, ua, auth = "" })
   const userAgent = cleanUa(ua);
   const gate = UPSTREAM.acquire(url, "proxy");
   if (gate.wait) throw upstreamCooldown(gate.wait, "媒体上游");
+  // 客户端断开时中断清单请求/正文读取，避免无人接收时还占着上游连接。
+  const ac = new AbortController();
+  const onClientClose = () => { if (!res.writableEnded) ac.abort(); };
+  if (typeof res.once === "function") res.once("close", onClientClose);
+  const detachClientClose = () => { if (typeof res.off === "function") res.off("close", onClientClose); };
   let upstream;
   try {
     upstream = await safeFetch(url, {
       headers: upstreamHeaders(referer, userAgent ? { "user-agent": userAgent } : null),
       redirect: "follow",
       timeoutMs: 15000,
-      message: "不允许代理内网地址（如确需内网媒体服务器，设置 ALLOW_PRIVATE_MEDIA=1）",
+      signal: ac.signal,
+      allowPrivate: mediaAllowPrivate,
+      message: "不允许代理内网地址（如确需内网媒体服务器，需同时设置 ALLOW_PRIVATE_MEDIA=1 并把目标主机加入 MEDIA_PRIVATE_ALLOWLIST）",
     });
   } catch (error) {
+    detachClientClose();
+    if (error && error.code === "ABORTED") return;
     UPSTREAM.transient(gate);
     if (error && error.code === "BAD_URL") throw error;
     throw fail(error && error.code === "TIMEOUT" ? "TIMEOUT" : "UPSTREAM", "清单拉取失败");
   }
+  if (ac.signal.aborted || res.destroyed) {
+    detachClientClose();
+    try { upstream.discard(); } catch { /* 已关闭 */ }
+    return;
+  }
   if (!upstream.ok) {
+    detachClientClose();
     upstream.discard();
     if (isRejectStatus(upstream.status)) UPSTREAM.reject(gate, "清单上游 HTTP " + upstream.status);
     else UPSTREAM.transient(gate);
@@ -212,9 +272,12 @@ export async function proxyHls(req, res, { url, referer, token, ua, auth = "" })
   try {
     text = await upstream.text();
   } catch (error) {
+    detachClientClose();
+    if (error && error.code === "ABORTED") return;
     UPSTREAM.transient(gate);
     throw fail("UPSTREAM", "清单读取失败");
   }
+  detachClientClose();
   // 上游把错误页（HTML/JSON）当清单返回时直接报错，别重写后喂给播放器。
   if (!/^\uFEFF?\s*#EXTM3U/.test(text)) {
     UPSTREAM.reject(gate, "上游返回的不是 HLS 清单");

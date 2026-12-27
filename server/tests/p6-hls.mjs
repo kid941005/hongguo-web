@@ -232,8 +232,10 @@ function request(pathname, { method = "GET", headers = {} } = {}) {
     req.end();
   });
 }
-const SEG_URL = "/api/tc/95001/" + QUALITY + "/seg_00000.m4s";
-const INIT_URL = "/api/tc/95001/" + QUALITY + "/init.mp4";
+// F10：分片/初始化地址必须带清单下发的任务代次 gen；P6-1 从 GET 清单响应体解析后赋值。
+let SEG_URL = "";
+let INIT_URL = "";
+let GEN = "";
 const IMMUTABLE = "private, max-age=31536000, immutable";
 
 const results = [];
@@ -256,6 +258,15 @@ await test("P6-1 分片缓存头/ETag/304/Range/416/HEAD 与纯函数", async ()
   const got = getPlaylist("95001", tracker);
   const r = await withTimeout(got.result, 6000, "GET 清单");
   assert.equal(r.ok, true, "GET 清单应成功: " + (r.error && r.error.message));
+  // F10：清单里每个分片/初始化 URI 都必须带不可预测的 gen 与访问口令（?gen=...&at=...）。
+  const playlistBody = got.res.state.body;
+  const genMatch = /[?&]gen=([A-Za-z0-9_-]{16,})/.exec(playlistBody);
+  assert.ok(genMatch, "清单 URI 应携带 gen: " + playlistBody);
+  GEN = genMatch[1];
+  assert.ok(playlistBody.includes("/api/tc/95001/" + QUALITY + "/init.mp4?gen=" + GEN + "&at=p6"), "MAP URI 应带 gen+at: " + playlistBody);
+  assert.ok(playlistBody.includes("/api/tc/95001/" + QUALITY + "/seg_00000.m4s?gen=" + GEN + "&at=p6"), "分片 URI 应带 gen+at: " + playlistBody);
+  SEG_URL = "/api/tc/95001/" + QUALITY + "/seg_00000.m4s?gen=" + GEN;
+  INIT_URL = "/api/tc/95001/" + QUALITY + "/init.mp4?gen=" + GEN;
   await waitFor(() => hlsMod.hlsTranscodeStats().active === 0, 3000, "emit 任务完成释放槽位");
 
   // 纯函数：ETag 由 文件名+size+mtime 构成；匹配支持 *、列表、弱比较。
@@ -292,11 +303,22 @@ await test("P6-1 分片缓存头/ETag/304/Range/416/HEAD 与纯函数", async ()
   assert.equal(init.headers["content-type"], "video/mp4");
   assert.notEqual(init.headers.etag, segEtag);
 
-  // 带口令查询串的请求同样只进私有缓存（口径与无口令一致）。
-  const tok = await request(SEG_URL + "?at=p6secret");
+  // 带口令查询串（gen + at 组合）的请求同样只进私有缓存（口径与无口令一致）。
+  const tok = await request(SEG_URL + "&at=p6secret");
   assert.equal(tok.status, 200);
   assert.equal(tok.headers["cache-control"], IMMUTABLE);
   assert.equal(tok.headers.etag, segEtag);
+
+  // F10：无 gen / 错误 gen 一律 404（不得误服务当前任务分片），且不返回 immutable。
+  for (const badUrl of [
+    "/api/tc/95001/" + QUALITY + "/seg_00000.m4s",
+    "/api/tc/95001/" + QUALITY + "/seg_00000.m4s?gen=wrong-gen-value-000000",
+  ]) {
+    const denied = await request(badUrl);
+    assert.equal(denied.status, 404, "缺/错 gen 应 404: " + badUrl);
+    assert.equal(JSON.parse(denied.body.toString()).code, "NOT_FOUND");
+    assert.notEqual(denied.headers["cache-control"], IMMUTABLE);
+  }
 
   // GET 无 Range + If-None-Match 命中（强/弱/列表）→ 304 空体，带 ETag/cache-control/accept-ranges。
   for (const inm of [segEtag, "W/" + segEtag, '"nope", ' + segEtag, "*"]) {
@@ -350,7 +372,7 @@ await test("P6-1 分片缓存头/ETag/304/Range/416/HEAD 与纯函数", async ()
   assert.equal(bad.body.length, 0);
 
   // 不存在的分片：NOT_FOUND(404)，不是 500。
-  const missing = await request("/api/tc/95001/" + QUALITY + "/seg_99999.m4s");
+  const missing = await request("/api/tc/95001/" + QUALITY + "/seg_99999.m4s?gen=" + GEN);
   assert.equal(missing.status, 404);
   assert.equal(JSON.parse(missing.body.toString()).code, "NOT_FOUND");
 
@@ -360,7 +382,7 @@ await test("P6-1 分片缓存头/ETag/304/Range/416/HEAD 与纯函数", async ()
   const bigPath = path.join(HLS_ROOT, jobDirName, "seg_00009.m4s");
   fs.writeFileSync(bigPath, Buffer.alloc(4 * 1024 * 1024, 0x61));
   await new Promise((resolve) => {
-    const req = http.get({ host: "127.0.0.1", port, path: "/api/tc/95001/" + QUALITY + "/seg_00009.m4s" }, (res) => {
+    const req = http.get({ host: "127.0.0.1", port, path: "/api/tc/95001/" + QUALITY + "/seg_00009.m4s?gen=" + GEN }, (res) => {
       res.once("data", () => { req.destroy(); res.destroy(); resolve(); });
       res.on("error", () => resolve());
     });
@@ -474,12 +496,16 @@ await test("P6-5 不存在分片的 404 与等待超时不替任务续命，idle
   const got = getPlaylist("95005", tracker);
   const r = await withTimeout(got.result, 6000, "GET 清单");
   assert.equal(r.ok, true, "GET 清单应成功: " + (r.error && r.error.message));
+  const genMatch = /[?&]gen=([A-Za-z0-9_-]{16,})/.exec(got.res.state.body);
+  assert.ok(genMatch, "清单 URI 应携带 gen: " + got.res.state.body);
   await waitFor(() => hlsMod.hlsTranscodeStats().active === 1 && hlsMod.hlsTranscodeStats().livePids.length === 1, 2000, "任务运行中");
   const before = hlsMod.hlsTranscodeStats();
   const res = mockRes();
   // 请求一个尚未生成/永不存在的分片：服务端最多等 10s，但期间不得刷新 lastAccess/touched。
   const missing = await withTimeout(track(hlsMod.serveTranscodeFile({
-    epId: "95005", quality: QUALITY, file: "seg_99999.m4s", req: { method: "GET", headers: {} }, res, logger: () => {},
+    epId: "95005", quality: QUALITY, file: "seg_99999.m4s",
+    req: { method: "GET", url: "/api/tc/95005/" + QUALITY + "/seg_99999.m4s?gen=" + genMatch[1], headers: {} },
+    res, logger: () => {},
   })), 3000, "请求不存在分片");
   assert.equal(missing.ok, false, "不存在分片应返回错误");
   assert.equal(missing.error.code, "NOT_FOUND");

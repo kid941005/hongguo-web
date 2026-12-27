@@ -1,16 +1,17 @@
 # 红果短剧网页版 —— Docker Compose（host 网络模式）
 #
-# 适合 NAS / Linux 主机：容器直接使用宿主机网络，不需要 ports 端口映射，
-# 监听哪个端口完全由环境变量 PORT 决定（默认 8787）：
+# 适合 NAS / Linux 主机：容器直接使用宿主机网络，不需要 ports 端口映射。
+# 端口、监听地址与口令全部直接写在本文件，改完执行：
 #
-#   PORT=9000 docker compose -f compose.host.yaml up -d
-#   浏览器打开 http://<宿主机IP>:9000
+#   docker compose -f compose.host.yaml up -d
 #
 # 注意：
-#   - host 模式下 ports 会被忽略，所以本文件没有 ports 段；端口只由 PORT 环境变量决定。
-#   - HOST 保持 0.0.0.0，才能被局域网/公网访问（只给本机用可设 127.0.0.1）。
+#   - host 模式下 ports 会被忽略，所以本文件没有 ports 段；监听端口只由下面 environment 的 PORT 决定（默认 8787）。
+#   - 默认 HOST 是 127.0.0.1（仅本机可访问，安全默认）。如需局域网/公网访问，必须先把 TOKEN 改成自己的长随机口令，
+#     再把 HOST 改成 "0.0.0.0"；对外暴露风险自负，建议前置 HTTPS 反向代理与防火墙。
 #   - 同一个 8787 端口只能有一个进程占用：host 模式和默认的 bridge 模式不要同时启动。
 #   - Docker Desktop（Windows/macOS）的 host 网络能力受版本与平台限制，建议在这类系统上用默认 compose.yaml。
+#   - 需要 Intel/AMD 核显硬编时叠加 compose.gpu.yaml：docker compose -f compose.host.yaml -f compose.gpu.yaml up -d
 
 services:
   hongguo-web:
@@ -21,21 +22,26 @@ services:
 
     environment:
       # ---------- 基础 ----------
-      PORT: "${PORT:-8787}"               # 宿主机（=容器）监听端口
-      HOST: "0.0.0.0"                      # 监听地址；只想本机访问可改 127.0.0.1
+      PORT: "8787"                         # 宿主机（=容器）监听端口；换端口直接改这里
+      HOST: "127.0.0.1"                    # 默认只监听本机回环；确认已改长随机 TOKEN 后才可改 "0.0.0.0" 对外
       DATA_DIR: "/app/data"                # 配置 + 导入的 JS 源 + 缓存（必须可写，已挂卷）
       SOURCES_DIR: "/app/sources/builtin"  # 内置源目录（镜像自带，只读即可）
       TZ: "Asia/Shanghai"                  # 时区，日志时间用
 
       # ---------- 访问控制 ----------
-      TOKEN: ""
+      # 必须把 CHANGE_ME_ACCESS_TOKEN 改成自己的长随机口令，否则启动直接拒绝（进程退出、不监听端口）。
+      # 仅本机只读调试才可显式写 TOKEN: ""：只放行无状态公开浏览/播放（只读白名单），
+      # 所有写请求、账号/我的数据、源日志与健康检查、更新、下载、/api/metrics 等一律拒绝（默认拒绝）。
+      # host 模式会直接占用宿主端口：对外暴露前必须同时设置长随机 TOKEN 并确认 HOST 监听范围。
+      TOKEN: CHANGE_ME_ACCESS_TOKEN
       # TRUST_PROXY: "1"
 
       # ---------- 轻量热更新（OTA） ----------
       # 镜像已内置 APP_VERSION 与 UPDATE_REPO，一般无需配置。默认策略是「仅通知」：
       # 只在「系统设置 → 轻量热更新」检查/应用补丁，不自动更新，也不替换容器镜像。
       # 补丁只覆盖 /app/web 与 /app/server 的运行文件；server/updater.mjs、server/start.mjs
-      # 是引导层，永不热更。重启后 20 秒健康确认失败会自动还原上一版。
+      # 是引导层，永不热更。首次监听成功后进入观察窗口，期间持续探测本机 /health（服务/存储/版本），
+      # 探测失败立即还原上一版；窗口未完整通过前再次重启也会回滚，只有完整通过窗口才记为生效。
       # 自定义更新源（fork / 自建发布）：
       # UPDATE_REPO: "owner/repo"
       # UPDATE_MANIFEST_URL: "https://example.com/update-manifest.json"
@@ -43,7 +49,7 @@ services:
       # 后台检查开关（默认 1；设为 0 只保留界面手动检查）：
       # UPDATE_AUTO: "1"
       # UPDATE_CHECK_INTERVAL_MINUTES: "360"
-      # UPDATE_HEALTHY_DELAY_SECONDS: "20"     # 重启后多久无异常就算健康，超时会自动回滚
+      # UPDATE_HEALTHY_DELAY_SECONDS: "20"     # 监听成功后的观察窗口（秒）：期间持续探测本机 /health，失败立即回滚；完整通过才生效（窗口内再次重启也回滚）
       # UPDATE_RESTART: "1"                    # 0=应用后不自动重启（调试用，界面会提示手动重启）
 
       # ---------- 播放 / 安全 ----------
@@ -52,9 +58,10 @@ services:
       ALLOW_PRIVATE_FETCH: "0"
 
       # ---------- 服务端转码 ----------
-      # 4 路 1080P 同时播放：默认 QSV 硬编，需透传 /dev/dri（见文件末尾 devices）。
-      # 非 Intel 核显可改 vaapi，不确定用 auto（qsv→vaapi→x264）。
-      TRANSCODE_ENCODER: "qsv"
+      # 默认 x264 软件编码，不映射任何设备；无核显主机可直接启动。
+      # 有 Intel/AMD 核显时叠加可选 override：docker compose -f compose.host.yaml -f compose.gpu.yaml up -d
+      # （设备映射、设备组 GID 与 QSV/VAAPI 配置见 compose.gpu.yaml；不叠加时容器内没有 GPU 设备）。
+      TRANSCODE_ENCODER: "x264"
       TRANSCODE_MAX_CONCURRENT: "4"
       # x264 回退时每路线程数（QSV/VAAPI 忽略）；4 核机器设 1 可 4 路约 1.6× 实时。
       TRANSCODE_THREADS: "1"
@@ -100,14 +107,7 @@ services:
     read_only: true
     tmpfs:
       - /tmp
-    # ---------- 硬件编码（QSV / VAAPI）----------
-    # 透传宿主机核显；node 用户需补设备组。renderD128 常见 GID 107，
-    # 如仍回退 x264，用 stat -c '%g' /dev/dri/renderD128 查后在 .env 设 DRI_RENDER_GID。
-    devices:
-      - /dev/dri:/dev/dri
-    group_add:
-      - "video"
-      - "${DRI_RENDER_GID:-107}"
+    # 硬件编码设备不在此处映射：需要核显时叠加同目录的 compose.gpu.yaml（见文件内说明）。
 
     security_opt:
       - no-new-privileges:true

@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import http from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { provider } from "./provider.mjs";
@@ -51,6 +52,50 @@ const PORT = Number(process.env.PORT || 8787);
 const HOST = process.env.HOST || "0.0.0.0";
 const DATA_DIR = process.env.DATA_DIR || path.join(ROOT, "data");
 
+// 观察窗口内的健康探针：不只看端口是否 listen，还要求 /health 返回 200 且版本、用户库检查都正常。
+function probeLocalHealth(host, port, expectedVersion, timeoutMs = 2000) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const done = (ok, reason = "") => {
+      if (settled) return;
+      settled = true;
+      resolve({ ok, reason });
+    };
+    const targetHost = !host || host === "0.0.0.0" ? "127.0.0.1" : host === "::" ? "::1" : host;
+    const req = http.get({
+      host: targetHost,
+      port,
+      path: "/health",
+      timeout: timeoutMs,
+      agent: false,
+      headers: { accept: "application/json", "cache-control": "no-store" },
+    }, (res) => {
+      let body = "";
+      res.setEncoding("utf8");
+      res.on("data", (chunk) => {
+        if (body.length + chunk.length > 65536) {
+          req.destroy();
+          done(false, "health response too large");
+          return;
+        }
+        body += chunk;
+      });
+      res.on("end", () => {
+        if (res.statusCode !== 200) return done(false, "health HTTP " + res.statusCode);
+        let data;
+        try { data = JSON.parse(body); } catch { return done(false, "health payload is not JSON"); }
+        if (!data || data.ok !== true || data.service !== "hongguo-web") return done(false, "health payload not ok");
+        if (!data.storage || data.storage.ok !== true) return done(false, "health storage check failed");
+        if (expectedVersion && data.version !== expectedVersion) return done(false, "health version mismatch");
+        done(true, "");
+      });
+      res.on("error", (error) => done(false, "health response error: " + String((error && error.message) || error)));
+    });
+    req.on("timeout", () => { req.destroy(); done(false, "health timeout"); });
+    req.on("error", (error) => done(false, "health request error: " + String((error && error.message) || error)));
+  });
+}
+
 // OTA 启动：start.mjs 会先做 preflight；直接 node server/index.mjs 启动时在这里补一次。
 // 如果 preflight 判定上一個补丁启动失败并已还原文件，直接退出让容器重新拉起旧代码。
 let updater = getUpdater();
@@ -89,7 +134,7 @@ if (!Number.isInteger(PORT) || PORT < 1 || PORT > 65535) {
 if (!TOKEN) {
   console.warn(JSON.stringify({
     event: "no_access_token",
-    message: "未设置 TOKEN：所有管理操作（源导入、清缓存、下载、OTA 设置）均被拒绝；请配置 TOKEN 后重试",
+    message: "未设置 TOKEN：仅开放公开浏览与播放，其余读写（含账号注册/登录、我的数据、源管理、下载、更新、清缓存等）均被拒绝；请配置 TOKEN 后重试",
   }));
 }
 
@@ -151,6 +196,29 @@ const server = createServer({
   downloads,
 });
 
+// 优雅关停用的在途 HTTP 请求计数（不改 http.mjs）：请求结束（响应完成或连接断开）时递减，
+// 关停期间每当一个请求完成就再关一次空闲连接，让 keep-alive 连接尽快释放。
+let inflightRequests = 0;
+const inflightResponses = new Set();
+let closing = false;
+let onRequestDrained = null;
+server.on("request", (req, res) => {
+  inflightRequests += 1;
+  inflightResponses.add(res);
+  let done = false;
+  const onDone = () => {
+    if (done) return;
+    done = true;
+    inflightRequests -= 1;
+    inflightResponses.delete(res);
+    if (!closing) return;
+    try { server.closeIdleConnections && server.closeIdleConnections(); } catch {}
+    if (onRequestDrained) onRequestDrained();
+  };
+  res.once("finish", onDone);
+  res.once("close", onDone);
+});
+
 // 更新任务的安全闸门：正在播放的内置流、转码任务、下载任务任一存在时不自动应用补丁。
 updater.setRestartHandler((reason) => shutdown(reason || "update"));
 updater.setSafeHandler(() => {
@@ -193,13 +261,22 @@ server.listen(PORT, HOST, () => {
   }
   // 首轮探针等预热跑完再开始，避免和推荐池抓取抢上游配额。
   if (monitor) monitor.start({ initialDelayMs: 20000 });
-  // 监听成功即确认这次启动可用：
-  // - 新 bootstrap（commitsReadyAt）：ready() 先把 readyAt 落盘（之后重启不回滚），观察窗口到期记为生效；
+  // 监听成功只开始观察窗口，不等于确认这次启动可用：
+  // - 新 bootstrap（commitsReadyAt）：ready() 记录 readyAt 并在观察窗口内持续探测本地 /health；
+  //   观察期未满就重启、或探测失败，都会回滚；窗口完整通过后才记为生效；
   // - 旧镜像（v0.17.2 及更早）的 bootstrap 不认识 readyAt：它仍是"观察窗口内再重启就回滚"的旧逻辑。
   //   这里调用旧 updater 公开的 markHealthy() 在监听成功当下确认生效，让修复能随运行层补丁一次到位，
   //   不必等用户重新拉取镜像；旧版 ready() 随后看到没有 pending 会直接返回。
   if (updater.commitsReadyAt) {
-    updater.ready();
+    try {
+      const result = updater.ready({ healthCheck: () => probeLocalHealth(HOST, PORT, version) });
+      if (result && typeof result.catch === "function") {
+        result.catch((error) => console.error(JSON.stringify({ event: "ota_ready_failed", message: String((error && error.message) || error) })));
+      }
+    } catch (error) {
+      console.error(JSON.stringify({ event: "ota_ready_failed", message: String((error && error.message) || error) }));
+      shutdown("ota_ready_failed", 1);
+    }
   } else {
     try {
       if (updater.status().pending) {
@@ -231,27 +308,53 @@ process.on("uncaughtException", (error) => {
     message: String((error && error.message) || error),
     stack: String((error && error.stack) || "").slice(0, 2000),
   }));
-  try { shutdown("uncaught_exception"); } catch { process.exit(1); }
+  try { shutdown("uncaught_exception", 1); } catch { process.exit(1); }
 });
 
-let closing = false;
-function shutdown(signal) {
-  if (closing) return;
+// 有界关停超时：默认 8s，可用 HG_SHUTDOWN_TIMEOUT_MS 覆盖（测试/容器可调短）。
+const SHUTDOWN_TIMEOUT_MS = (() => {
+  const n = Math.floor(Number(process.env.HG_SHUTDOWN_TIMEOUT_MS));
+  return Number.isFinite(n) && n > 0 ? n : 8000;
+})();
+let shutdownPromise = null;
+function shutdown(signal, exitCode = 0) {
+  if (shutdownPromise) return shutdownPromise;
   closing = true;
   console.log(JSON.stringify({ event: "shutdown", signal }));
   try { updater.stopScheduler(); } catch {}
   try { if (monitor) monitor.stop(); } catch {}
   try { sources.close(); } catch {}
-  // 先停止接收新连接；已经进入的请求也不能再派生新的转码/SDK 进程。
-  try { server.close(); } catch {}
-  try { server.closeIdleConnections && server.closeIdleConnections(); } catch {}
+  // 先停止接收新连接并关闭空闲 keep-alive；已经进入的请求也不能再派生新的转码/SDK 进程。
+  let serverClosed = false;
+  let cleanupSettled = false;
   let exited = false;
-  const finish = () => {
+  let forceTimer = null;
+  let resolveShutdown;
+  shutdownPromise = new Promise((resolve) => { resolveShutdown = resolve; });
+  const finish = (forced) => {
     if (exited) return;
     exited = true;
+    if (forceTimer) clearTimeout(forceTimer);
+    if (forced) {
+      console.error(JSON.stringify({ event: "shutdown_timeout", signal, inflight: inflightRequests }));
+      for (const res of inflightResponses) { try { res.destroy(); } catch {} }
+      try { server.closeAllConnections && server.closeAllConnections(); } catch {}
+    }
     try { db.close(); } catch {}
-    process.exit(0);
+    resolveShutdown();
+    process.exit(exitCode);
   };
+  // 全部条件满足才收尾：在途 HTTP 排空 + server.close 完成 + 媒体/转码/SDK 清理与缓存落盘完成。
+  const maybeFinish = () => {
+    if (exited) return;
+    if (cleanupSettled && serverClosed && inflightRequests === 0) finish(false);
+  };
+  onRequestDrained = maybeFinish;
+  try {
+    server.close(() => { serverClosed = true; maybeFinish(); });
+  } catch { serverClosed = true; }
+  if (!server.listening) serverClosed = true;
+  try { server.closeIdleConnections && server.closeIdleConnections(); } catch {}
   // P2-10：显式关停并等待 FFmpeg/HLS 任务与官方 SDK 子进程全部 close 后才退出。
   // 两个模块都幂等且拒绝新任务；任何一项失败也要收尾，不能把子进程留在后台继续跑。
   Promise.allSettled([
@@ -265,12 +368,17 @@ function shutdown(signal) {
           console.error(JSON.stringify({ event: "shutdown_cleanup_failed", signal, message: String((result.reason && result.reason.message) || result.reason) }));
         }
       }
-      finish();
+      cleanupSettled = true;
+      maybeFinish();
     });
-  // 兜底：异常文件系统/无法回收的子进程不能无限阻塞；给正常 SIGKILL->close 留 8 秒。
-  setTimeout(() => {
-    if (!exited) console.error(JSON.stringify({ event: "shutdown_timeout", signal }));
-    finish();
-  }, 8000).unref();
+  maybeFinish();
+  // 兜底：异常文件系统/无法回收的子进程/长期占用连接不能无限阻塞；达到有界超时后强制关闭剩余并退出。
+  forceTimer = setTimeout(() => finish(true), SHUTDOWN_TIMEOUT_MS);
+  if (forceTimer.unref) forceTimer.unref();
+  return shutdownPromise;
 }
 for (const signal of ["SIGTERM", "SIGINT"]) process.on(signal, () => shutdown(signal));
+// 集群 primary 通过 IPC 发送 shutdown；与信号共用同一个幂等 shutdown（只触发一次）。
+process.on("message", (message) => {
+  if (message && typeof message === "object" && message.type === "shutdown") shutdown(String(message.reason || "ipc_shutdown"));
+});

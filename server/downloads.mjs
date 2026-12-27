@@ -38,10 +38,77 @@ function normalizeSubdir(value) {
   return parts.join("/").slice(0, 120);
 }
 
+// child 是否严格位于 parent 目录之内（不含 parent 自身）。
+function isPathInside(parent, child) {
+  const rel = path.relative(path.resolve(parent), path.resolve(child));
+  return !!rel && !rel.startsWith("..") && !path.isAbsolute(rel);
+}
+
+// 只允许纯文件名：不能带路径分隔符、盘符、.. 或控制字符（tasks.json 被篡改时防路径穿越）。
+function isPlainFileName(name) {
+  if (typeof name !== "string" || !name) return false;
+  if (name === "." || name === "..") return false;
+  if (/[\/\\\u0000-\u001f\u007f]/.test(name)) return false;
+  if (name !== path.basename(name)) return false;
+  return true;
+}
+
 function canceledError() {
   const error = new Error("已取消下载");
   error.canceled = true;
   return error;
+}
+
+// 解析 ffprobe 的帧率分数（如 "30000/1001"）；无效或 0/0 返回 0。
+function parseFps(video) {
+  for (const raw of [video && video.avg_frame_rate, video && video.r_frame_rate]) {
+    const text = String(raw || "").trim();
+    const match = /^(\d+(?:\.\d+)?)\/(\d+(?:\.\d+)?)$/.exec(text);
+    let value = 0;
+    if (match) {
+      const den = Number(match[2]);
+      value = den > 0 ? Number(match[1]) / den : 0;
+    } else {
+      value = Number(text);
+    }
+    if (Number.isFinite(value) && value > 0) return Math.round(value * 1000) / 1000;
+  }
+  return 0;
+}
+
+// 合并兼容性签名：-c copy 要求这些字段全部一致，不能只看编码和分辨率（issue #47）。
+function mediaSignature(meta) {
+  const m = meta || {};
+  const fps = Number(m.fps) > 0 ? Number(m.fps).toFixed(3) : "unknown";
+  const audio = m.audioCodec ? [m.audioCodec, Number(m.audioChannels) || 0, Number(m.audioSampleRate) || 0].join("/") : "none";
+  return [m.codec || "?", (Number(m.width) || 0) + "x" + (Number(m.height) || 0), m.pixFmt || "?", fps, m.sar || "?", audio].join("|");
+}
+
+// 归一化目标：取面积最大的分集分辨率（上限 1920x1080，保持比例、宽高取偶数），帧率取各集最大值（1–60）。
+function compatTarget(metas) {
+  let best = null;
+  for (const meta of metas) {
+    const w = Number(meta && meta.width) || 0;
+    const h = Number(meta && meta.height) || 0;
+    if (w > 0 && h > 0 && (!best || w * h > best.w * best.h)) best = { w, h };
+  }
+  let width = 1280;
+  let height = 720;
+  if (best) {
+    const fit = Math.min(1, 1920 / best.w, 1080 / best.h);
+    width = Math.max(2, Math.floor((best.w * fit) / 2) * 2);
+    height = Math.max(2, Math.floor((best.h * fit) / 2) * 2);
+  }
+  let fps = 0;
+  for (const meta of metas) {
+    const value = Number(meta && meta.fps) || 0;
+    if (value > fps) fps = value;
+  }
+  fps = fps > 0 ? Math.min(60, Math.max(1, fps)) : 30;
+  fps = Math.round(fps * 1000) / 1000;
+  const vf = "scale=" + width + ":" + height + ":force_original_aspect_ratio=decrease:force_divisible_by=2," +
+    "pad=" + width + ":" + height + ":(ow-iw)/2:(oh-ih)/2:color=black,setsar=1,fps=" + fps + ",format=yuv420p";
+  return { width, height, fps, vf };
 }
 
 function statusOfTask(task) {
@@ -79,6 +146,43 @@ export function createDownloads({
   const stateDir = path.join(dataRoot, "downloads");
   const stateFile = path.join(stateDir, "tasks.json");
   const settingsFile = path.join(stateDir, "settings.json");
+  const MB = 1024 * 1024;
+  const envPositive = (name, fallback) => {
+    const value = Number(process.env[name]);
+    return Number.isFinite(value) && value > 0 ? value : fallback;
+  };
+  // 第三方 JS 源下载/合并由 ffmpeg 子进程完成：必须有超时、单集大小与磁盘余量上限，避免挂死或写满数据卷。
+  const ffmpegTimeoutMs = Math.round(envPositive("DOWNLOAD_FFMPEG_TIMEOUT_MS", 30 * 60 * 1000));
+  const mergeTimeoutMs = Math.round(envPositive("DOWNLOAD_MERGE_TIMEOUT_MS", 60 * 60 * 1000));
+  const maxEpisodeBytes = Math.round(envPositive("DOWNLOAD_MAX_EPISODE_MB", 4096) * MB);
+  const maxMergeBytesEnv = Math.round(envPositive("DOWNLOAD_MAX_MERGE_MB", 0) * MB);
+  const minFreeBytes = Math.round(envPositive("DOWNLOAD_MIN_FREE_MB", 512) * MB);
+  const ffmpegPollMs = Math.max(50, Math.round(envPositive("DOWNLOAD_FFMPEG_POLL_MS", 500)));
+  // 分集编码/分辨率/像素格式/帧率/音频参数不一致时，默认走 libx264+AAC 归一化再合并（issue #47）；
+  // 设 DOWNLOAD_MERGE_COMPAT=0 可恢复旧行为：不一致时跳过合并并保留每集文件。
+  const mergeCompat = !/^(0|false|no|off)$/i.test(String(process.env.DOWNLOAD_MERGE_COMPAT ?? "1").trim());
+
+  // 任务目录必须是 DATA_DIR 之内、且不是状态目录本身或它的祖先（否则 remove 的 rm -r 会删掉 tasks.json）。
+  function isSafeTaskDir(dir) {
+    if (typeof dir !== "string" || !dir) return false;
+    const abs = path.resolve(dataRoot, dir);
+    if (!isPathInside(dataRoot, abs)) return false;
+    if (abs === stateDir || isPathInside(abs, stateDir)) return false;
+    return true;
+  }
+
+  // 数据卷剩余可用字节；文件系统不支持 statfs 时返回 null（不做磁盘判断）。
+  async function freeBytes(dir) {
+    try {
+      const stat = await fsp.statfs(dir);
+      const available = Number(stat.bavail != null ? stat.bavail : stat.bfree);
+      const blockSize = Number(stat.bsize);
+      if (!Number.isFinite(available) || !Number.isFinite(blockSize)) return null;
+      return available * blockSize;
+    } catch {
+      return null;
+    }
+  }
   const defaultSubdir = normalizeSubdir(process.env.DOWNLOAD_DIR || "downloads") || "downloads";
   let subdir = defaultSubdir;
   let rootDir = path.join(dataRoot, subdir);
@@ -353,6 +457,7 @@ export function createDownloads({
         error: task.merged.error || "",
         codec: task.merged.codec || "",
         duration: Number(task.merged.duration) || 0,
+        mode: task.merged.mode || "",
         file: task.merged.status === "done" ? "/api/downloads/" + task.id + "/file" : "",
       },
       progress: stat,
@@ -431,9 +536,48 @@ export function createDownloads({
       loaded = true;
       return;
     }
-    for (const task of parsed.tasks) {
-      if (!task || !task.id || !Array.isArray(task.episodes)) continue;
-      if (!/^dl-[a-z0-9]+-[0-9a-f]{6}$/.test(String(task.id))) continue;
+    for (const rawTask of parsed.tasks) {
+      if (!rawTask || typeof rawTask !== "object" || !rawTask.id || !Array.isArray(rawTask.episodes)) continue;
+      if (!/^dl-[a-z0-9]+-[0-9a-f]{6}$/.test(String(rawTask.id))) continue;
+      const task = rawTask;
+      // tasks.json 是磁盘上的状态文件，不能无条件信任：目录/文件名必须落在 DATA_DIR 内，
+      // 否则被篡改的状态可在 serveFile 读任意文件、或在 remove 时 rm 任意目录。
+      const resolvedDir = typeof task.dir === "string" && task.dir ? path.resolve(dataRoot, task.dir) : "";
+      if (!resolvedDir || !isSafeTaskDir(resolvedDir)) {
+        log(JSON.stringify({ event: "downloads_state_task_skipped", taskId: String(task.id), reason: "invalid_dir" }));
+        continue;
+      }
+      task.dir = resolvedDir;
+      // 分集文件只允许是任务目录下的纯文件名（无分隔符、无 ..）。
+      const cleanEpisodes = [];
+      for (let position = 0; position < task.episodes.length; position += 1) {
+        const ep = task.episodes[position];
+        if (!ep || typeof ep !== "object") continue;
+        if (!Number.isInteger(ep.index) || ep.index < 0) ep.index = position;
+        const statusOk = ep.status === "pending" || ep.status === "running" || ep.status === "done" || ep.status === "failed";
+        if (!statusOk) ep.status = "pending";
+        if (typeof ep.file !== "string" || !isPlainFileName(ep.file)) {
+          if (ep.status === "done" || ep.status === "failed") {
+            // 已完成的条目指向非法路径：不能再对外提供，也不能参与合并。
+            ep.status = "failed";
+            ep.file = "";
+            ep.bytes = 0;
+            ep.error = "分集文件路径不合法，已忽略";
+          } else {
+            ep.file = String(ep.index + 1).padStart(3, "0") + "-" + safeName(ep.name, "ep" + (ep.index + 1)) + ".mp4";
+          }
+        }
+        if (ep.error != null && typeof ep.error !== "string") ep.error = String(ep.error);
+        cleanEpisodes.push(ep);
+      }
+      task.episodes = cleanEpisodes;
+      if (!task.merged || typeof task.merged !== "object") {
+        task.merged = { status: "none", file: "", bytes: 0, error: "", mode: "" };
+      } else if (task.merged.status === "done" && !isPlainFileName(task.merged.file)) {
+        task.merged = { status: "failed", file: "", bytes: 0, error: "合并文件路径不合法，已忽略" };
+      } else if (task.merged.file && !isPlainFileName(task.merged.file)) {
+        task.merged.file = "";
+      }
       // 进程重启（含 OTA / 容器重建）时不可能还有任务在跑：标成「已中断」，可一键重试。
       if (task.status === "queued" || task.status === "running" || task.status === "merging") {
         task.status = "interrupted";
@@ -546,7 +690,11 @@ export function createDownloads({
     });
   }
 
-  function runFfmpeg(task, runToken, args, onProgress) {
+  function runFfmpeg(task, runToken, args, onProgress, options = {}) {
+    const label = options.label || "ffmpeg";
+    const timeoutMs = Number(options.timeoutMs) > 0 ? Number(options.timeoutMs) : ffmpegTimeoutMs;
+    const maxBytes = Number(options.maxBytes) > 0 ? Number(options.maxBytes) : 0;
+    const watchFile = options.watchFile || "";
     return new Promise((resolve, reject) => {
       const guard = task._guard;
       if (task._runToken !== runToken || task.canceled || (guard && guard.canceled)) {
@@ -563,8 +711,79 @@ export function createDownloads({
         return;
       }
       const tracker = trackChild(task, child);
+      let settled = false;
       let stderr = "";
       let stdout = "";
+      let timer = null;
+      let poller = null;
+      let checking = false;
+      const clearTimers = () => {
+        if (timer) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        if (poller) {
+          clearInterval(poller);
+          poller = null;
+        }
+      };
+      const finish = (error, value) => {
+        if (settled) return;
+        settled = true;
+        clearTimers();
+        if (error) reject(error);
+        else resolve(value);
+      };
+      // 超时/超限/磁盘不足：先杀子进程，等它真正退出（最多 2s）再 reject，避免调用方清理临时文件时旧进程还在写盘。
+      let abortError = null;
+      const abort = (error) => {
+        if (settled || abortError) return;
+        // 记住中止原因：子进程被 SIGKILL 后 close 事件先于 tracker.exit 的 then 到达，必须用这个原因 reject，
+        // 否则调用方只能看到笼统的「ffmpeg 处理失败（SIGKILL）」，丢失超时/超限/磁盘不足的可操作提示。
+        abortError = error;
+        try {
+          child.kill("SIGKILL");
+        } catch {
+          /* already gone */
+        }
+        let graceTimer = setTimeout(() => finish(error), 2000);
+        if (graceTimer.unref) graceTimer.unref();
+        tracker.exit.then(() => {
+          clearTimeout(graceTimer);
+          finish(error);
+        });
+      };
+      const checkLimits = async () => {
+        if (settled || checking) return;
+        checking = true;
+        try {
+          if (maxBytes > 0 && watchFile) {
+            const stat = await fsp.stat(watchFile).catch(() => null);
+            if (stat && stat.size > maxBytes) {
+              abort(new Error(label + "输出超过大小上限（" + Math.round(maxBytes / MB) + " MB），已中止并清理临时文件"));
+              return;
+            }
+          }
+          if (minFreeBytes > 0) {
+            const free = await freeBytes(task.dir || dataRoot);
+            if (free !== null && free < minFreeBytes) {
+              abort(new Error(label + "中止：数据卷剩余空间不足（低于 " + Math.round(minFreeBytes / MB) + " MB 安全余量），已清理临时文件"));
+            }
+          }
+        } finally {
+          checking = false;
+        }
+      };
+      timer = setTimeout(() => {
+        const shown = timeoutMs >= 1000 ? Math.round(timeoutMs / 1000) + " 秒" : Math.round(timeoutMs) + " 毫秒";
+        abort(new Error(label + "超时（超过 " + shown + "），已终止并清理临时文件"));
+      }, timeoutMs);
+      if (timer.unref) timer.unref();
+      poller = setInterval(() => {
+        void checkLimits();
+      }, ffmpegPollMs);
+      if (poller.unref) poller.unref();
+      void checkLimits();
       child.stdout.on("data", (data) => {
         stdout += data.toString("utf8");
         if (stdout.length > 16000) stdout = stdout.slice(-16000);
@@ -582,29 +801,39 @@ export function createDownloads({
       });
       child.on("error", (error) => {
         tracker.release();
-        if (error && error.code === "ENOENT") reject(new Error("未找到 ffmpeg：第三方源下载与合并需要 ffmpeg（部署镜像已内置）"));
-        else reject(new Error("ffmpeg 启动失败：" + String((error && error.message) || error)));
+        clearTimers();
+        if (abortError) {
+          finish(abortError);
+          return;
+        }
+        if (error && error.code === "ENOENT") finish(new Error("未找到 ffmpeg：第三方源下载与合并需要 ffmpeg（部署镜像已内置）"));
+        else finish(new Error("ffmpeg 启动失败：" + String((error && error.message) || error)));
       });
       child.on("close", (code, signal) => {
         tracker.release();
+        clearTimers();
+        if (settled) return;
+        if (abortError) {
+          finish(abortError);
+          return;
+        }
         if (task._runToken !== runToken) {
-          reject(canceledError());
+          finish(canceledError());
           return;
         }
         if (task.canceled || (guard && guard.canceled)) {
-          reject(canceledError());
+          finish(canceledError());
           return;
         }
         if (code === 0) {
-          resolve({ stderr });
+          finish(null, { stderr });
           return;
         }
         const tail = stderr.trim().split(/\r?\n/).filter(Boolean).slice(-3).join(" ").slice(0, 300);
-        reject(new Error("ffmpeg 处理失败（" + (signal || "退出码 " + code) + "）" + (tail ? "：" + tail : "")));
+        finish(new Error("ffmpeg 处理失败（" + (signal || "退出码 " + code) + "）" + (tail ? "：" + tail : "")));
       });
     });
   }
-
   // ffprobe：确认「下载下来的到底是什么编码」。红果同一部剧的不同分集可能混 HEVC 与 H.266(VVC)，
   // 而 VVC 文件多数播放器放不了，也绝对不能和别的编码 concat 在一起。
   const ffprobe =
@@ -622,7 +851,7 @@ export function createDownloads({
       }
       let child;
       try {
-        child = spawnProcess(ffprobe, ["-v", "error", "-show_entries", "format=duration,size:stream=codec_type,codec_name,width,height", "-of", "json", file], { windowsHide: true });
+        child = spawnProcess(ffprobe, ["-v", "error", "-show_entries", "format=duration,size:stream=codec_type,codec_name,width,height,pix_fmt,r_frame_rate,avg_frame_rate,sample_aspect_ratio,channels,sample_rate", "-of", "json", file], { windowsHide: true });
       } catch {
         resolve(null);
         return;
@@ -648,10 +877,27 @@ export function createDownloads({
         if (code !== 0) { finish(null); return; }
         try {
           const parsed = JSON.parse(out);
-          const video = (parsed.streams || []).find((item) => item.codec_type === "video") || {};
+          const streams = parsed.streams || [];
+          const video = streams.find((item) => item.codec_type === "video") || {};
+          const audio = streams.find((item) => item.codec_type === "audio") || {};
           const duration = Number(parsed.format && parsed.format.duration) || 0;
           const size = Number(parsed.format && parsed.format.size) || 0;
-          finish({ codec: String(video.codec_name || "").toLowerCase(), width: Number(video.width) || 0, height: Number(video.height) || 0, duration, size });
+          // 合并快路径（-c copy）的完整签名：视频编码/分辨率/像素格式/帧率/采样宽高比 + 音频编码/声道/采样率。
+          // 任何一项不同都可能产出坏文件；缺字段时保持空值，兼容旧 fake ffprobe。
+          const fps = parseFps(video);
+          finish({
+            codec: String(video.codec_name || "").toLowerCase(),
+            width: Number(video.width) || 0,
+            height: Number(video.height) || 0,
+            pixFmt: String(video.pix_fmt || "").toLowerCase(),
+            fps,
+            sar: String(video.sample_aspect_ratio || "").trim(),
+            audioCodec: String(audio.codec_name || "").toLowerCase(),
+            audioChannels: Number(audio.channels) || 0,
+            audioSampleRate: Number(audio.sample_rate) || 0,
+            duration,
+            size,
+          });
         } catch {
           finish(null);
         }
@@ -771,24 +1017,40 @@ export function createDownloads({
     if (!url) throw new Error("源没有返回播放地址");
     if (type !== "mp4" && type !== "hls") throw new Error("该源返回的地址格式不支持下载（" + (type || "unknown") + "）");
     if (url.startsWith("/")) url = selfBase + url;
+    // 安全：只允许本站媒体代理地址。既不能把本站访问令牌（?at=）拼到第三方地址上，也不允许 ffmpeg 读取 file/concat 等本地协议。
+    const selfPrefix = String(selfBase).replace(/\/+$/, "") + "/";
+    if (!url.startsWith(selfPrefix)) throw new Error("下载地址必须走本站媒体代理（已拒绝非本站地址）");
     url = withAuth(url);
     const file = path.join(task.dir, episode.file);
     const tmp = file + "." + task.id + "." + runToken + ".part.mp4";
     try {
       await fsp.rm(tmp, { force: true }).catch(() => {});
       guard.check();
-      await runFfmpeg(task, runToken, ["-i", url, "-c", "copy", "-movflags", "+faststart", tmp], (values) => {
+      // 开始前先看数据卷余量，不足安全余量直接失败，不启动 ffmpeg。
+      const free = await freeBytes(task.dir);
+      if (free !== null && free < minFreeBytes) {
+        throw new Error("数据卷剩余空间不足（低于 " + Math.round(minFreeBytes / MB) + " MB 安全余量），无法下载");
+      }
+      guard.check();
+      await runFfmpeg(task, runToken, [
+        "-protocol_whitelist", "http,https,tls,tcp,crypto",
+        "-i", url, "-c", "copy", "-movflags", "+faststart", tmp,
+      ], (values) => {
         const size = Number(values.total_size) || 0;
         if (size > 0) episode.bytes = size;
         task.updatedAt = Date.now();
         scheduleSave();
-      });
+      }, { label: "第三方源下载", timeoutMs: ffmpegTimeoutMs, maxBytes: maxEpisodeBytes, watchFile: tmp });
       guard.check();
       const stat = await fsp.stat(tmp).catch(() => null);
       guard.check();
       if (!stat || !stat.size) {
         await fsp.rm(tmp, { force: true }).catch(() => {});
         throw new Error("下载结果为空（源地址可能已失效）");
+      }
+      if (stat.size > maxEpisodeBytes) {
+        await fsp.rm(tmp, { force: true }).catch(() => {});
+        throw new Error("第三方源下载结果超过单集大小上限（" + Math.round(maxEpisodeBytes / MB) + " MB），已丢弃");
       }
       guard.check();
       await fsp.rm(file, { force: true }).catch(() => {});
@@ -804,6 +1066,33 @@ export function createDownloads({
     }
   }
 
+  // 合并成品命名：优先沿用「剧名.mp4」（兼容既有任务与测试），但只要会撞上任何分集文件、
+  // 同目录其它任务的合并成品或磁盘上已有的陌生文件，就改用带 task id 的独立文件名，绝不覆盖分集或别的任务成果。
+  function pickMergeOutput(task) {
+    const dir = task.dir;
+    const base = safeName(task.title, "merged");
+    const taken = new Set();
+    for (const other of tasks.values()) {
+      if (other === task) continue;
+      if (!other.dir || path.resolve(other.dir) !== path.resolve(dir)) continue;
+      if (other.merged && other.merged.file) taken.add(path.basename(String(other.merged.file)).toLowerCase());
+      for (const ep of other.episodes || []) if (ep && ep.file) taken.add(path.basename(String(ep.file)).toLowerCase());
+    }
+    for (const ep of task.episodes || []) if (ep && ep.file) taken.add(path.basename(String(ep.file)).toLowerCase());
+    // 自己上一次的合并成品允许被新成品替换（重试/重新合并）；其它已存在文件一律避开。
+    const own = task.merged && task.merged.file ? path.basename(String(task.merged.file)).toLowerCase() : "";
+    const candidates = [base + ".mp4", base + "-merged-" + task.id + ".mp4"];
+    for (let i = 2; i < 1000; i += 1) candidates.push(base + "-merged-" + task.id + "-" + i + ".mp4");
+    for (const name of candidates) {
+      const lower = name.toLowerCase();
+      if (taken.has(lower)) continue;
+      if (lower !== own && fs.existsSync(path.join(dir, name))) continue;
+      return path.join(dir, name);
+    }
+    return path.join(dir, base + "-merged-" + task.id + "-" + Date.now() + ".mp4");
+  }
+
+
   async function merge(task, runToken) {
     const guard = task._guard;
     guard.check();
@@ -814,9 +1103,11 @@ export function createDownloads({
     if (done.length < 2) return;
     // 临时清单与输出分片按 task id + runToken 隔离，取消/重试不会与旧进程共用文件。
     const listFile = path.join(task.dir, ".concat-" + task.id + "-" + runToken + ".txt");
-    const out = path.join(task.dir, safeName(task.title, "merged") + ".mp4");
+    const out = pickMergeOutput(task);
     const tmp = out + "." + task.id + "." + runToken + ".part.mp4";
     let renamedOut = false;
+    // compat 归一化中间文件（每集一个），无论成功/失败/取消都在 finally 清理。
+    const normFiles = [];
     try {
       // 合并前强制重新 probe 每一集（不能信任旧 meta）：缺失、探测失败、零时长或编码/分辨率不一致都不得合并。
       for (const ep of done) {
@@ -833,28 +1124,92 @@ export function createDownloads({
         ep.height = meta.height;
         ep.duration = Math.round(meta.duration * 1000) / 1000;
       }
-      // 编码/分辨率不一致绝对不能 concat：ffmpeg 可能返回 0，产出一个只有第一集能播的坏文件。
-      const sigs = new Set(done.map((ep) => ep.meta.codec + "|" + ep.meta.width + "x" + ep.meta.height));
-      if (sigs.size > 1) {
+      // 快路径（-c copy）要求完整媒体签名一致：编码/分辨率/像素格式/帧率/SAR/音频参数。
+      // 任一不同都走 compat 归一化（libx264 yuv420p + AAC 48k stereo）再 concat，绝不直接 copy 混合流（issue #47）。
+      const sigs = new Set(done.map((ep) => mediaSignature(ep.meta)));
+      const compat = sigs.size > 1;
+      if (compat && !mergeCompat) {
         task.merged = {
           status: "skipped",
           file: "",
           bytes: 0,
-          error: "分集编码/分辨率不一致（" + Array.from(sigs).join("、") + "），已保留每集文件、未合并",
+          error: "分集编码/分辨率/音频参数不一致（" + Array.from(sigs).join("、") + "），已保留每集文件、未合并",
+          mode: "",
         };
         task.updatedAt = Date.now();
         await persistBackground("merge_skipped");
         return;
       }
+      const target = compat ? compatTarget(done.map((ep) => ep.meta)) : null;
+      // 合并会再写一份与分集合计等大的成品：先按各集实际大小估算，磁盘不够就不启动 ffmpeg，避免写到一半把卷写满。
+      let inputBytes = 0;
+      for (const ep of done) {
+        const inputStat = await fsp.stat(path.join(task.dir, ep.file)).catch(() => null);
+        if (inputStat) inputBytes += inputStat.size;
+      }
+      const maxMergeBytes = maxMergeBytesEnv > 0 ? maxMergeBytesEnv : maxEpisodeBytes * done.length;
+      if (inputBytes > maxMergeBytes) {
+        throw new Error("合并输出预计超过大小上限（" + Math.round(maxMergeBytes / MB) + " MB），未合并（已保留每集文件）");
+      }
+      const free = await freeBytes(task.dir);
+      // copy 只需成品一份；compat 峰值 ≈ 原分集 + 归一化中间文件 + 最终合并文件，按约 3.2 倍输入保守估算。
+      const estimated = compat ? inputBytes + Math.ceil(inputBytes * 2.2) : Math.ceil(inputBytes * 1.05);
+      if (free !== null && free < estimated + minFreeBytes) {
+        throw new Error(
+          "磁盘剩余空间不足，无法合并（预计需要 " + Math.round((estimated + minFreeBytes) / MB) + " MB，剩余 " + Math.round(free / MB) + " MB），已保留每集文件"
+        );
+      }
       guard.check();
       task.status = "merging";
-      task.merged = { status: "running", file: "", bytes: 0, error: "" };
+      task.merged = { status: "running", file: "", bytes: 0, error: "", mode: compat ? "compat" : "copy" };
       task.updatedAt = Date.now();
       await persistBackground("merge_start");
       guard.check();
-      const lines = done.map((ep) => {
-        const abs = path.join(task.dir, ep.file).replace(/'/g, "'\\''");
-        return "file '" + abs + "'";
+      let listInputs = done;
+      if (compat) {
+        // 逐集归一化，避免 2000 集单次 filter_complex 的 argv/内存爆炸；统一分辨率/帧率/像素格式/SAR，音频统一 AAC 48k 双声道，无音轨补静音。
+        let normBytes = 0;
+        for (let i = 0; i < done.length; i++) {
+          guard.check();
+          const ep = done[i];
+          const normFile = path.join(task.dir, ".norm-" + task.id + "-" + runToken + "-" + i + ".mp4");
+          normFiles.push(normFile);
+          await fsp.rm(normFile, { force: true }).catch(() => {});
+          guard.check();
+          const src = path.join(task.dir, ep.file);
+          const hasAudio = !!ep.meta.audioCodec;
+          const args = ["-i", src];
+          if (!hasAudio) args.push("-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo");
+          args.push("-map", "0:v:0", "-map", hasAudio ? "0:a:0" : "1:a:0", "-sn", "-dn");
+          args.push("-vf", target.vf, "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p");
+          args.push("-c:a", "aac", "-b:a", "128k", "-ar", "48000", "-ac", "2");
+          if (!hasAudio) args.push("-shortest");
+          args.push("-movflags", "+faststart", normFile);
+          await runFfmpeg(task, runToken, args, () => {}, {
+            label: "合并归一化（第 " + (ep.index + 1) + " 集）",
+            timeoutMs: mergeTimeoutMs,
+            maxBytes: maxMergeBytes,
+            watchFile: normFile,
+          });
+          guard.check();
+          const normStat = await fsp.stat(normFile).catch(() => null);
+          if (!normStat || !normStat.size) throw new Error("合并归一化结果为空（第 " + (ep.index + 1) + " 集），已保留每集文件");
+          normBytes += normStat.size;
+          if (normBytes > maxMergeBytes) {
+            throw new Error("归一化后总体积超过大小上限（" + Math.round(maxMergeBytes / MB) + " MB），未合并（已保留每集文件）");
+          }
+          if (task._runToken === runToken) {
+            task.merged.bytes = normBytes;
+            task.updatedAt = Date.now();
+            scheduleSave();
+          }
+        }
+        guard.check();
+        listInputs = normFiles;
+      }
+      const lines = listInputs.map((item) => {
+        const abs = compat ? item : path.join(task.dir, item.file);
+        return "file '" + abs.replace(/'/g, "'\\''") + "'";
       });
       await fsp.writeFile(listFile, lines.join("\n") + "\n");
       guard.check();
@@ -867,11 +1222,12 @@ export function createDownloads({
           task.updatedAt = Date.now();
           scheduleSave();
         }
-      });
+      }, { label: "合并", timeoutMs: mergeTimeoutMs, maxBytes: maxMergeBytes, watchFile: tmp });
       guard.check();
       const stat = await fsp.stat(tmp).catch(() => null);
       guard.check();
       if (!stat || !stat.size) throw new Error("合并结果为空");
+      if (stat.size > maxMergeBytes) throw new Error("合并结果超过大小上限（" + Math.round(maxMergeBytes / MB) + " MB），已丢弃");
       guard.check();
       await fsp.rm(out, { force: true }).catch(() => {});
       guard.check();
@@ -899,6 +1255,7 @@ export function createDownloads({
         error: "",
         codec: mergedMeta.codec,
         duration: Math.round(mergedMeta.duration * 1000) / 1000,
+        mode: compat ? "compat" : "copy",
       };
       task.updatedAt = Date.now();
     } catch (error) {
@@ -907,16 +1264,17 @@ export function createDownloads({
       if (renamedOut && task._runToken === runToken) await fsp.rm(out, { force: true }).catch(() => {});
       if (task._runToken === runToken) {
         if (canceled) {
-          task.merged = { status: "canceled", file: "", bytes: 0, error: "已取消" };
+          task.merged = { status: "canceled", file: "", bytes: 0, error: "已取消", mode: "" };
           task.updatedAt = Date.now();
           throw (error && error.canceled) ? error : canceledError();
         }
-        task.merged = { status: "failed", file: "", bytes: 0, error: String((error && error.message) || error).slice(0, 300) };
+        task.merged = { status: "failed", file: "", bytes: 0, error: String((error && error.message) || error).slice(0, 300), mode: "" };
         task.updatedAt = Date.now();
       } else if (error && error.canceled) {
         throw error;
       }
     } finally {
+      for (const normFile of normFiles) await fsp.rm(normFile, { force: true }).catch(() => {});
       await fsp.rm(listFile, { force: true }).catch(() => {});
     }
   }
@@ -1138,7 +1496,7 @@ export function createDownloads({
         error: "",
         dir,
         episodes: indexes.map((index) => episodeEntry(detail, index)),
-        merged: { status: "none", file: "", bytes: 0, error: "" },
+        merged: { status: "none", file: "", bytes: 0, error: "", mode: "" },
         createdAt: now,
         updatedAt: now,
         canceled: false,
@@ -1236,7 +1594,7 @@ export function createDownloads({
       task.canceled = false;
       task.error = "";
       task.status = "queued";
-      task.merged = { status: "none", file: "", bytes: 0, error: "" };
+      task.merged = { status: "none", file: "", bytes: 0, error: "", mode: "" };
       for (const ep of task.episodes) {
         if (ep.status !== "done") {
           ep.status = "pending";
@@ -1280,20 +1638,48 @@ export function createDownloads({
       // 一剧一目录后，还有别的任务指向同一目录时不能删，否则会把它们已下载的文件一起删掉。
       const shared = Array.from(tasks.values()).some((item) => item.dir === task.dir);
       if (!shared) {
-        try {
-          await fsp.rm(task.dir, { recursive: true, force: true });
-        } catch (error) {
-          log(JSON.stringify({ event: "download_remove_dir_failed", taskId: task.id, message: String((error && error.message) || error).slice(0, 200) }));
+        // 纵深防御：即使 tasks.json 在运行期被改过，也只允许删除 DATA_DIR 之内、非状态目录的任务目录。
+        if (!isSafeTaskDir(task.dir)) {
+          log(JSON.stringify({ event: "download_remove_dir_rejected", taskId: task.id, reason: "invalid_dir" }));
+        } else {
+          try {
+            await fsp.rm(task.dir, { recursive: true, force: true });
+          } catch (error) {
+            log(JSON.stringify({ event: "download_remove_dir_failed", taskId: task.id, message: String((error && error.message) || error).slice(0, 200) }));
+          }
         }
       }
       return { ok: true, id: task.id };
     });
   }
 
+  // 解析任务目录下的成品文件：必须是纯文件名、位于任务目录内；运行期再校验一次，不信任内存/磁盘里的旧状态。
+  function resolveTaskFile(task, name) {
+    if (!isSafeTaskDir(task.dir) || !isPlainFileName(name)) throw fail("NOT_FOUND", "文件路径不合法");
+    const file = path.resolve(task.dir, name);
+    if (!isPathInside(task.dir, file)) throw fail("NOT_FOUND", "文件路径不合法");
+    return file;
+  }
+
+  // realpath 版本：防止任务目录或成品文件是指向 DATA_DIR 之外的符号链接。
+  async function realSafeTaskDir(task) {
+    if (!isSafeTaskDir(task.dir)) return null;
+    try {
+      const realRoot = await fsp.realpath(dataRoot);
+      const realState = await fsp.realpath(stateDir);
+      const realDir = await fsp.realpath(task.dir);
+      if (!isPathInside(realRoot, realDir)) return null;
+      if (realDir === realState || isPathInside(realDir, realState)) return null;
+      return realDir;
+    } catch {
+      return null;
+    }
+  }
+
   function fileOf(task, index) {
     if (index === "merged") {
       if (!task.merged || task.merged.status !== "done" || !task.merged.file) throw fail("NOT_FOUND", "合并文件尚未生成");
-      return path.join(task.dir, task.merged.file);
+      return resolveTaskFile(task, task.merged.file);
     }
     const wanted = Number(index);
     if (!Number.isInteger(wanted) || wanted < 0) throw fail("NOT_FOUND", "分集文件尚未生成");
@@ -1304,17 +1690,26 @@ export function createDownloads({
       if (legacy && !Number.isInteger(legacy.index)) ep = legacy;
     }
     if (!ep || ep.status !== "done" || !ep.file) throw fail("NOT_FOUND", "分集文件尚未生成");
-    return path.join(task.dir, ep.file);
+    return resolveTaskFile(task, ep.file);
   }
 
   // 只读文件服务：支持 Range 与 HEAD，播放器/浏览器可直接拖动进度。
   async function serveFile(req, res, id, index) {
     const task = get(id);
     if (index === "merged" && task.merged.status !== "done") throw fail("NOT_FOUND", task.merged.status === "skipped" ? "分集编码不一致，未合并长视频" : "合并文件不存在");
+    const realDir = await realSafeTaskDir(task);
+    if (!realDir) throw fail("NOT_FOUND", "文件不存在");
     const file = fileOf(task, index);
+    let realFile = "";
+    try {
+      realFile = await fsp.realpath(file);
+    } catch {
+      throw fail("NOT_FOUND", "文件不存在");
+    }
+    if (!isPathInside(realDir, realFile)) throw fail("NOT_FOUND", "文件不存在");
     let stat;
     try {
-      stat = await fsp.stat(file);
+      stat = await fsp.stat(realFile);
     } catch {
       throw fail("NOT_FOUND", "文件不存在");
     }
@@ -1342,7 +1737,7 @@ export function createDownloads({
       res.end();
       return;
     }
-    const stream = fs.createReadStream(file, { start, end });
+    const stream = fs.createReadStream(realFile, { start, end });
     stream.on("error", () => res.destroy());
     res.on("close", () => stream.destroy());
     stream.pipe(res);

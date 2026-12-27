@@ -3,6 +3,7 @@ import { fail } from "./errors.mjs";
 import { probeMp4Head } from "./mp4.mjs";
 import { withTimeout } from "./util.mjs";
 import { createLogThrottle } from "./log-throttle.mjs";
+import { normalizeCodec, isVvcCodec, isBrowserDirectCodec } from "./episode-cache.mjs";
 
 const CHUNK = 1024 * 1024;
 // 同一集同一档位的取址去重计数（只统计，供 /api/metrics 观察效果）。
@@ -53,15 +54,17 @@ export function createStreamHandler({ provider, limit = 6, cache = null, log = c
   }
 
   // 取流 + 解析 Range + 读首块。fresh=true 时绕过 provider 的取址缓存（换节点用）。
-  async function resolveOnce(epId, wanted, rangeHeader, fresh) {
+  async function resolveOnce(epId, wanted, rangeHeader, fresh, ac) {
     const stream = await streamFor(epId, wanted, fresh);
     const range = byteRange(rangeHeader, stream.total);
     if (!range) return { stream, range: null, first: null };
     const [start, end] = range;
     const first = await withTimeout(
-      stream.chunk(start, Math.min(start + CHUNK - 1, end)),
+      stream.chunk(start, Math.min(start + CHUNK - 1, end), { signal: ac.signal }),
       20000,
-      "视频分块读取超时"
+      "视频分块读取超时",
+      "TIMEOUT",
+      { signal: ac.signal, onTimeout: () => ac.abort() }
     );
     return { stream, range, first };
   }
@@ -77,6 +80,33 @@ export function createStreamHandler({ provider, limit = 6, cache = null, log = c
     } catch {
       return "";
     }
+  }
+
+  // F02：缓存命中前的策略校验。缓存实体记录了真实 actual 档位与 codec：
+  // - auto：默认只接受可浏览器直放的非 VVC 编码（allowVvc 显式放开）；不匹配则忽略缓存走上游。
+  // - compat：必须是 compat 实体，且默认只接受可直放的非 VVC 编码；回落的高清实体不能被当成 compat。
+  // - 显式档：actual 必须等于 wanted；非 allowVvc 命中 VVC 实体按既有语义 415（CODEC_UNSUPPORTED），
+  //   其它编码/档位不符则忽略缓存回上游重新取流，绝不把 VVC 或错档内容以 video/mp4 直出。
+  // 返回 "ok" | "ignore" | "unsupported"。
+  function cachedVerdict(cached, wanted, allowVvc) {
+    if (!cached || !(cached.total > 0)) return "ignore";
+    const actual = String(cached.quality ?? cached.actual ?? "").trim().toLowerCase();
+    const codec = normalizeCodec(cached.codec);
+    if (wanted === "compat") {
+      if (actual !== "compat") return "ignore";
+      if (!allowVvc && !isBrowserDirectCodec(codec)) return "ignore";
+      return "ok";
+    }
+    if (wanted === "auto") {
+      if (!allowVvc && !isBrowserDirectCodec(codec)) return "ignore";
+      return "ok";
+    }
+    if (actual !== wanted) return "ignore";
+    if (!allowVvc) {
+      if (isVvcCodec(codec)) return "unsupported";
+      if (!isBrowserDirectCodec(codec)) return "ignore";
+    }
+    return "ok";
   }
 
   const serveStream = async function (req, res, epId, quality, allowVvc = false) {
@@ -108,11 +138,22 @@ export function createStreamHandler({ provider, limit = 6, cache = null, log = c
     if (active >= limit) throw fail("BUSY", "同时播放数已达上限（" + limit + "），请稍后重试");
 
     active++;
+    // 客户端断开/超时时中止当前分块的上游请求与响应体；withTimeout 负责把取消立刻映射成 AbortError。
+    const ac = new AbortController();
+    const onClientClose = () => { if (!res.writableEnded) ac.abort(); };
+    res.once("close", onClientClose);
     try {
       // 解密缓存命中：文件已经是完整 MP4，直接按 Range 从磁盘吐，不再逐块解密/打上游。
       if (cache) {
-        const cached = await cache.open(epId, wanted).catch(() => null);
-        if (cached && cached.total > 0) {
+        const cached = await cache.open(epId, wanted, { allowVvc: allowVvc === true }).catch(() => null);
+        const verdict = cachedVerdict(cached, wanted, allowVvc === true);
+        if (verdict === "unsupported") {
+          throw fail(
+            "CODEC_UNSUPPORTED",
+            "该清晰度是 H.266/VVC 编码，浏览器无法解码；需要直取请加 vvc=1"
+          );
+        }
+        if (verdict === "ok" && cached && cached.total > 0) {
           const range = byteRange(req.headers.range, cached.total);
           if (!range) {
             res.writeHead(416, { "content-range": "bytes */" + cached.total });
@@ -139,10 +180,17 @@ export function createStreamHandler({ provider, limit = 6, cache = null, log = c
         }
       }
 
-      let attempt = await resolveOnce(epId, wanted, req.headers.range, false);
+      let attempt = await resolveOnce(epId, wanted, req.headers.range, false, ac);
       if (!attempt.range) {
         res.writeHead(416, { "content-range": "bytes */" + attempt.stream.total });
         return res.end();
+      }
+      // 防御：auto/compat 的上游结果若意外是 VVC，绝不能以 video/mp4 直出给浏览器（缓存路径之外再兜一层）。
+      if (!allowVvc && (wanted === "auto" || wanted === "compat") && isVvcCodec(attempt.stream && attempt.stream.codec)) {
+        throw fail(
+          "CODEC_UNSUPPORTED",
+          "该清晰度是 H.266/VVC 编码，浏览器无法解码；需要直取请加 vvc=1"
+        );
       }
 
       // 首块结构校验：只在从头取时做（Range 落在文件中间时首块本来就不是盒子头）。
@@ -162,7 +210,7 @@ export function createStreamHandler({ provider, limit = 6, cache = null, log = c
           });
           headRetried = true;
           if (typeof provider.invalidate === "function") provider.invalidate(epId);
-          attempt = await resolveOnce(epId, wanted, req.headers.range, true);
+          attempt = await resolveOnce(epId, wanted, req.headers.range, true, ac);
           if (!attempt.range) {
             res.writeHead(416, { "content-range": "bytes */" + attempt.stream.total });
             return res.end();
@@ -197,7 +245,13 @@ export function createStreamHandler({ provider, limit = 6, cache = null, log = c
       for (let offset = start; offset <= end && !res.destroyed; offset += CHUNK) {
         const chunk = offset === start
           ? first
-          : await withTimeout(stream.chunk(offset, Math.min(offset + CHUNK - 1, end)), 20000, "视频分块读取超时");
+          : await withTimeout(
+              stream.chunk(offset, Math.min(offset + CHUNK - 1, end), { signal: ac.signal }),
+              20000,
+              "视频分块读取超时",
+              "TIMEOUT",
+              { signal: ac.signal, onTimeout: () => ac.abort() }
+            );
         if (res.destroyed) break;
         if (!res.write(chunk)) {
           // 只连不读的客户端永远不会 drain：等太久就主动断开，否则并发槽位被永久占住（review S8）。
@@ -224,6 +278,7 @@ export function createStreamHandler({ provider, limit = 6, cache = null, log = c
       }
       res.end();
     } finally {
+      res.off("close", onClientClose);
       active--;
     }
   };

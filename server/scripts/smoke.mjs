@@ -1,7 +1,10 @@
 #!/usr/bin/env node
 // 发布冒烟：对运行中的实例做最小闭环检查（只读，不修改数据）。
 // 用法：BASE=http://127.0.0.1:8787 node server/scripts/smoke.mjs
+// 可选：SMOKE_TIMEOUT_MS 单请求超时毫秒数（默认 15000，最小 100）。
 const BASE = (process.env.BASE || "http://127.0.0.1:8787").replace(/\/$/, "");
+const rawTimeout = Number(process.env.SMOKE_TIMEOUT_MS);
+const TIMEOUT_MS = Number.isFinite(rawTimeout) && rawTimeout >= 100 ? Math.floor(rawTimeout) : 15000;
 const results = [];
 
 async function check(name, fn) {
@@ -14,9 +17,27 @@ async function check(name, fn) {
   }
 }
 
+// 所有请求共用：超时覆盖连接、响应头与响应体读取（AbortSignal 会中止 body 流）。
+async function request(path, init = {}) {
+  const label = (init.method || "GET") + " " + path;
+  try {
+    const res = await fetch(BASE + path, { ...init, signal: AbortSignal.timeout(TIMEOUT_MS) });
+    const text = await res.text();
+    return { res, text };
+  } catch (error) {
+    if (error && (error.name === "TimeoutError" || error.name === "AbortError")) {
+      throw new Error(label + " 超时（" + TIMEOUT_MS + "ms）");
+    }
+    throw error;
+  }
+}
+
+function parseJson(text) {
+  try { return JSON.parse(text); } catch { return null; }
+}
+
 async function getJson(path) {
-  const res = await fetch(BASE + path, { headers: { accept: "application/json" } });
-  const text = await res.text();
+  const { res, text } = await request(path, { headers: { accept: "application/json" } });
   let body = null;
   try { body = JSON.parse(text); } catch { /* keep text below */ }
   if (!res.ok) throw new Error(path + " -> HTTP " + res.status + " " + text.slice(0, 200));
@@ -46,12 +67,11 @@ await check("home", async () => {
 });
 
 await check("for-you", async () => {
-  const res = await fetch(BASE + "/api/for-you", {
+  const { res, text } = await request("/api/for-you", {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ seeds: [] }),
   });
-  const text = await res.text();
   if (!res.ok) throw new Error("HTTP " + res.status + " " + text.slice(0, 200));
   const body = JSON.parse(text);
   if (!Array.isArray(body.items) || !body.items.length) throw new Error("推荐结果为空");
@@ -78,13 +98,31 @@ await check("source-health", async () => {
 });
 
 await check("admin-xff", async () => {
-  // 未设置 TOKEN 时管理接口只对内网开放；带 X-Forwarded-For 必须按外网拒绝。
-  const plain = await fetch(BASE + "/api/metrics");
-  if (plain.status === 401) return "skip: TOKEN 已配置";
-  const res = await fetch(BASE + "/api/metrics", { headers: { "x-forwarded-for": "203.0.113.9" } });
-  const text = await res.text();
-  if (res.status !== 403) throw new Error("带 X-Forwarded-For 期望 403，实际 " + res.status + " " + text.slice(0, 120));
-  return "403 as expected";
+  // 来源 IP 不是身份凭据：未设置 TOKEN 时 /api/metrics 不区分来源 IP，无 XFF 与伪造 XFF 都必须 403 PROTECTED。
+  // 先验证无 XFF 的基线，否则「只在带 XFF 时才 403」的开放实例会被旧断言误放行。
+  const plain = await request("/api/metrics");
+  const plainBody = parseJson(plain.text);
+  if (plain.res.status === 401) {
+    if (!plainBody || plainBody.code !== "TOKEN_REQUIRED") {
+      throw new Error("无 X-Forwarded-For 返回 401 但业务码不是 TOKEN_REQUIRED: " + plain.text.slice(0, 120));
+    }
+    return "skip: TOKEN 已配置（无口令 401 TOKEN_REQUIRED）";
+  }
+  if (plain.res.status !== 403) {
+    throw new Error("无 X-Forwarded-For 期望 403，实际 " + plain.res.status + " " + plain.text.slice(0, 120));
+  }
+  if (!plainBody || plainBody.code !== "PROTECTED") {
+    throw new Error("无 X-Forwarded-For 返回 403 但业务码不是 PROTECTED: " + plain.text.slice(0, 120));
+  }
+  const spoofed = await request("/api/metrics", { headers: { "x-forwarded-for": "203.0.113.9" } });
+  const spoofedBody = parseJson(spoofed.text);
+  if (spoofed.res.status !== 403) {
+    throw new Error("带 X-Forwarded-For 期望 403，实际 " + spoofed.res.status + " " + spoofed.text.slice(0, 120));
+  }
+  if (!spoofedBody || spoofedBody.code !== "PROTECTED") {
+    throw new Error("带 X-Forwarded-For 返回 403 但业务码不是 PROTECTED: " + spoofed.text.slice(0, 120));
+  }
+  return "无/伪造 XFF 均 403 PROTECTED";
 });
 
 await check("alerts", async () => {

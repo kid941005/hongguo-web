@@ -156,6 +156,9 @@ function mockStreamResponse(chunks, headersInit = {}) {
     getReader() {
       return {
         async read() {
+          // 真实网络流的每个分块是异步到达的；同步 resolve 会让 Node 22 在一次微任务链里
+          // 提前把输入全部读完，掩盖解压超限后取消底层 reader 的路径。
+          await new Promise((resolve) => setImmediate(resolve));
           if (stats.reads >= chunks.length) return { done: true, value: undefined };
           const value = chunks[stats.reads];
           stats.reads += 1;
@@ -315,7 +318,7 @@ test("P2-02 scheduleRestart 真正重启前复核 safe，忙时等待并于空�
   } finally { timers.restore(); }
 });
 
-test("P2-03 ready 确认落盘失败抛错且不启动健康计时，重启后保持新版本", async () => {
+test("P2-03 ready 确认落盘失败抛错且不启动健康计时，观察窗口未完成前重启回滚旧版本", async () => {
   const fx = fixture();
   const release = makeRelease("0.19.0", "// v019\n");
   const fetchImpl = releaseFetch(release);
@@ -355,12 +358,68 @@ test("P2-03 ready 确认落盘失败抛错且不启动健康计时，重启后�
   const up3 = fx.makeUpdater();
   const pre3 = await up3.preflight();
   assert.equal(pre3.pending, false);
-  assert.equal(up3.status().applied.length, 1);
-  assert.equal(up3.status().applied[0].version, "0.19.0");
+  assert.equal(pre3.rolledBack, true, "观察窗口未完整通过前重启必须回滚");
+  assert.equal(pre3.version, "0.19.0");
+  assert.equal(up3.status().applied.length, 0, "未完成观察窗口的补丁不得记为生效");
   assert.equal(up3.status().pending, null);
   assert.equal(fs.existsSync(fx.pendingFile), false);
   assert.equal(fs.existsSync(fx.markerFile), false);
-  assert.equal(fs.readFileSync(fx.appFile, "utf8"), release.code, "重启后保持新版本而非误回滚");
+  assert.equal(fs.readFileSync(fx.appFile, "utf8"), "// old version\n", "重启后必须回滚到旧版本");
+  const info3 = up3.updateInfo();
+  assert.equal(info3.available, true, "回滚后同一版本应重新可更新");
+  assert.equal(info3.version, "0.19.0");
+  const again = fx.makeUpdater({ fetchImpl, restart: () => {} });
+  const preAgain = await again.preflight();
+  assert.equal(preAgain.pending, false);
+  const retryTimers = createFakeTimers();
+  try { await again.applyNow(); } finally { retryTimers.restore(); }
+  assert.equal(fs.readFileSync(fx.appFile, "utf8"), release.code, "回滚后应能重新应用同一补丁");
+});
+
+test("P2-03 ready 观察窗口内健康探测失败立即回滚旧版本并请求重启", async () => {
+  const fx = fixture();
+  const release = makeRelease("0.19.0", "// v019\n");
+  const fetchImpl = releaseFetch(release);
+  const up1 = fx.makeUpdater({ fetchImpl, restart: () => {} });
+  const applyTimers = createFakeTimers();
+  try { await up1.applyNow(); } finally { applyTimers.restore(); }
+  assert.equal(fs.readFileSync(fx.appFile, "utf8"), release.code);
+  const restarts = [];
+  const logs = [];
+  const up2 = fx.makeUpdater({
+    logger: (line) => logs.push(String(line)),
+    restart: (reason) => { restarts.push(reason); },
+  });
+  const timers = createFakeTimers();
+  try {
+    const pre = await up2.preflight();
+    assert.equal(pre.pending, true);
+    assert.equal(pre.version, "0.19.0");
+    let probes = 0;
+    up2.ready({ healthCheck: async () => { probes += 1; return { ok: false, reason: "storage unavailable" }; } });
+    assert.equal(probes, 0, "健康探测应由观察计时器驱动，不应在 ready 内同步阻塞");
+    assert.equal(timers.pendingCount(), 1, "确认成功后应进入健康观察计时");
+    timers.advance(750);
+    assert.equal(await waitMicro(() => probes === 1 && up2.status().pending === null), true, "首次观察探测应在计时器到点后执行并立即回滚");
+    assert.equal(up2.status().applied.length, 0, "健康检查失败的补丁不得记为生效");
+    assert.equal(fs.readFileSync(fx.appFile, "utf8"), "// old version\n", "健康检查失败必须还原旧版本文件");
+    timers.advance(600);
+    assert.equal(restarts.length, 1, "回滚后应在重启闸门延迟后请求重启");
+    assert.equal(restarts[0], "health_check_failed");
+    assert.equal(up2.status().pending, null);
+    assert.equal(fs.existsSync(fx.pendingFile), false);
+    assert.equal(fs.existsSync(fx.markerFile), false);
+    const boot = up2.status().lastBoot;
+    assert.equal(boot && boot.rolledBack, true);
+    assert.equal(boot && boot.reason, "health_check_failed");
+    assert.equal(logs.some((line) => line.includes("health_check_failed")), true);
+    assert.equal(logs.some((line) => line.includes("rollback_ok")), true);
+    assert.equal(logs.some((line) => line.includes("ota_healthy")), false);
+    assert.equal(timers.pendingCount(), 0, "回滚后不应残留观察或重试定时器");
+    const info = up2.updateInfo();
+    assert.equal(info.available, true, "健康失败回滚后同一版本应重新可更新");
+    assert.equal(info.version, "0.19.0");
+  } finally { timers.restore(); }
 });
 
 test("P2-03 markHealthy 保存失败不生效，成功幂等且崩溃恢复不重复 applied", async () => {
@@ -568,8 +627,7 @@ test("P2-04 fetchBuffer 对 1 字节 gzip 分块仍按解压后大小拒绝", as
   assert.equal(thrown.code, "UPDATE_DOWNLOAD");
   assert.equal(thrown.message, "下载内容超过大小上限", `实际错误：${thrown.message}`);
   assert.equal(stats.arrayBufferCalls, 0);
-  assert.equal(stats.destroyed, true);
-  assert.equal(stats.bodyDestroyed, true);
+  assert.equal(await waitMicro(() => stats.cancelled && stats.destroyed && stats.bodyDestroyed), true, "超限必须取消底层流并 destroy 响应：" + JSON.stringify(stats));
 });
 
 test("P2-04 fetchBuffer 声明 content-length 超限立即 destroy 且不读取 body", async () => {
@@ -591,7 +649,9 @@ test("P2-04 fetchBuffer 声明 content-length 超限立即 destroy 且不读取 
 test("P2-04 downloadFile 解压炸弹超限早停、取消并报补丁包超限", async () => {
   const fx = fixture();
   const release = makeRelease("0.19.0");
-  const bomb = zlib.gzipSync(Buffer.alloc(65 * 1024 * 1024, 0x30), { level: 1 });
+  // 解压后 256MB，远超 64MB 补丁上限；压缩输入只占约 1/4 就会被触发上限，
+  // 这样在任意 Node 版本的调度下都能验证提前停止读取并取消底层流。
+  const bomb = zlib.gzipSync(Buffer.alloc(256 * 1024 * 1024, 0x30), { level: 1 });
   assert.equal(bomb.length < 2 * 1024 * 1024, true);
   const chunks = [];
   for (let offset = 0; offset < bomb.length; offset += 16 * 1024) chunks.push(bomb.subarray(offset, offset + 16 * 1024));

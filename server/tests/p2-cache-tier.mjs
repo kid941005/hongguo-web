@@ -1,5 +1,7 @@
 #!/usr/bin/env node
-// P2-12 专项回归：episode-cache 以「上游实际返回档位」作为缓存实体，wanted 作为别名。
+// P2-12 专项回归：episode-cache 以「上游实际返回档位」作为缓存实体。
+// F02 契约：显式档只命中同名实际档；aliases 只记录真实 actual（wanted 仅作来源记录，不参与命中）；
+// auto/compat 只接受可浏览器直放的非 VVC 编码（显式 allowVvc 才放宽）；meta 必须带 policyVersion。
 // 仅依赖 Node 内置模块与被测模块；可重复运行，失败退出非零。
 //
 // 基线对照：EPISODE_CACHE_MODULE=<baseline>/server/episode-cache.mjs node server/tests/p2-cache-tier.mjs
@@ -15,6 +17,7 @@ const modulePath = process.env.EPISODE_CACHE_MODULE
   ? path.resolve(process.env.EPISODE_CACHE_MODULE)
   : path.resolve(HERE, "..", "episode-cache.mjs");
 const { createEpisodeCache } = await import(pathToFileURL(modulePath).href);
+const POLICY_VERSION = 2;
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "hg-p2-cache-"));
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -53,7 +56,8 @@ function makeProvider(handler) {
       return {
         total: bytes.length,
         quality: spec.quality,
-        codec: spec.codec || "h264",
+        // 显式给出的空串保持为空（用于构造 codec 未知的实体）；未给出才用 stub 默认 h264。
+        codec: spec.codec !== undefined ? spec.codec : "h264",
         channel: "stub",
         async chunk(start, end) {
           if (spec.chunkDelayMs) await sleep(spec.chunkDelayMs);
@@ -109,12 +113,18 @@ test("报告场景事实：连续两次 prewarm(1080p) 实际 720p 后的 fills/
     + " files=[" + files.join(",") + "]"
     + " open1080=" + Boolean(opens["1080p"]) + " open720=" + Boolean(opens["720p"]) + " openAuto=" + Boolean(opens.auto);
   assert.equal(st.fills, 1, "fills 不应增长（" + fact + "）");
-  assert.equal(st.hits, 4, "二次预热 1 + 三次 open 共 4 hits（" + fact + "）");
-  assert.equal(provider.calls.length, 1, "二次预热不应再请求上游（" + fact + "）");
+  assert.equal(st.hits, 3, "二次预热复用 1 + open(720p)/open(auto) 各 1 共 3 hits（" + fact + "）");
+  assert.equal(st.misses, 3, "两次 prewarm(1080p) 均不命中 1080p + open(1080p) 共 3 misses（" + fact + "）");
+  assert.equal(provider.calls.length, 2, "二次 prewarm(1080p) 不得复用 720p 冒充 1080p，需重新解析上游（" + fact + "）");
   assert.deepEqual(files, ["123456.720p.json", "123456.720p.mp4"], "目录只应有一份实际档实体（" + fact + "）");
-  for (const wanted of ["1080p", "720p", "auto"]) {
-    assert.equal(opens[wanted] && opens[wanted].quality, "720p", "open(" + wanted + ") 应命中实际 720p（" + fact + "）");
-  }
+  assert.equal(opens["1080p"], null, "open(1080p) 不得命中实际 720p 的实体（" + fact + "）");
+  assert.equal(opens["720p"] && opens["720p"].quality, "720p", "open(720p) 应命中实际 720p（" + fact + "）");
+  assert.equal(opens.auto && opens.auto.quality, "720p", "open(auto) 应命中实际 720p（" + fact + "）");
+  const meta = readMeta(dir, "123456.720p");
+  assert.equal(meta.wanted, "1080p", "meta.wanted 仅记录来源 wanted");
+  assert.equal(meta.actual, "720p");
+  assert.deepEqual(meta.aliases, ["720p"], "aliases 只反映真实 actual，不含 wanted 1080p/auto");
+  assert.equal(meta.policyVersion, POLICY_VERSION, "meta 必须带当前 policyVersion");
 });
 
 test("回落档：wanted 1080p 实际 720p 只落一份有效文件，二次 prewarm/open 命中", async () => {
@@ -138,7 +148,8 @@ test("回落档：wanted 1080p 实际 720p 只落一份有效文件，二次 pre
   assert.equal(meta.wanted, "1080p", "meta 记录原始 wanted");
   assert.equal(meta.actual, "720p", "meta 记录实际 actual");
   assert.equal(meta.quality, "720p", "meta.quality 兼容字段为实际档位");
-  assert.ok(Array.isArray(meta.aliases) && meta.aliases.includes("1080p") && meta.aliases.includes("720p"), "meta.aliases 记录别名");
+  assert.deepEqual(meta.aliases, ["720p"], "aliases 只记录真实 actual，1080p 回落不写成别名");
+  assert.equal(meta.policyVersion, POLICY_VERSION, "meta 带当前 policyVersion");
   let st = cache.stats();
   assert.equal(st.fills, 1, "首次 fills=1");
   assert.equal(st.hits, 0, "首次无命中");
@@ -146,32 +157,33 @@ test("回落档：wanted 1080p 实际 720p 只落一份有效文件，二次 pre
 
   await sleep(20);
   const second = await cache.prewarm("123456", "1080p");
-  assert.equal(second && second.quality, "720p", "二次 prewarm 命中实际档位条目");
+  assert.equal(second && second.quality, "720p", "二次 prewarm 重新解析上游后复用实际档位条目");
   st = cache.stats();
   assert.equal(st.fills, 1, "二次 prewarm 不增加 fills");
-  assert.equal(st.hits, 1, "二次 prewarm 计入一次命中");
-  assert.equal(provider.calls.length, 1, "二次 prewarm 不再打上游");
+  assert.equal(st.hits, 1, "二次 prewarm 复用实际 720p 实体计一次命中");
+  assert.equal(provider.calls.length, 2, "1080p 无有效实体，二次 prewarm 需向上游重新确认实际档");
   assert.deepEqual(listDir(dir), expected, "二次预热后目录不变且无 wanted 废文件");
 
-  for (const wanted of ["1080p", "720p", "auto"]) {
+  assert.equal(await cache.open("123456", "1080p"), null, "open(1080p) 不得经 wanted 别名命中 720p 回落实体");
+  for (const wanted of ["720p", "auto"]) {
     const entry = await cache.open("123456", wanted);
     assert.equal(entry && entry.quality, "720p", "open(" + wanted + ") 命中实际 720p");
     await expectBytes(entry, B720, "open(" + wanted + ")");
   }
   st = cache.stats();
   assert.equal(st.fills, 1, "open 命中不增加 fills");
-  assert.equal(st.hits, 4, "二次预热 1 + open 3 命中");
+  assert.equal(st.hits, 3, "二次预热 1 + open(720p)/open(auto) 2 命中");
   assert.equal(await cache.open("123456", "540p"), null, "不同显式档 540p 不串内容");
   assert.equal(await cache.open("123456", "compat"), null, "不同显式档 compat 不串内容");
   st = cache.stats();
-  assert.equal(st.misses, 3, "首次预热的 1 次未命中 + 两个显式档未命中");
-  assert.equal(st.hits, 4, "未命中不增加 hits");
+  assert.equal(st.misses, 5, "两次 prewarm(1080p) + open(1080p) + open(540p) + open(compat) 共 5 misses");
+  assert.equal(st.hits, 3, "未命中不增加 hits");
   assert.equal(st.fills, 1, "未命中不增加 fills");
-  assert.equal(provider.calls.length, 1, "未命中不自行请求上游");
+  assert.equal(provider.calls.length, 2, "open 未命中不自行请求上游，仅两次 prewarm 各解析一次");
   assert.deepEqual(listDir(dir), expected, "全程目录只有一份实际档位文件");
 });
 
-test("兼容集：compat 独立存放，wanted 1080p 回落 compat 可别名命中但不串显式档", async () => {
+test("兼容集：compat 独立存放，wanted 1080p 回落 compat 不写成别名、不串显式档", async () => {
   {
     const dir = dirFor("compat-direct");
     const BCompat = mp4("c");
@@ -185,7 +197,8 @@ test("兼容集：compat 独立存放，wanted 1080p 回落 compat 可别名命�
     const meta = readMeta(dir, "200.compat");
     assert.equal(meta.actual, "compat");
     assert.equal(meta.wanted, "compat");
-    assert.ok(meta.aliases.includes("compat"));
+    assert.deepEqual(meta.aliases, ["compat"], "aliases 只含真实 actual compat");
+    assert.equal(meta.policyVersion, POLICY_VERSION);
     assert.equal((await cache.open("200", "compat") || {}).quality, "compat", "open(compat) 命中");
     assert.equal((await cache.open("200", "auto") || {}).quality, "compat", "open(auto) 命中兼容集");
     assert.equal(await cache.open("200", "1080p"), null, "compat 缓存不被显式 1080p 误用");
@@ -215,31 +228,36 @@ test("兼容集：compat 独立存放，wanted 1080p 回落 compat 可别名命�
     const meta = readMeta(dir, "201.compat");
     assert.equal(meta.wanted, "1080p");
     assert.equal(meta.actual, "compat");
-    assert.ok(meta.aliases.includes("1080p") && meta.aliases.includes("compat"));
-    assert.equal((await cache.open("201", "1080p") || {}).quality, "compat", "open(1080p) 经别名命中 compat");
+    assert.deepEqual(meta.aliases, ["compat"], "1080p 回落 compat 只记录真实 actual，不把 wanted 写成别名");
+    assert.equal(meta.policyVersion, POLICY_VERSION);
+    assert.equal(await cache.open("201", "1080p"), null, "open(1080p) 不得经别名命中 compat 回落实体");
     assert.equal((await cache.open("201", "compat") || {}).quality, "compat", "open(compat) 按实际档命中");
     assert.equal((await cache.open("201", "auto") || {}).quality, "compat", "open(auto) 命中 compat");
     assert.equal(await cache.open("201", "720p"), null, "open(720p) 不串用 compat 内容");
     const again = await cache.prewarm("201", "1080p");
     assert.equal(again.quality, "compat");
-    assert.equal(cache.stats().fills, 1, "compat 回落二次预热不增长 fills");
-    assert.equal(provider.calls.length, 1);
+    assert.equal(cache.stats().fills, 1, "compat 回落二次预热不增长 fills（复用已有 compat 实体）");
+    assert.equal(provider.calls.length, 2, "二次 prewarm(1080p) 重新解析上游后复用 compat 实体");
     await sleep(20);
     const real720 = await cache.prewarm("201", "720p");
     assert.equal(real720.quality, "720p");
     await expectBytes(real720, B720, "显式 720p 真正落 720p");
     assert.equal(cache.stats().fills, 2, "新增真实 720p 档才 fill");
     assert.deepEqual(listDir(dir), ["201.720p.json", "201.720p.mp4", "201.compat.json", "201.compat.mp4"], "compat 与 720p 各一份实际档文件");
-    const hit1080 = await cache.open("201", "1080p");
-    assert.equal(hit1080.quality, "compat", "1080p 仍命中其原实际 compat 别名");
-    await expectBytes(hit1080, BCompat, "1080p 别名内容不串成 720p");
+    assert.equal(await cache.open("201", "1080p"), null, "真实 720p 落盘后 open(1080p) 仍不命中（不回落、不串档）");
     const hit720 = await cache.open("201", "720p");
     assert.equal(hit720.quality, "720p");
     await expectBytes(hit720, B720, "720p 命中真实 720p 内容");
+    const hitAuto = await cache.open("201", "auto");
+    assert.equal(hitAuto.quality, "720p", "open(auto) 优先具体实际档 720p 而非 compat");
+    await expectBytes(hitAuto, B720, "open(auto) 返回真实 720p 内容");
+    const hitCompat = await cache.open("201", "compat");
+    assert.equal(hitCompat.quality, "compat");
+    await expectBytes(hitCompat, BCompat, "open(compat) 仍命中 compat 内容");
   }
 });
 
-test("自动档与 actual=auto：auto 只按实际档存放，不冒充显式档", async () => {
+test("自动档与 actual=auto：auto 只按实际档存放；未知/空编码不被 auto 直放", async () => {
   const dir = dirFor("auto-720");
   const B720 = mp4("7");
   const B1080 = mp4("8");
@@ -258,7 +276,8 @@ test("自动档与 actual=auto：auto 只按实际档存放，不冒充显式档
   const meta = readMeta(dir, "300.720p");
   assert.equal(meta.wanted, "auto");
   assert.equal(meta.actual, "720p");
-  assert.ok(meta.aliases.includes("auto") && meta.aliases.includes("720p"));
+  assert.deepEqual(meta.aliases, ["720p"], "auto 预热只记录真实 actual 720p，不写 auto 别名");
+  assert.equal(meta.policyVersion, POLICY_VERSION);
   assert.equal(cache.stats().fills, 1);
   assert.equal((await cache.open("300", "auto") || {}).quality, "720p", "open(auto) 命中");
   assert.equal((await cache.open("300", "720p") || {}).quality, "720p", "open(720p) 按实际档命中");
@@ -303,7 +322,10 @@ test("自动档与 actual=auto：auto 只按实际档存放，不冒充显式档
     const metaAuto = readMeta(dir2, "301.auto");
     assert.equal(metaAuto.wanted, "auto");
     assert.equal(metaAuto.actual, "auto");
-    assert.equal((await cache2.open("301", "auto") || {}).quality, "auto", "open(auto) 命中 actual=auto");
+    assert.equal(metaAuto.codec, "", "该实体 codec 为空");
+    assert.equal(metaAuto.policyVersion, POLICY_VERSION);
+    assert.deepEqual(metaAuto.aliases, ["auto"]);
+    assert.equal(await cache2.open("301", "auto"), null, "codec 未知/空的 actual=auto 实体不得被 open(auto) 当可直放内容命中");
     assert.equal(await cache2.open("301", "720p"), null, "actual=auto 不被显式 720p 误用");
     assert.equal(await cache2.open("301", "1080p"), null, "actual=auto 不被显式 1080p 误用");
     await sleep(20);
@@ -313,12 +335,15 @@ test("自动档与 actual=auto：auto 只按实际档存放，不冒充显式档
     const meta540 = readMeta(dir2, "301.540p");
     assert.equal(meta540.wanted, "540p");
     assert.equal(meta540.actual, "540p");
+    assert.deepEqual(meta540.aliases, ["540p"]);
+    assert.equal(meta540.policyVersion, POLICY_VERSION);
     assert.equal((await cache2.open("301", "540p") || {}).quality, "540p", "open(540p) 命中");
     const autoHit = await cache2.open("301", "auto");
-    assert.equal(autoHit.quality, "540p", "open(auto) 优先具体实际档而非未知 auto");
+    assert.equal(autoHit && autoHit.quality, "540p", "open(auto) 命中可直放 h264 的 540p，跳过未知编码的 auto 实体");
     await expectBytes(autoHit, B540, "open(auto) 返回 540p 内容");
     assert.equal(await cache2.open("301", "720p"), null, "显式 720p 仍不被未知档或 540p 冒充");
     assert.equal(cache2.stats().fills, 2);
+    assert.equal((await cache2.open("301", "auto", { allowVvc: true }) || {}).quality, "540p", "allowVvc 只放宽 VVC 限制，不改变 auto 的画质优先顺序");
   }
 });
 
@@ -378,7 +403,8 @@ test("别名与 LRU、maxFiles/maxBytes 淘汰、TTL 过期、clear 清理、统
   await cache.prewarm("602", "720p");
   assert.equal(cache.stats().entries, 2, "两集后 entries=2");
   await sleep(40);
-  assert.ok(await cache.open("601", "1080p"), "通过 wanted 别名访问 601 应命中");
+  assert.ok(await cache.open("601", "720p"), "通过真实实际档访问 601 应命中并刷新 LRU");
+  assert.equal(await cache.open("601", "1080p"), null, "wanted 1080p 不是别名，不命中实际 720p");
   await sleep(40);
   await cache.prewarm("603", "1080p");
   let st = cache.stats();
@@ -386,16 +412,15 @@ test("别名与 LRU、maxFiles/maxBytes 淘汰、TTL 过期、clear 清理、统
   assert.equal(st.entries, 2, "超过 maxFiles 后 entries=2");
   assert.deepEqual(listDir(dir), ["601.720p.json", "601.720p.mp4", "603.540p.json", "603.540p.mp4"], "LRU 淘汰最久未用的 602，别名 601 仍完整保留");
   assert.equal(await cache.open("602", "720p"), null, "被淘汰集不再命中");
-  const hitA1080 = await cache.open("601", "1080p");
-  assert.equal(hitA1080 && hitA1080.quality, "720p", "淘汰后别名 1080p 仍命中 601 实际 720p");
-  await expectBytes(hitA1080, A720, "淘汰后别名内容一致");
+  assert.equal(await cache.open("601", "1080p"), null, "淘汰后 open(1080p) 仍不命中 601 实际 720p");
   assert.equal((await cache.open("601", "720p") || {}).quality, "720p", "实际档 720p 命中");
+  await expectBytes(await cache.open("601", "720p"), A720, "淘汰后实际档内容一致");
   assert.equal((await cache.open("601", "auto") || {}).quality, "720p", "auto 命中");
   const beforeFills = cache.stats().fills;
   const beforeHits = cache.stats().hits;
   await cache.prewarm("601", "1080p");
-  assert.equal(cache.stats().fills, beforeFills, "淘汰后再次预热别名仍命中不 fill");
-  assert.equal(cache.stats().hits, beforeHits + 1, "此次预热记一次 hit");
+  assert.equal(cache.stats().fills, beforeFills, "淘汰后再次预热 1080p 复用实际 720p 实体不 fill");
+  assert.equal(cache.stats().hits, beforeHits + 1, "此次预热经复用记一次 hit");
 
   const clearedCount = await cache.clear();
   assert.equal(clearedCount, 4, "clear 删除 2 个实体的 mp4+json 共 4 个文件");
@@ -403,11 +428,12 @@ test("别名与 LRU、maxFiles/maxBytes 淘汰、TTL 过期、clear 清理、统
   assert.equal(st.entries, 0, "clear 后 entries=0");
   assert.equal(st.cleared, 4, "clear 统计删除数量");
   assert.deepEqual(listDir(dir), [], "clear 后目录为空（含别名指向的实体）");
-  assert.equal(await cache.open("601", "1080p"), null, "clear 后别名不再命中");
+  assert.equal(await cache.open("601", "1080p"), null, "clear 后 1080p 不命中");
+  assert.equal(await cache.open("601", "720p"), null, "clear 后实际档不再命中");
   await cache.prewarm("601", "1080p");
   assert.equal(cache.stats().fills, 4, "clear 后重新预热正常 fill");
   assert.equal(cache.stats().entries, 1, "重新 fill 后 entries=1");
-  assert.equal((await cache.open("601", "1080p") || {}).quality, "720p");
+  assert.equal((await cache.open("601", "720p") || {}).quality, "720p");
 
   {
     const dir2 = dirFor("bytes");
@@ -421,7 +447,8 @@ test("别名与 LRU、maxFiles/maxBytes 淘汰、TTL 过期、clear 清理、统
     const st2 = cache2.stats();
     assert.equal(st2.entries, 1, "maxBytes=200 只容得下一个 128 字节实体");
     assert.deepEqual(listDir(dir2), ["612.720p.json", "612.720p.mp4"], "超 maxBytes 淘汰旧的别名实体");
-    assert.equal(await cache2.open("611", "1080p"), null, "maxBytes 淘汰后旧别名不命中");
+    assert.equal(await cache2.open("611", "720p"), null, "maxBytes 淘汰后旧实体实际档不命中");
+    assert.equal(await cache2.open("611", "1080p"), null, "maxBytes 淘汰后旧 wanted 也不命中");
     assert.equal((await cache2.open("612", "720p") || {}).quality, "720p", "新实体可命中");
     void Y720;
   }
@@ -433,9 +460,10 @@ test("别名与 LRU、maxFiles/maxBytes 淘汰、TTL 过期、clear 清理、统
     const cache3 = makeCache("ttl", provider3, { ttlMs: 80 });
     await cache3.prewarm("621", "1080p");
     assert.equal(cache3.stats().entries, 1);
-    assert.equal((await cache3.open("621", "1080p") || {}).quality, "720p", "TTL 内别名命中");
+    assert.equal((await cache3.open("621", "720p") || {}).quality, "720p", "TTL 内实际档命中");
     await sleep(180);
-    assert.equal(await cache3.open("621", "1080p"), null, "TTL 过期后别名不命中");
+    assert.equal(await cache3.open("621", "720p"), null, "TTL 过期后实际档不命中");
+    assert.equal(await cache3.open("621", "1080p"), null, "TTL 过期后 wanted 1080p 也不命中");
     let st3 = cache3.stats();
     assert.equal(st3.expired, 1, "TTL 过期计数");
     assert.equal(st3.entries, 0, "TTL 过期删除后 entries 同步归零");
@@ -457,7 +485,7 @@ test("别名与 LRU、maxFiles/maxBytes 淘汰、TTL 过期、clear 清理、统
   }
 });
 
-test("旧版 meta（文件位于 wanted 名下）向后兼容读取，不重复 fill", async () => {
+test("旧版 meta（无 policyVersion）失效：不命中且被清理，重新预热按实际档重建", async () => {
   const dir = dirFor("legacy");
   const B720 = mp4("7");
   const bytes = B720;
@@ -467,17 +495,26 @@ test("旧版 meta（文件位于 wanted 名下）向后兼容读取，不重复 
   }));
   const provider = makeProvider(async () => ({ quality: "720p", bytes }));
   const cache = makeCache("legacy", provider);
-  const e1080 = await cache.open("605", "1080p");
-  assert.equal(e1080 && e1080.quality, "720p", "旧版 wanted=1080p/actual=720p 可被 open(1080p) 读取");
-  await expectBytes(e1080, bytes, "旧版内容");
-  assert.equal((await cache.open("605", "720p") || {}).quality, "720p", "旧版条目可按实际 720p 读取");
-  assert.equal((await cache.open("605", "auto") || {}).quality, "720p", "旧版条目可被 auto 读取");
+  assert.equal(await cache.open("605", "1080p"), null, "无 policyVersion 的旧版 wanted=1080p 实体不得被 open(1080p) 读取");
+  assert.equal(await cache.open("605", "720p"), null, "旧版实体（位于 1080p 名下）不得被 open(720p) 读取");
+  assert.equal(await cache.open("605", "auto"), null, "旧版实体不得被 auto 读取");
   assert.equal(await cache.open("605", "540p"), null, "旧版条目不串给 540p");
-  await cache.prewarm("605", "1080p");
-  assert.equal(cache.stats().fills, 0, "旧版条目二次预热不 fill");
-  assert.equal(provider.calls.length, 0, "旧版条目二次预热不打上游");
-  assert.equal(cache.stats().hits, 4, "旧版读取均计命中");
-  assert.deepEqual(listDir(dir), ["605.1080p.json", "605.1080p.mp4"], "读取旧版条目不改动其文件");
+  assert.deepEqual(listDir(dir), [], "读取旧版实体时即删除其 mp4/json，不占新策略缓存");
+  assert.equal(cache.stats().hits, 0, "旧版实体不计命中");
+  assert.equal(cache.stats().fills, 0, "尚未重建不计 fill");
+  const rebuilt = await cache.prewarm("605", "1080p");
+  assert.equal(rebuilt && rebuilt.quality, "720p", "重新预热按上游实际档 720p 重建");
+  await expectBytes(rebuilt, bytes, "重建内容");
+  assert.equal(cache.stats().fills, 1, "重建计一次 fill");
+  assert.equal(provider.calls.length, 1, "旧版失效后重新预热需请求上游一次");
+  assert.deepEqual(listDir(dir), ["605.720p.json", "605.720p.mp4"], "按实际档 720p 落新实体，带 policyVersion");
+  const meta = readMeta(dir, "605.720p");
+  assert.equal(meta.policyVersion, POLICY_VERSION);
+  assert.equal(meta.actual, "720p");
+  assert.deepEqual(meta.aliases, ["720p"]);
+  assert.equal(await cache.open("605", "1080p"), null, "重建后 open(1080p) 仍不命中实际 720p");
+  assert.equal((await cache.open("605", "720p") || {}).quality, "720p", "重建后 open(720p) 命中");
+  assert.equal((await cache.open("605", "auto") || {}).quality, "720p", "重建后 open(auto) 命中");
 });
 
 test("并发预热同集不同 wanted 且实际档相同：只落一份文件、只计一次 fill", async () => {
@@ -494,12 +531,14 @@ test("并发预热同集不同 wanted 且实际档相同：只落一份文件、
   assert.deepEqual(listDir(dir), ["700.720p.json", "700.720p.mp4"], "并发后仅一份实际档文件且无 .part 残留");
   const meta = readMeta(dir, "700.720p");
   assert.equal(meta.actual, "720p");
-  assert.ok(meta.aliases.includes("1080p") && meta.aliases.includes("720p"), "并发后别名合并完整");
+  assert.deepEqual(meta.aliases, ["720p"], "并发后 aliases 只记录真实 actual，不合并 wanted 1080p");
+  assert.equal(meta.policyVersion, POLICY_VERSION);
   assert.ok(["1080p", "720p"].includes(meta.wanted), "meta.wanted 为其中一个原始 wanted");
-  assert.equal((await cache.open("700", "1080p") || {}).quality, "720p");
+  assert.equal(await cache.open("700", "1080p"), null, "并发预热实际 720p 后 open(1080p) 不命中");
   assert.equal((await cache.open("700", "720p") || {}).quality, "720p");
   assert.equal((await cache.open("700", "auto") || {}).quality, "720p");
   assert.ok(provider.calls.length <= 2, "最多各 wanted 解析一次上游");
+  assert.equal(cache.stats().fills, 1, "并发同实际档只 fill 一次");
 });
 
 test("上游失败不落残片/元数据、不增加 fills；重试成功落实际档", async () => {
@@ -521,7 +560,12 @@ test("上游失败不落残片/元数据、不增加 fills；重试成功落实�
   assert.equal(entry.quality, "720p");
   assert.equal(cache.stats().fills, 1);
   assert.deepEqual(listDir(dir), ["800.720p.json", "800.720p.mp4"], "重试按实际档落盘");
-  assert.equal((await cache.open("800", "1080p") || {}).quality, "720p");
+  const meta = readMeta(dir, "800.720p");
+  assert.equal(meta.policyVersion, POLICY_VERSION);
+  assert.equal(meta.actual, "720p");
+  assert.deepEqual(meta.aliases, ["720p"], "失败重试落实际档后 aliases 只含真实 actual");
+  assert.equal(await cache.open("800", "1080p"), null, "重试成功实际 720p 后 open(1080p) 不命中");
+  assert.equal((await cache.open("800", "720p") || {}).quality, "720p", "重试成功实际 720p 后 open(720p) 命中");
 });
 
 let passed = 0;

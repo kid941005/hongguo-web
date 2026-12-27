@@ -532,7 +532,9 @@ scenario('P3-5 合并前 probe 失败不得合并', async () => {
   });
 });
 
-scenario('P3-5 缺 meta 时仍强制 probe 并跳过转码不一致合并', async () => {
+scenario('P3-5 缺 meta 时仍强制 probe；关闭 compat 时跳过转码不一致合并', async () => {
+  const prevCompat = process.env.DOWNLOAD_MERGE_COMPAT;
+  process.env.DOWNLOAD_MERGE_COMPAT = '0';
   const kit = makeSpawnKit({
     probeFor: ({ base, n }) => {
       if (base.startsWith('002-')) {
@@ -554,6 +556,51 @@ scenario('P3-5 缺 meta 时仍强制 probe 并跳过转码不一致合并', asyn
     check(kit.ffmpegCalls.length === 0, '编码不一致时不得启动 ffmpeg 合并，实际 ' + kit.ffmpegCalls.length + ' 次');
     check(kit.probeCalls.length >= 4, '合并前应对两集重新强制 probe（下载探测+合并探测至少 4 次），实际 ' + kit.probeCalls.length + ' 次');
   });
+  if (prevCompat === undefined) delete process.env.DOWNLOAD_MERGE_COMPAT;
+  else process.env.DOWNLOAD_MERGE_COMPAT = prevCompat;
+});
+
+scenario('P3-5 #47 编码/分辨率不一致默认走 compat 归一化后合并', async () => {
+  let listContent = '';
+  const kit = makeSpawnKit({
+    probeFor: ({ base }) => {
+      if (base === 'CompatMix.mp4') return { codec: 'h264', width: 1280, height: 720, duration: 4 };
+      if (base.startsWith('001-')) return { codec: 'h264', width: 640, height: 360, duration: 2 };
+      if (base.startsWith('002-')) return { codec: 'hevc', width: 1280, height: 720, duration: 2 };
+      return { codec: 'h264', width: 640, height: 360, duration: 2 };
+    },
+    ffmpegFor: ({ n, args }) => {
+      if (n === 3) listContent = fs.readFileSync(args[args.indexOf('-i') + 1], 'utf8');
+      return { mode: 'success', write: Buffer.alloc(32), delayMs: 1 };
+    },
+  });
+  const catalog = catalogOf({ compatmix: { title: 'CompatMix', episodes: [{ id: 'm1', name: 'E1' }, { id: 'm2', name: 'E2' }] } });
+  const provider = successProvider({ m1: mp4Data('M1'), m2: mp4Data('M2') });
+  await withManager({ catalog, provider, kit }, async ({ manager }) => {
+    const created = await manager.create({ source: 'hongguo', id: 'compatmix', quality: 'auto' });
+    await waitUntil(() => ['done', 'failed'].includes(manager.get(created.id).status), 'compat 合并任务结束', 8000);
+    const task = manager.get(created.id);
+    check(task.merged.status === 'done', '混合编码/分辨率应归一化后合并为 done，实际 ' + task.merged.status + ' error=' + task.merged.error);
+    check(task.merged.mode === 'compat', '合并模式应标为 compat，实际 ' + task.merged.mode);
+    check(task.merged.duration === 4, '合并成品应校验为 4 秒，实际 ' + task.merged.duration);
+    check(kit.ffmpegCalls.length === 3, '两集应各归一化一次再 concat 一次，共 3 次 ffmpeg，实际 ' + kit.ffmpegCalls.length);
+    for (let i = 0; i < 2; i++) {
+      const call = kit.ffmpegCalls[i];
+      check(call.args.includes('libx264') && call.args.includes('aac') && call.args.includes('yuv420p'), '归一化应统一为 libx264/yuv420p/AAC：' + call.args.join(' '));
+      check(call.args.some((a) => String(a).startsWith('scale=1280:720:')), '目标分辨率应取最大分集的 1280x720：' + call.args.join(' '));
+      check(call.args.some((a) => String(a).includes('setsar=1') && String(a).includes('format=yuv420p')), '归一化滤镜应统一 SAR/像素格式');
+      check(call.args.some((a) => String(a).includes('anullsrc=r=48000:cl=stereo')), '无音轨分集应补 48k 双声道静音');
+    }
+    const concat = kit.ffmpegCalls[2];
+    check(concat.args.includes('concat') && concat.args.includes('copy'), '最后一步应对归一化文件 concat -c copy：' + concat.args.join(' '));
+    const listArg = concat.args[concat.args.indexOf('-i') + 1];
+    check(path.dirname(listArg) === task.dir && path.basename(listArg).startsWith('.concat-' + task.id + '-'), 'concat 清单应位于任务目录：' + listArg);
+    const normLines = listContent.trim().split(/\r?\n/);
+    check(normLines.length === 2 && normLines.every((line) => line.includes('.norm-')), 'concat 清单应只引用两个归一化临时文件：' + listContent);
+    const names = fs.readdirSync(task.dir);
+    check(!names.some((name) => name.startsWith('.norm-') || name.includes('.part.mp4') || name.endsWith('.txt')), '合并完成后不得残留归一化/分片/清单临时文件：' + JSON.stringify(names));
+    check(names.includes('CompatMix.mp4') && names.includes('001-E1.mp4') && names.includes('002-E2.mp4'), '应保留每集原文件并生成合并成品：' + JSON.stringify(names));
+  });
 });
 
 scenario('P3-5 合并后 probe 失败或零时长标失败不 done', async () => {
@@ -571,7 +618,7 @@ scenario('P3-5 合并后 probe 失败或零时长标失败不 done', async () =>
       const created = await manager.create({ source: 'hongguo', id: item.seriesId, quality: 'auto' });
       await waitUntil(() => ['done', 'failed'].includes(manager.get(created.id).status), item.title + ' 任务结束', 5000);
       const task = manager.get(created.id);
-      check(kit.ffmpegCalls.length === 1, item.title + ' 应实际执行 1 次合并 ffmpeg，实际 ' + kit.ffmpegCalls.length);
+      check(kit.ffmpegCalls.length === 1, item.title + ' 应实际执行 1 次合并 ffmpeg，实际 ' + kit.ffmpegCalls.length + '，merged=' + JSON.stringify(task.merged) + '，status=' + task.status + '，error=' + task.error);
       check(task.merged.status === 'failed', item.title + ' 合并后校验失败应 merged.status=failed，实际 ' + task.merged.status);
       check(/合并校验未通过/.test(task.merged.error), item.title + ' 应报告合并校验未通过，实际：' + task.merged.error);
       check(/合并失败：合并校验未通过/.test(task.error), item.title + ' 任务 error 应包含合并校验失败：' + task.error);

@@ -23,6 +23,31 @@ const QUALITY_RE = /^(?:auto|compat|1080p|720p|540p|480p|360p)$/;
 // 实际档位的固定顺序：open(auto) 优先具体实际档（画质最高者在前），compat/auto 作为兜底。
 const QUALITY_ORDER = ["1080p", "720p", "540p", "480p", "360p", "compat", "auto"];
 
+// 缓存策略版本（F02）：codec/真实档位语义或别名规则变化时递增。
+// meta.policyVersion 不等于当前版本的实体一律视为失效（不再命中，并在读取/清理时删除），
+// 避免旧版按 wanted 别名或未校验 codec 写下的缓存被新版本继续当有效条目。
+export const EPISODE_CACHE_POLICY_VERSION = 2;
+
+// 浏览器可直接解码的编码白名单（非 VVC）；auto/compat 的缓存命中只接受这些编码。
+const BROWSER_DIRECT_CODECS = new Set([
+  "h264", "avc", "avc1", "avc3",
+  "hevc", "h265", "h.265", "hvc1", "hev1",
+  "vp9", "vp09", "av1", "av01",
+]);
+
+export function normalizeCodec(codec) {
+  return String(codec || "").trim().toLowerCase();
+}
+
+export function isVvcCodec(codec) {
+  const value = normalizeCodec(codec);
+  return value === "vvc" || value === "vvc1" || value === "vvi1" || value === "h266" || value === "h.266";
+}
+
+export function isBrowserDirectCodec(codec) {
+  return BROWSER_DIRECT_CODECS.has(normalizeCodec(codec));
+}
+
 function normalizeQuality(value, fallback = "auto") {
   const quality = String(value || "").toLowerCase();
   if (QUALITY_RE.test(quality)) return quality;
@@ -30,27 +55,26 @@ function normalizeQuality(value, fallback = "auto") {
   return QUALITY_RE.test(fb) ? fb : "auto";
 }
 
-// 一个缓存的旧 meta 可能没有 aliases（v0.18.0 及之前按 wanted 命名、meta.quality 记实际档）。
-// 这里统一推导：显式别名 ∪ meta.wanted ∪ 实际档位。旧 meta 因此仍能按 wanted 与实际档读取。
-function aliasesOf(meta, actual) {
+// 缓存实体按「上游实际返回档位」命名与匹配。aliases 只记录实体自身的真实身份（actual），
+// 绝不再把请求参数 wanted（如 1080p 回落到 720p/compat 时的 1080p）写成别名，否则回落档会被误当成请求档。
+function aliasesOf(_meta, actual) {
   const set = new Set();
-  if (meta && Array.isArray(meta.aliases)) {
-    for (const item of meta.aliases) {
-      const quality = String(item || "").toLowerCase();
-      if (QUALITY_RE.test(quality)) set.add(quality);
-    }
-  }
-  if (meta) {
-    const wanted = String(meta.wanted || "").toLowerCase();
-    if (QUALITY_RE.test(wanted)) set.add(wanted);
-  }
   if (QUALITY_RE.test(actual)) set.add(actual);
   return set;
 }
 
 function candidateQualities(wanted) {
+  // auto 按实际画质从高到低选一份；显式档只认同名实际档实体，不跨档位/别名回退。
   if (wanted === "auto") return QUALITY_ORDER.slice();
-  return [wanted, ...QUALITY_ORDER.filter((quality) => quality !== wanted)];
+  return [wanted];
+}
+
+function codecAllowedFor(wanted, codec, allowVvc) {
+  if (allowVvc) return true;
+  // auto/compat 是浏览器直放路径：只接受非 VVC 的可直放编码，未知/空编码同样拒绝。
+  // 显式具体档（如 720p）允许 VVC 实体（转码器/显式 vvc=1 会用到），由调用方 stream.mjs 再校验编码。
+  if (wanted === "auto" || wanted === "compat") return isBrowserDirectCodec(codec);
+  return true;
 }
 
 function envInt(name, fallback, min = 0) {
@@ -81,6 +105,8 @@ export function createEpisodeCache({
   logger = console.log,
 } = {}) {
   let active = Boolean(enabled && provider);
+  // 单文件上限不得超过缓存总预算：否则刚写满的单个文件会被自己的收尾 cleanup 立刻淘汰。
+  maxFileBytes = Math.max(1, Math.min(maxFileBytes, maxBytes));
   let dirReady = false;
   let initPromise = null;
   const queue = [];
@@ -88,6 +114,8 @@ export function createEpisodeCache({
   // 同一集不同 wanted 可能落到同一个实际档实体（如 1080p 与 720p 都回落 720p）。
   // 下载段按集串行，避免并发重复写同一个实际档文件；只在下载期间持有，不阻塞 open。
   const epLocks = new Map();
+  // 正在落盘/写 meta 的完整文件：cleanup 必须跳过，避免把刚 rename 出来的文件当 LRU 淘汰。
+  const pendingFiles = new Set();
   let running = 0;
   const metrics = {
     hits: 0,
@@ -177,15 +205,25 @@ export function createEpisodeCache({
   }
 
   // 读一个缓存文件并校验。缓存实体按「上游实际返回档位」存放：文件名 id.<actual>.mp4，
-  // meta 记录 wanted/actual/aliases。wanted 可以是实际档、该实体记录过的别名，或 auto（任意实际档）。
-  async function readValid(file, metaFile, wanted) {
+  // meta 记录 wanted/actual/codec/policyVersion。显式档只接受 actual===wanted；auto 才跨实际档挑选。
+  // 失效策略（旧 policyVersion / codec 不符）不命中；旧版实体在读取时顺手删除，避免继续占用 LRU 预算。
+  async function readValid(file, metaFile, wanted, options = {}) {
+    const allowVvc = options && options.allowVvc === true;
     try {
       const [rawMeta, stat] = await Promise.all([fsp.readFile(metaFile, "utf8"), fsp.stat(file)]);
       const meta = JSON.parse(rawMeta);
+      if (!meta || meta.policyVersion !== EPISODE_CACHE_POLICY_VERSION) {
+        if (meta) {
+          await removeFiles(file, metaFile);
+          metrics.entries = Math.max(0, metrics.entries - 1);
+        }
+        return null;
+      }
       if (!meta || Number(meta.bytes) !== stat.size || !stat.isFile()) return null;
       const actual = normalizeQuality(meta.actual || meta.quality || meta.wanted || "auto");
       const aliases = aliasesOf(meta, actual);
-      if (wanted !== "auto" && actual !== wanted && !aliases.has(wanted)) return null;
+      if (wanted !== "auto" && actual !== wanted) return null;
+      if (!codecAllowedFor(wanted, meta.codec, allowVvc)) return null;
       if (ttlMs > 0 && Date.now() - stat.mtimeMs > ttlMs) {
         metrics.expired += 1;
         await removeFiles(file, metaFile);
@@ -198,15 +236,15 @@ export function createEpisodeCache({
     }
   }
 
-  async function loadEntry(file, metaFile, wanted) {
-    const found = await readValid(file, metaFile, wanted);
+  async function loadEntry(file, metaFile, wanted, options = {}) {
+    const found = await readValid(file, metaFile, wanted, options);
     if (!found) return null;
     // 触碰 mtime 作为 LRU：清理时按最近使用淘汰，而不是按写入时间。
     await fsp.utimes(file, new Date(), new Date()).catch(() => {});
     return entryFrom(found.meta, file);
   }
 
-  async function open(epId, wanted) {
+  async function open(epId, wanted, options = {}) {
     if (!active) return null;
     const key = keyOf(epId, wanted);
     if (!key) return null;
@@ -216,11 +254,10 @@ export function createEpisodeCache({
       metrics.misses += 1;
       return null;
     }
-    // 按实际档实体查找：wanted 档位本身优先，其次才是带该 wanted 别名的实际档实体；
-    // auto 则按实际画质从高到低选一份（compat/未知 auto 垫底）。
+    // 显式档只查同名实际档实体；auto 按实际画质从高到低挑一份，并受 codec 策略过滤（默认拒绝 VVC）。
     for (const quality of candidateQualities(key.quality)) {
       const base = key.id + "." + quality;
-      const entry = await loadEntry(fileOf(base), metaOf(base), key.quality);
+      const entry = await loadEntry(fileOf(base), metaOf(base), key.quality, options);
       if (entry) {
         metrics.hits += 1;
         return entry;
@@ -242,25 +279,26 @@ export function createEpisodeCache({
     }
   }
 
-  // 上游实际档位已有有效实体（例如先前由别的 wanted 写入同一实际档）：只补别名并复用，不重复落盘。
-  async function reuseActual(job, actual) {
-    const order = [actual, ...QUALITY_ORDER.filter((quality) => quality !== actual)];
-    for (const quality of order) {
-      const base = job.epId + "." + quality;
-      const file = fileOf(base);
-      const metaFile = metaOf(base);
-      const found = await readValid(file, metaFile, actual);
-      if (!found || found.actual !== actual) continue;
-      const aliases = new Set(found.aliases);
-      aliases.add(actual);
-      aliases.add(job.wanted);
-      const meta = { ...found.meta, actual, quality: actual, aliases: Array.from(aliases) };
-      await writeMetaAtomic(metaFile, meta);
-      await fsp.utimes(file, new Date(), new Date()).catch(() => {});
-      metrics.hits += 1;
-      return entryFrom(meta, file);
-    }
-    return null;
+  // 上游实际档位已有有效实体（例如先前由别的 wanted 写入同一实际档）：只补真实身份并复用，不重复落盘。
+  // 只有实际档位与编码都一致才复用；不再把 job.wanted 写进别名（回落档不得冒充请求档）。
+  async function reuseActual(job, actual, codec) {
+    const base = job.epId + "." + actual;
+    const file = fileOf(base);
+    const metaFile = metaOf(base);
+    const found = await readValid(file, metaFile, actual, { allowVvc: true });
+    if (!found || found.actual !== actual) return null;
+    if (normalizeCodec(found.meta.codec) !== normalizeCodec(codec)) return null;
+    const meta = {
+      ...found.meta,
+      policyVersion: EPISODE_CACHE_POLICY_VERSION,
+      actual,
+      quality: actual,
+      aliases: [actual],
+    };
+    await writeMetaAtomic(metaFile, meta);
+    await fsp.utimes(file, new Date(), new Date()).catch(() => {});
+    metrics.hits += 1;
+    return entryFrom(meta, file);
   }
 
   async function withEpisodeLock(epId, task) {
@@ -284,7 +322,7 @@ export function createEpisodeCache({
 
   async function downloadLocked(job) {
     // 排队/等待同集锁期间别的请求可能已经写好了，先查一次，避免重复下载。
-    const existing = await open(job.epId, job.wanted);
+    const existing = await open(job.epId, job.wanted, { allowVvc: job.allowVvc === true });
     if (existing) return existing;
     const key = keyOf(job.epId, job.wanted);
     if (!key) throw new Error("缓存键无效");
@@ -301,18 +339,26 @@ export function createEpisodeCache({
       if (total > maxFileBytes) throw new Error("分集超过缓存单文件上限（" + maxFileBytes + " 字节）");
       // 缓存实体的身份是上游实际返回档位，而不是调用方 wanted（1080p 可回落 720p/compat/auto）。
       const actual = normalizeQuality(stream.quality, job.wanted);
-      const reused = await reuseActual(job, actual);
+      const reused = await reuseActual(job, actual, stream.codec);
       if (reused) return reused;
       const base = key.id + "." + actual;
       file = fileOf(base);
       metaFile = metaOf(base);
       tmp = file + "." + process.pid + "." + crypto.randomBytes(4).toString("hex") + ".part";
       handle = await fsp.open(tmp, "w");
+      pendingFiles.add(file);
       let offset = 0;
       while (offset < total) {
         const end = Math.min(offset + chunkSize - 1, total - 1);
+        const chunkAbort = new AbortController();
         const chunk = Buffer.from(
-          await withTimeout(stream.chunk(offset, end), 30000, "缓存分块读取超时")
+          await withTimeout(
+            stream.chunk(offset, end, { signal: chunkAbort.signal }),
+            30000,
+            "缓存分块读取超时",
+            "TIMEOUT",
+            { onTimeout: () => chunkAbort.abort() }
+          )
         );
         const want = end - offset + 1;
         if (chunk.length !== want) throw new Error("缓存分块长度不一致（" + chunk.length + "/" + want + "）");
@@ -332,8 +378,10 @@ export function createEpisodeCache({
       await fsp.rename(tmp, file);
       tmp = null;
       placed = true;
-      const aliases = job.wanted === actual ? [actual] : [job.wanted, actual];
+      // 别名只反映真实实际档身份；wanted 仅作为来源记录保留在 meta.wanted，绝不参与命中。
+      const aliases = [actual];
       const meta = {
+        policyVersion: EPISODE_CACHE_POLICY_VERSION,
         epId: job.epId,
         wanted: job.wanted,
         actual,
@@ -361,7 +409,7 @@ export function createEpisodeCache({
           reason: job.reason || "prewarm",
         })
       );
-      await cleanup();
+      await cleanup({ keep: file });
       return entryFrom(meta, file);
     } catch (error) {
       if (handle) await handle.close().catch(() => {});
@@ -378,6 +426,8 @@ export function createEpisodeCache({
         message: metrics.lastError,
       });
       throw error;
+    } finally {
+      if (file) pendingFiles.delete(file);
     }
   }
 
@@ -406,7 +456,7 @@ export function createEpisodeCache({
       return null;
     }
     const task = new Promise((resolve, reject) => {
-      queue.push({ epId: key.id, wanted: key.quality, reason: options.reason || "prewarm", resolve, reject });
+      queue.push({ epId: key.id, wanted: key.quality, reason: options.reason || "prewarm", allowVvc: options.allowVvc === true, resolve, reject });
       pump();
     });
     // 在把结果交还调用方之前清理 inflight：await 返回后马上再次 prewarm 会重新查缓存并计入命中，
@@ -434,7 +484,8 @@ export function createEpisodeCache({
     ]);
   }
 
-  async function cleanup() {
+  async function cleanup({ keep = null } = {}) {
+    const keepFiles = keep ? (Array.isArray(keep) ? keep : [keep]) : [];
     let names;
     try {
       names = await fsp.readdir(dir);
@@ -454,15 +505,26 @@ export function createEpisodeCache({
       }
       if (!name.endsWith(".mp4")) continue;
       const full = path.join(dir, name);
+      const metaPath = path.join(dir, name.slice(0, -4) + ".json");
       try {
         const stat = await fsp.stat(full);
-        entries.push({ name, base: name.slice(0, -4), file: full, meta: path.join(dir, name.slice(0, -4) + ".json"), size: stat.size, mtime: stat.mtimeMs });
+        if (!pendingFiles.has(full)) {
+          let version = -1;
+          try { version = JSON.parse(await fsp.readFile(metaPath, "utf8")).policyVersion; } catch {}
+          if (version !== EPISODE_CACHE_POLICY_VERSION) {
+            // 旧策略/无 meta 的实体不再有效：直接清掉，不占 maxFiles/maxBytes 的 LRU 预算。
+            await removeFiles(full, metaPath);
+            continue;
+          }
+        }
+        entries.push({ name, base: name.slice(0, -4), file: full, meta: metaPath, size: stat.size, mtime: stat.mtimeMs });
       } catch {}
     }
     entries.sort((a, b) => a.mtime - b.mtime);
     let total = entries.reduce((sum, item) => sum + item.size, 0);
     let count = entries.length;
     for (const item of entries) {
+      if (pendingFiles.has(item.file) || keepFiles.includes(item.file)) continue;
       const expired = ttlMs > 0 && now - item.mtime > ttlMs;
       if (!expired && count <= maxFiles && total <= maxBytes) continue;
       await removeFiles(item.file, item.meta);
@@ -502,6 +564,7 @@ export function createEpisodeCache({
       maxBytes,
       maxFileBytes,
       ttlMs,
+      policyVersion: EPISODE_CACHE_POLICY_VERSION,
     };
   }
 

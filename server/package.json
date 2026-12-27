@@ -1,6 +1,6 @@
 {
   "name": "hongguo-web",
-  "version": "0.20.1",
+  "version": "0.21.0",
   "private": true,
   "type": "module",
   "license": "GPL-3.0-only",
@@ -8,7 +8,7 @@
     "selftest": "node selftest.mjs"
   },
   "dependencies": {
-    "axios": "1.13.6"
+    "axios": "1.23.0"
   },
   "packageManager": "pnpm@9.15.9",
   "engines": {

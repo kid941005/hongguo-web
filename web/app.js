@@ -157,8 +157,22 @@
   function authUrl(u) {
     if (!u || u.indexOf('/api/') !== 0) return u;
     var token = readToken();
-    if (!token || u.indexOf('at=') !== -1) return u;
-    return u + (u.indexOf('?') === -1 ? '?' : '&') + 'at=' + encodeURIComponent(token);
+    if (!token) return u;
+    // 精确判断查询参数里是否已有 at：不能用 u.indexOf('at=')，否则 format=mp4 之类的参数名会被误判成已带口令。
+    var hash = '';
+    var base = u;
+    var h = u.indexOf('#');
+    if (h !== -1) { hash = u.slice(h); base = u.slice(0, h); }
+    var q = base.indexOf('?');
+    if (q !== -1) {
+      var query = base.slice(q + 1);
+      try {
+        if (new URLSearchParams(query).has('at')) return u;
+      } catch (e) {
+        if (/(?:^|&)at=/.test(query)) return u;
+      }
+    }
+    return base + (q === -1 ? '?' : '&') + 'at=' + encodeURIComponent(token) + hash;
   }
   // 口令落盘/清除：PWA 从图标打开没有地址栏可加 ?at=，只能靠界面填一次记住。
   function setAccessToken(v) {
@@ -325,14 +339,22 @@
   function cur() { return state.source || ''; }
 
   // ---- 观看历史（localStorage） ----
-  var HIST_KEY = 'hg_watch_v1', HIST_MAX = 100;
-
+  // F05：本地历史/进度按账号分区。旧版全局键（hg_hist）不再读取也不回推，避免上一账号的记录泄露给新登录账号；访客使用独立的 :guest 分区。
+  var HIST_KEY = 'hg.history.v2:guest', HIST_PREFIX = 'hg.history.v2:u', HIST_MAX = 100;
   function histLoad() {
-    try { var a = JSON.parse(localStorage.getItem(HIST_KEY) || '[]'); return Array.isArray(a) ? a : []; }
+    try { var a = JSON.parse(localStorage.getItem(histStorageKey()) || '[]'); return Array.isArray(a) ? a : []; }
     catch (e) { return []; }
   }
+  // 账号切换代数：异步同步/补推/回滚在发起时记录，完成时若账号已切换就丢弃，避免把 A 的数据写入 B。
+  // 注意：这两项放在 histLoad 之后，既有 P7 前端测试从 `function histLoad()` 起抽取历史区段时会一并带上。
+  var authEpoch = 0;
+  function histStorageKey() {
+    var uid = state.user && state.user.id;
+    if (uid === undefined || uid === null || uid === '') return HIST_KEY;
+    return (typeof HIST_PREFIX === 'string' ? HIST_PREFIX : (HIST_KEY + ':u')) + String(uid);
+  }
   function histStore(arr) {
-    try { localStorage.setItem(HIST_KEY, JSON.stringify(arr.slice(0, HIST_MAX))); } catch (e) {}
+    try { localStorage.setItem(histStorageKey(), JSON.stringify(arr.slice(0, HIST_MAX))); } catch (e) {}
   }
   function histKey(source, id) { return (source || '') + '|' + id; }
   function histGet(source, id) {
@@ -373,7 +395,7 @@
     for (var i = 0; i < arr.length; i++) if (histKey(arr[i].source, arr[i].id) !== k) out.push(arr[i]);
     histStore(out);
   }
-  function histClear() { try { localStorage.removeItem(HIST_KEY); } catch (e) {} state.histKey = null; }
+  function histClear() { try { localStorage.removeItem(histStorageKey()); } catch (e) {} state.histKey = null; }
   // 回滚一次失败的本地删除：把记录按原时间插回去（不触发补推，服务端本就还在）。
   function histRestore(entry) {
     if (!entry) return;
@@ -390,13 +412,32 @@
   function removeHistoryEverywhere(source, id) {
     var src = source || state.viewSource || (state.source === '__all' ? '' : state.source);
     var prev = histGet(src, id);
+    var epoch = authEpoch; // F05：失败回滚只能回到发起删除时的账号分区
     histRemove(src, id);
     if (!state.user || !src) return Promise.resolve(true);
     return deleteJson('/api/me/history/' + encodeURIComponent(src) + '/' + encodeURIComponent(id)).then(function () {
       return true;
     }).catch(function (e) {
+      if (epoch !== authEpoch) return false; // 账号已切换：不要回滚到新账号的本地分区
       histRestore(prev);
       toast('删除同步失败：' + ((e && e.message) || '网络错误') + '，已恢复记录，请稍后重试');
+      return false;
+    });
+  }
+  // 统一的「清空全部观看历史」：先清本地，再同步服务端；远端失败时回滚本地快照并提示，
+  // 与 removeHistoryEverywhere 同一套失败语义——否则本地已清、服务端还在，下次 mergeServerHistory 会把记录又合并回来。
+  function clearHistoryEverywhere() {
+    var prev = histLoad();
+    var prevKey = state.histKey;
+    var epoch = authEpoch; // F05：失败回滚只能回到发起清空时的账号分区
+    histClear();
+    if (!state.user) return Promise.resolve(true);
+    return deleteJson('/api/me/history').then(function () {
+      return true;
+    }).catch(function (e) {
+      if (epoch !== authEpoch) return false; // 账号已切换：不要恢复旧账号记录到新账号分区
+      if (prev.length) { histStore(prev); state.histKey = prevKey; }
+      toast('清空同步失败：' + ((e && e.message) || '网络错误') + '，已恢复记录，请稍后重试');
       return false;
     });
   }
@@ -407,6 +448,20 @@
   var PW_FIELD = 'pass' + 'word'; // 避免字面量被误处理
   function userToken() { try { return localStorage.getItem(UTOKEN_KEY) || ''; } catch (e) { return ''; } }
   function setUserToken(t) { try { if (t) localStorage.setItem(UTOKEN_KEY, t); else localStorage.removeItem(UTOKEN_KEY); } catch (e) {} }
+  function accountId(u) { return (u && u.id !== undefined && u.id !== null && u.id !== '') ? String(u.id) : null; }
+  // F05：切换本地账号身份（登录/退出/启动恢复/删号）。身份变化时递增 authEpoch，旧账号尚未返回的同步、
+  // 补推、删除回滚一律失效；同时取消未发出的历史补推并清掉指向旧账号记录的 histKey/pendingResume。
+  function switchAccount(nextUser) {
+    var prevId = accountId(state.user), nextId = accountId(nextUser);
+    if (prevId === nextId && !!state.user === !!nextUser) { state.user = nextUser || null; return false; }
+    authEpoch += 1;
+    clearTimeout(pushTimer); pushTimer = 0; pushQueue = null; pushLast = 0;
+    state.user = nextUser || null;
+    state.histKey = null;
+    state.lastSave = 0;
+    state.pendingResume = null;
+    return true;
+  }
 
   function renderAccount() {
     var logged = !!state.user;
@@ -428,12 +483,19 @@
     var del = $('btnDeleteAccount'); if (del) del.classList.toggle('hidden', !logged);
   }
   function refreshMe() {
-    if (!userToken()) { state.user = null; renderAccount(); return Promise.resolve(null); }
+    if (!userToken()) {
+      if (switchAccount(null)) { loadRate(); applyRate(); refreshHistoryViews(); }
+      renderAccount(); return Promise.resolve(null);
+    }
     return api('/api/auth/me').then(function (r) {
-      state.user = r.user; renderAccount(); return state.user;
+      if (switchAccount(r.user)) { loadRate(); applyRate(); refreshHistoryViews(); } // F05：切到该账号自己的本地分区
+      renderAccount(); return state.user;
     }).catch(function (e) {
       // 只有明确未授权才清登录态，网络抖动不应把用户踢下线。
-      if (e && e.code === 'UNAUTHORIZED') { setUserToken(''); state.user = null; }
+      if (e && e.code === 'UNAUTHORIZED') {
+        setUserToken('');
+        if (switchAccount(null)) { loadRate(); applyRate(); refreshHistoryViews(); }
+      }
       renderAccount(); return null;
     });
   }
@@ -496,11 +558,16 @@
     var body = { username: username }; body[PW_FIELD] = pw;
     var p = authMode === 'register' ? postJson('/api/auth/register', body) : postJson('/api/auth/login', body);
     p.then(function (r) {
-      setUserToken(r.token); state.user = r.user;
+      setUserToken(r.token);
+      switchAccount(r.user); // F05：先切换身份与分区，再发起只属于该账号的合并/补推
       $('authPass').value = '';
       renderAccount(); closeAuth(); toast('欢迎，' + r.user.username);
       loadRate(); applyRate(); // 切换到该账号自己的倍速偏好（本地缓存），随后用服务端校正
-      return Promise.all([mergeServerHistory(), loadFavs(), loadFollows(), syncRateFromServer()]).then(function () { checkUpdates(true, true); });
+      refreshHistoryViews(); // 立即用该账号自己的本地分区重建可见历史，不展示上一账号/访客记录
+      return Promise.all([mergeServerHistory(), loadFavs(), loadFollows(), syncRateFromServer()]).then(function () {
+        refreshHistoryViews();
+        checkUpdates(true, true);
+      });
     }).catch(function (e) {
       if (e && e.code === 'TOKEN_REQUIRED') {
         // 登录也被访问口令拦住了：引导去填口令，别让人以为是自己账号密码错。
@@ -513,12 +580,20 @@
     }).then(function () { $('btnAuthOk').disabled = false; });
   }
   function logout() {
+    var epoch = 0;
+    // 注销请求在这里同步构造并带上旧账号 token；旧分区不删除，之后同一账号重新登录仍可合并回来。
     postJson('/api/auth/logout', {}).catch(function () {}).then(function () {
-      setUserToken(''); state.user = null; state.favs = []; state.follows = []; setFollowBadge(0);
-      loadRate(); applyRate(); // 退出后回到未登录（访客）的倍速偏好
-      renderAccount(); updateDetailActions();
-      toast('已退出登录（本机观看记录仍保留）');
+      if (epoch !== authEpoch) return; // 期间已重新登录/切换账号：旧注销响应不再提示，更不能清当前登录态
+      toast('已退出登录');
     });
+    // F05：本地立即切回访客分区，清掉内存与可见的账号数据，不等服务端响应。
+    setUserToken('');
+    switchAccount(null);
+    epoch = authEpoch;
+    state.favs = []; state.follows = []; setFollowBadge(0);
+    loadRate(); applyRate(); // 退出后回到访客自己的倍速偏好
+    refreshHistoryViews();
+    renderAccount(); updateDetailActions();
   }
 
   // ---- 自助删除账号（issue #35） ----
@@ -540,14 +615,17 @@
     if (!pw) { msg.textContent = '请输入当前账号密码'; msg.classList.add('err'); $('delAccountPass').focus(); return; }
     ok.disabled = true; msg.textContent = '正在删除…'; msg.classList.remove('err');
     var uid = state.user.id, body = {}; body[PW_FIELD] = pw;
+    var epoch = authEpoch;
     deleteJson('/api/auth/me', body).then(function () {
-      clearTimeout(pushTimer); pushTimer = 0; pushQueue = null; pushLast = 0;
-      setUserToken(''); state.user = null; state.favs = []; state.follows = []; setFollowBadge(0);
-      histClear();
-      try { localStorage.removeItem(RATE_KEY + ':u' + uid); } catch (e) {}
+      // F05：只删被删账号自己的历史/倍速分区；即使响应期间已切到访客或别的账号，也不误删当前分区。
+      try { localStorage.removeItem(HIST_PREFIX + String(uid)); localStorage.removeItem(RATE_PREFIX + String(uid)); } catch (e) {}
+      if (epoch !== authEpoch) { closeDeleteAccount(); return; }
+      setUserToken('');
+      switchAccount(null);
+      state.favs = []; state.follows = []; setFollowBadge(0);
       closeDeleteAccount();
       loadRate(); applyRate(); renderAccount(); updateDetailActions();
-      if (state.detail) updateResumeBar(state.detail);
+      refreshHistoryViews();
       toast('账号已删除，相关数据已清除');
     }).catch(function (e) {
       ok.disabled = false;
@@ -561,6 +639,7 @@
   var PUSH_INTERVAL = 30000;
   function schedulePush(entry, immediate) {
     if (!state.user || !entry) return;
+    var epoch = authEpoch, uid = accountId(state.user); // F05：定时器只允许发起时的账号消费
     pushQueue = entry;
     var delay = 900;
     if (!immediate) {
@@ -572,7 +651,8 @@
     pushTimer = setTimeout(function () {
       pushTimer = 0;
       var e = pushQueue; pushQueue = null;
-      if (e) { pushLast = Date.now(); pushHistory(e); }
+      if (!e || epoch !== authEpoch || uid !== accountId(state.user)) return;
+      pushLast = Date.now(); pushHistory(e);
     }, delay);
   }
   function pushHistory(e) {
@@ -585,7 +665,9 @@
   }
   // W-05：登录补推改用小并发队列（最多 3 路），失败重试一次并汇总一条提示，
   // 避免一次 100 个并发 PUT 把弱网/限流打满、还静默失败。
-  function pushHistoryStrict(e) {
+  function pushHistoryStrict(e, guard) {
+    // F05：guard 是发起补推时的账号快照；账号已切换（含失败重试）就放弃，绝不把旧账号记录 PUT 给新账号。
+    if (!state.user || (guard && (guard.epoch !== authEpoch || guard.uid !== accountId(state.user)))) return Promise.resolve(false);
     return putJson('/api/me/history', {
       source: e.source, id: e.id, title: e.title, cover: e.cover,
       lineIdx: e.lineIdx, lineName: e.lineName, epIdx: e.epIdx, epName: e.epName,
@@ -594,23 +676,30 @@
   }
   function backfillHistory(entries) {
     var queue = (entries || []).slice(), failed = 0, CONC = 3;
+    var guard = { epoch: authEpoch, uid: accountId(state.user) };
+    function stopped() { return guard.epoch !== authEpoch || guard.uid !== accountId(state.user) || !state.user; }
     function worker() {
-      if (!queue.length) return Promise.resolve();
+      if (!queue.length || stopped()) return Promise.resolve();
       var e = queue.shift();
-      return pushHistoryStrict(e).then(function (ok) {
+      return pushHistoryStrict(e, guard).then(function (ok) {
+        if (stopped()) return;
         if (ok) return;
-        return pushHistoryStrict(e).then(function (ok2) { if (!ok2) failed += 1; });
+        return pushHistoryStrict(e, guard).then(function (ok2) { if (!ok2 && !stopped()) failed += 1; });
       }).then(worker);
     }
     var runners = [];
     for (var i = 0; i < Math.min(CONC, queue.length); i++) runners.push(worker());
     return Promise.all(runners).then(function () {
-      if (failed) toast('有 ' + failed + ' 条观看记录同步失败，切换网络后下次登录会自动补推');
+      if (failed && !stopped()) toast('有 ' + failed + ' 条观看记录同步失败，切换网络后下次登录会自动补推');
     });
   }
   function mergeServerHistory() {
     if (!state.user) return Promise.resolve([]);
+    var epoch = authEpoch, uid = accountId(state.user);
+    function stale() { return epoch !== authEpoch || uid !== accountId(state.user) || !state.user; }
     return api('/api/me/history', { limit: 100 }).then(function (r) {
+      // F05：响应返回前账号已切换：丢弃旧账号的结果，不写当前分区、不补推、不重绘。
+      if (stale()) return [];
       var server = r.items || [];
       var local = histLoad();
       var byKey = {};
@@ -800,11 +889,18 @@
     return Math.max(0, Math.min(total - 1, idx));
   }
 
+  // 当前线路：下载按钮/下载弹窗/提交/单集下载必须看同一条线路（state.line），
+  // 否则多线路剧集里按钮显示的是首线路集数，提交的却是当前线路。
+  function currentLine(d) {
+    if (!d || !d.lines || !d.lines.length) return {};
+    return d.lines[state.line || 0] || d.lines[0] || {};
+  }
+
   function updateDownloadBtn() {
     var b = $('dDownload'); if (!b) return;
     var d = state.detail;
     if (!d) { b.classList.add('hidden'); return; }
-    var line = (d.lines && d.lines[0]) || {};
+    var line = currentLine(d);
     var n = (line.episodes || []).length;
     b.classList.toggle('hidden', !n);
     b.textContent = d.finished ? '⬇ 下载全集' : '⬇ 下载';
@@ -822,7 +918,7 @@
 
   function openDownloadModal() {
     var d = state.detail; if (!d) return;
-    var line = (d.lines && d.lines[state.line || 0]) || (d.lines || [])[0] || {};
+    var line = currentLine(d);
     var eps = line.episodes || [];
     if (!eps.length) { toast('这部剧没有可下载的分集'); return; }
     closeMenus(); closeMobileMenu();
@@ -844,7 +940,7 @@
 
   function submitDownload() {
     var d = state.detail; if (!d) return;
-    var line = (d.lines && d.lines[state.line || 0]) || (d.lines || [])[0] || {};
+    var line = currentLine(d);
     var eps = line.episodes || [];
     var body = { source: state.viewSource || d.source, id: d.id, mode: 'all' };
     if (dlScope === 'one') { body.mode = 'episodes'; body.episodes = [currentEpIndex(eps.length)]; }
@@ -901,7 +997,7 @@
   function quickDownloadEp(epIdx, node) {
     if (node && node.classList.contains('busy')) return;
     var d = state.detail; if (!d) return;
-    var line = (d.lines && d.lines[state.line || 0]) || (d.lines || [])[0];
+    var line = currentLine(d);
     var ep = line && line.episodes && line.episodes[epIdx];
     if (!ep) return;
     var body = { source: state.viewSource || d.source, id: d.id, mode: 'episodes', episodes: [epIdx], merge: false };
@@ -942,11 +1038,13 @@
     }).catch(function () { /* 轮询失败静默，下一轮再试，避免每 2 秒弹一次 toast */ });
   }
 
-  function dlAction(text, cls, fn) {
+  // act 写到 data-dl-act：轮询重绘后按「任务 id + 操作名」把焦点还给原来那个按钮。
+  function dlAction(text, cls, fn, act) {
     var b = document.createElement('button');
     b.className = 'btn ' + (cls || 'ghost') + ' mini';
     b.type = 'button';
     b.textContent = text;
+    if (act) b.setAttribute('data-dl-act', act);
     b.addEventListener('click', fn);
     return b;
   }
@@ -990,8 +1088,37 @@
     return false;
   }
 
+  // 任务列表轮询签名：只包含真正影响渲染的字段（进度、状态、合并结果、错误/回退提示、路径等）。
+  // 服务端每次返回相同内容时签名一致 → renderDownloads 直接跳过重绘，焦点/读屏不被 2 秒一次的轮询打断。
+  function dlTasksSig(tasks) {
+    return JSON.stringify((tasks || []).map(function (t) {
+      var p = t.progress || {}, m = t.merged || {}, eps = t.episodes || [];
+      var failedEp = eps.filter(function (e) { return e.status === 'failed' && e.error; })[0];
+      var fb = eps.filter(function (e) { return e.fallback; })[0];
+      return [
+        t.id, t.title || '', t.cover || '', t.status || '', t.dir || '', t.error || '',
+        p.done || 0, p.total || 0, p.failed || 0, p.bytes || 0, Math.max(0, Math.min(100, Number(p.percent) || 0)),
+        eps.length, failedEp ? failedEp.error : '', fb ? fb.fallback : '',
+        m.status || '', m.bytes || 0, m.duration || 0, m.file || '', m.error || ''
+      ];
+    }));
+  }
+  var dlRenderKey = '', dlRenderKeyReady = false;
+
   function renderDownloads(tasks) {
     var box = $('dlList'); if (!box) return;
+    tasks = tasks || [];
+    var sig = dlTasksSig(tasks);
+    if (dlRenderKeyReady && sig === dlRenderKey && box.children.length) return;
+    // 记录焦点所在的任务行与操作按钮：重建后按 data-dl-id / data-dl-act 还原。
+    var focusId = '', focusAct = '';
+    var ae = document.activeElement;
+    if (ae && ae.getAttribute && box.contains && box.contains(ae)) {
+      focusAct = ae.getAttribute('data-dl-act') || '';
+      var frow = ae.closest ? ae.closest('[data-dl-id]') : null;
+      if (frow) focusId = frow.getAttribute('data-dl-id') || '';
+    }
+    dlRenderKey = sig; dlRenderKeyReady = true;
     box.textContent = '';
     if (!tasks.length) {
       var em = document.createElement('div'); em.className = 'srcloading';
@@ -1000,6 +1127,7 @@
     }
     tasks.forEach(function (t) {
       var row = document.createElement('div'); row.className = 'dlrow';
+      row.setAttribute('data-dl-id', String(t.id));
       row.appendChild(makeCover(t.cover));
       var info = document.createElement('div'); info.className = 'histinfo';
       var title = document.createElement('div'); title.className = 'histtitle';
@@ -1009,7 +1137,7 @@
       info.appendChild(title);
       var p = t.progress || {};
       var sub = document.createElement('div'); sub.className = 'dlmeta';
-      var parts = [(p.done || 0) + '/' + (p.total || t.episodes.length) + ' 集'];
+      var parts = [(p.done || 0) + '/' + (p.total || (t.episodes || []).length) + ' 集'];
       if (p.failed) parts.push('失败 ' + p.failed);
       if (p.bytes) parts.push(fmtSize(p.bytes));
       if (t.merged && t.merged.status === 'done') parts.push('长视频 ' + fmtSize(t.merged.bytes) + (t.merged.duration ? ' · ' + Math.round(t.merged.duration) + 's' : ''));
@@ -1028,27 +1156,38 @@
       row.appendChild(info);
       var acts = document.createElement('div'); acts.className = 'dlacts';
       if (t.merged && t.merged.status === 'done' && t.merged.file) {
-        acts.appendChild(dlAction('▶ 长视频', '', function () { closeDownloads(); openPlayer(t.merged.file, 'mp4', 0, false, null, { title: t.title + '（合并长视频）' }); }));
+        acts.appendChild(dlAction('▶ 长视频', '', function () { closeDownloads(); openPlayer(t.merged.file, 'mp4', 0, false, null, { title: t.title + '（合并长视频）' }); }, 'merged'));
       }
       if (t.status === 'queued' || t.status === 'running' || t.status === 'merging') {
         acts.appendChild(dlAction('取消', 'ghost danger', function () {
           if (!window.confirm('取消下载「' + (t.title || '') + '」？已下载的分集文件会保留。')) return;
           postJson('/api/downloads/' + encodeURIComponent(t.id) + '/cancel', {}).then(function () { toast('已请求取消'); refreshDownloads(); }).catch(function (e) { toast(e.message); });
-        }));
+        }, 'cancel'));
       } else if (t.status === 'failed' || t.status === 'interrupted' || t.status === 'canceled') {
         acts.appendChild(dlAction('重试', '', function () {
           postJson('/api/downloads/' + encodeURIComponent(t.id) + '/retry', {}).then(function () { toast('已重新排队'); refreshDownloads(); }).catch(function (e) { toast(e.message); });
-        }));
+        }, 'retry'));
       }
       if (t.status !== 'running' && t.status !== 'merging') {
         acts.appendChild(dlAction('删除', 'ghost danger', function () {
           if (!window.confirm('删除任务「' + (t.title || '') + '」及其已下载文件？')) return;
           deleteJson('/api/downloads/' + encodeURIComponent(t.id)).then(function () { toast('已删除'); refreshDownloads(); }).catch(function (e) { toast(e.message); });
-        }));
+        }, 'delete'));
       }
       row.appendChild(acts);
       box.appendChild(row);
     });
+    // 焦点还原：只在新 DOM 里仍有同一个任务、同一个操作按钮时还原（例如运行中任务的「取消」）。
+    if (focusId && focusAct) {
+      for (var i = 0; i < box.children.length; i++) {
+        var row2 = box.children[i];
+        if (!row2.getAttribute || row2.getAttribute('data-dl-id') !== focusId) continue;
+        var btns = row2.querySelectorAll('[data-dl-act]');
+        for (var j = 0; j < btns.length; j++) {
+          if (btns[j].getAttribute('data-dl-act') === focusAct) { try { btns[j].focus(); } catch (e) {} return; }
+        }
+      }
+    }
   }
 
   function renderMediaList(boxId, items, kind) {
@@ -1458,6 +1597,8 @@
 
   function setView(view) {
     state.mode = view;
+    // 离开设置页（首页/推荐/猜你喜欢/搜索等任意入口）立即停掉 OTA 状态轮询，避免后台常驻空转。
+    if (view !== 'settings') stopOtaPoll();
     $('main').classList.toggle('hidden', view === 'detail' || view === 'settings');
     $('detail').classList.toggle('hidden', view !== 'detail');
     var settingsEl = $('settings');
@@ -2521,7 +2662,7 @@
       var b = document.createElement('button');
       b.className = 'chip' + (i === state.line ? ' active' : '');
       b.textContent = l.name + '（' + l.episodes.length + '）';
-      b.addEventListener('click', function () { state.line = i; renderLines(d); renderEps(d, i); });
+      b.addEventListener('click', function () { state.line = i; renderLines(d); renderEps(d, i); updateDownloadBtn(); });
       box.appendChild(b);
     });
   }
@@ -2543,22 +2684,31 @@
         if (i === h.epIdx) cls += ' current';
         else if (i < h.epIdx) cls += ' seen';
       }
-      var b = document.createElement('button'); b.className = cls; b.textContent = ep.name || ('第 ' + (i + 1) + ' 集');
+      var epName = ep.name || ('第 ' + (i + 1) + ' 集');
+      // 选集与单集下载是两个并列的原生 button：不能把 role=button 的角标嵌进 button.ep 里
+      // （嵌套交互元素既不是合法 HTML，键盘/读屏也到不了下载角标）。
+      var cell = document.createElement('div');
+      cell.className = 'epcell';
+      var b = document.createElement('button');
+      b.type = 'button';
+      b.className = cls; b.textContent = epName;
       b.title = ep.name || '';
       b.addEventListener('click', function () { playEpisode(lineIdx, i); });
+      cell.appendChild(b);
       // 单集下载入口：少一步（不必先开「下载」弹窗），点角标直接加入下载任务。
-      var dl = document.createElement('span');
+      var dl = document.createElement('button');
+      dl.type = 'button';
       dl.className = 'epdl';
       dl.textContent = '⬇';
       dl.title = '下载本集';
-      dl.setAttribute('role', 'button');
+      dl.setAttribute('aria-label', '下载本集：' + epName);
       dl.addEventListener('click', function (ev) {
         ev.stopPropagation();
         ev.preventDefault();
         quickDownloadEp(i, dl);
       });
-      b.appendChild(dl);
-      box.appendChild(b);
+      cell.appendChild(dl);
+      box.appendChild(cell);
     });
   }
 
@@ -2568,8 +2718,12 @@
     var kids = $('dEps').children;
     var sameLine = state.line === lineIdx;
     for (var i = 0; i < kids.length; i++) {
-      kids[i].classList.toggle('current', sameLine && i === epIdx);
-      kids[i].classList.toggle('seen', sameLine && i < epIdx);
+      // 每个格子是 .epcell 包装（内含 button.ep 与 button.epdl）；兼容旧结构里直接是 .ep 按钮的情况。
+      var btn = kids[i];
+      if (!btn.classList.contains('ep')) btn = btn.querySelector ? btn.querySelector('.ep') : null;
+      if (!btn) continue;
+      btn.classList.toggle('current', sameLine && i === epIdx);
+      btn.classList.toggle('seen', sameLine && i < epIdx);
     }
   }
 
@@ -2579,7 +2733,7 @@
     var d = state.detail; if (!d) return;
     var line = d.lines[lineIdx]; if (!line) return;
     var ep = line.episodes[epIdx]; if (!ep) return;
-    // 本地调整：quietPlayerUiForAutoNext 已放宽为「只要播放器原本已打开，换集就静默」（自动/手动都算）
+    // quietPlayerUiForAutoNext 已放宽为「只要播放器原本已打开，换集就静默」（自动/手动都算）
     quietPlayerUiForAutoNext(autoNext);
     // 新的一集/重试开始：上一集还在途的预取与预热不再属于当前播放目标。
     stopPrefetch();
@@ -2615,6 +2769,7 @@
     (prefetched ? Promise.resolve(prefetched) : api('/api/play', {
       source: state.viewSource, flag: line.flag, id: ep.id,
       direct: state.directMode ? 1 : 0,
+      hevc: hevcSupported() ? 1 : 0,
     })).then(function (r) {
       // 过期响应（用户又点了别的集/关了播放器）直接丢弃，避免「点 A 播 B」。
       if (mySeq !== playSeq || state.detail !== d) return;
@@ -2631,10 +2786,17 @@
 
   // ---- 倍速（记住选择；登录后随账号跨设备同步到服务端） ----
   var RATES = [0.5, 0.75, 1, 1.25, 1.5, 2];
-  var RATE_KEY = 'hg_rate_v1';
+  // F05：与历史同一套分区方案。访客用 :guest；登录账号用 :u<id>（原本已按账号分开的键继续复用，仍是账号私有）；
+  // 旧版无后缀的全局倍速键不再读取/写入/回推，避免上一账号或访客的倍速串给新登录账号。
+  var RATE_KEY = 'hg_rate_v1:guest', RATE_PREFIX = 'hg_rate_v1:u';
   var rateSetAt = 0;
-  // 未登录用同一 key；登录后按账号隔离成 <key>:u<id>，避免同一浏览器不同账号串味。
-  function rateKey() { return state.user ? (RATE_KEY + ':u' + state.user.id) : RATE_KEY; }
+  // 手机浏览器原生「长按临时 2×」期间不改写 playbackRate；松手后短窗口内补回用户设定倍速。
+  var nativeRateHoldUntil = 0;
+  function rateKey() {
+    var uid = state.user && state.user.id;
+    if (uid === undefined || uid === null || uid === '') return RATE_KEY;
+    return (typeof RATE_PREFIX === 'string' ? RATE_PREFIX : (RATE_KEY + ':u')) + String(uid);
+  }
   function readLocalRate() {
     var raw = '';
     try { raw = localStorage.getItem(rateKey()) || ''; } catch (e) { /* 隐私模式 / localStorage 被禁用 */ }
@@ -2658,17 +2820,29 @@
     if (btn) { btn.textContent = rateLabel(state.rate); btn.classList.toggle('on', state.rate !== 1); }
     syncRateMenu();
   }
-  function pushRate(r) {
+  function pushRate(r, epoch) {
     if (!state.user) return;
+    if (epoch !== undefined && epoch !== authEpoch) return; // F05：旧账号的偏好响应不能 PUT 到新账号
     putJson('/api/me/prefs', { rate: r }).catch(function () {});
   }
-  // 登录后以服务端为准：服务端有记录就套用它（跨设备一致），没有就把本机当前倍速存上去。
+  // 登录后以服务端为准：服务端有记录就套用它（跨设备一致）；没有则只把当前账号自己分区的有效值（缺省 1×）存上去。
   function syncRateFromServer() {
     if (!state.user) return Promise.resolve();
+    var epoch = authEpoch, uid = state.user && state.user.id;
+    function stale() { return epoch !== authEpoch || !state.user || uid !== state.user.id; }
     return api('/api/me/prefs').then(function (res) {
+      // F05：响应返回前账号已切换：丢弃旧账号的偏好结果，不改当前状态、不写当前分区、不回推。
+      if (stale()) return;
       var srv = res && res.prefs ? Number(res.prefs.rate) : NaN;
       if (RATES.indexOf(srv) !== -1) { state.rate = srv; writeLocalRate(srv); applyRate(); }
-      else pushRate(state.rate);
+      else {
+        // 服务端尚未保存过倍速：只读当前账号自己的分区（无则 1×），绝不复用内存里可能残留的上一账号/访客倍速。
+        var local = readLocalRate();
+        var fallback = (local == null) ? 1 : local;
+        state.rate = fallback;
+        applyRate();
+        pushRate(fallback, epoch);
+      }
     }).catch(function () {});
   }
   function setRate(r) {
@@ -2754,6 +2928,8 @@
     if (!v) return;
     var want = Number(state.rate) || 1;
     if (Math.abs((Number(v.playbackRate) || 1) - want) < 0.01) return;
+    if (Date.now() < nativeRateHoldUntil) return;
+    if (touchUiDownAt && Date.now() - touchUiDownAt >= TOUCH_LONGPRESS_MS) return;
     if (Date.now() - rateSetAt < 300) return;
     try { v.playbackRate = want; } catch (e) { return; }
     syncHlsBuffer();
@@ -2887,7 +3063,7 @@
     var token = state.playToken;
     var hadTiers = hasRealTiers();
     state.upgradeTried = true;
-    var ready = hadTiers ? Promise.resolve(true) : api('/api/play', { source: state.viewSource, flag: line.flag, id: ep.id }).then(function (r) {
+    var ready = hadTiers ? Promise.resolve(true) : api('/api/play', { source: state.viewSource, flag: line.flag, id: ep.id, hevc: hevcSupported() ? 1 : 0 }).then(function (r) {
       if (!r || !r.quality || !Array.isArray(r.quality.options) || r.quality.options.length < 2) return false;
       applyQualityOptions(r.quality); updateQualityBtn(); return true;
     }).catch(function () { return false; });
@@ -2981,10 +3157,19 @@
     b.title = lab ? ('当前播放分辨率 ' + w + '×' + h) : '当前播放分辨率';
     b.classList.toggle('hidden', !lab);
   }
+  function qualityDisplayLabel(s) {
+    return String(s || '').replace(/（[^）]*）/g, '').trim();
+  }
   function updateQualityBtn() {
     var btn = $('btnQuality'); if (!btn) return;
+    // 本地调整：清晰度按钮带图标，只更新文字 span，不能覆盖掉 SVG。
+    var qlbl = btn.querySelector ? btn.querySelector('.q-label') : null;
     // 切档期间按钮显示进行中：换 src 到首帧就绪之间有几百毫秒空窗，没有反馈会像点了没反应。
-    if (state.switching) { btn.textContent = '切换中…'; btn.classList.add('on'); return; }
+    if (state.switching) {
+      if (qlbl) qlbl.textContent = '切换中…'; else btn.textContent = '切换中…';
+      btn.classList.add('on');
+      return;
+    }
     var multi = (state.qualityOptions || []).length > 1;
     var chosen = '';
     var picked = state.qualityKey ? optionByKey(state.qualityKey) : null;
@@ -2993,11 +3178,12 @@
     } else if (state.playKind === 'hls' && state.quality >= 0 && state.levels[state.quality]) {
       chosen = levelLabel(state.levels[state.quality]);
     }
-    // 手机端按钮空间有限：去掉「（最高）」这类括号说明；完整档位名在菜单里仍可见。
+    // 按钮去掉「（最高）」这类括号说明，只显示“自动”；清晰度菜单仍保留原 label。
     var full = chosen || currentResolutionLabel() || '自动';
+    // 手机端按钮空间有限：去掉「（最高）」这类括号说明；桌面保留完整档位名，菜单里始终完整。
     var mobile = !!(mqMobile && mqMobile.matches);
-    var qlabel = mobile ? (String(full).replace(/（[^）]*）/g, '').trim() || '自动') : full;
-    btn.textContent = qlabel;
+    var qlabel = mobile ? (qualityDisplayLabel(full) || '自动') : full;
+    if (qlbl) qlbl.textContent = qlabel; else btn.textContent = qlabel;
     btn.title = '清晰度：' + full;
     btn.classList.toggle('on', multi);
   }
@@ -3057,12 +3243,21 @@
     m.style.position = 'fixed';
     m.style.zIndex = '110';
     m.style.right = 'auto';
+    m.style.maxHeight = '';
+    m.style.overflowY = '';
     var w = m.offsetWidth || 180;
     var left = Math.min(Math.max(8, r.right - w), window.innerWidth - 8 - w);
     m.style.left = left + 'px';
     var mh = m.offsetHeight || 0;
     var top = r.bottom + 8;
-    if (top + mh > window.innerHeight - 8 && r.top - mh - 8 > 8) top = r.top - mh - 8;
+    if (top + mh > window.innerHeight - 8) top = r.top - mh - 8;
+    if (top < 8) {
+      // 手机横屏等低高度场景：上下都放不下整张菜单时，限制在按钮上方并允许滚动，避免菜单落到屏幕外。
+      var roomAbove = Math.max(80, r.top - 8);
+      m.style.maxHeight = Math.min(window.innerHeight - 16, roomAbove) + 'px';
+      m.style.overflowY = 'auto';
+      top = Math.max(8, r.top - (m.offsetHeight || mh) - 8);
+    }
     m.style.top = top + 'px';
   }
   function toggleQualityMenu(e) {
@@ -3071,7 +3266,10 @@
     var willShow = m.classList.contains('hidden');
     if (willShow) {
       closeSleepMenu();
-      if (m.parentElement !== document.body) document.body.appendChild(m);
+      // 本地修复：全屏时只有 fullscreenElement 子树参与渲染；菜单必须挂到该元素内，否则
+      // append 到 document.body 的清晰度菜单在全屏下不会显示。非全屏时仍挂 body 避免被裁切。
+      var menuHost = document.fullscreenElement || document.webkitFullscreenElement || document.body;
+      if (m.parentElement !== menuHost) menuHost.appendChild(m);
       m.classList.remove('hidden');
       buildQualityMenu();
       positionQualityMenu();
@@ -3098,12 +3296,17 @@
       // P2(W-03)：点当前已选档位时不要进入 switching，否则按钮永久卡「切换中…」，
       // 还会让 HEVC「有音无画」的自动降档被 state.switching 永久短路。
       if (state.hls.currentLevel === o.levelIndex) { toast('已是 ' + o.label); return; }
+      clearQualitySwitchTimer();
       state.quality = o.levelIndex;
       state.switching = true;
       try { state.hls.currentLevel = o.levelIndex; } catch (e) {}
       updateQualityBtn();
       // 兜底：LEVEL_SWITCHED 偶尔不来（同档/无切流），1.5s 后强制清掉进行中状态。
-      setTimeout(function () { if (state.switching) { state.switching = false; updateQualityBtn(); } }, 1500);
+      // 句柄登记在 qualitySwitchTimer：再次换档/换源/关播放器时会被清掉，旧定时器不能清掉新一轮的 switching。
+      qualitySwitchTimer = setTimeout(function () {
+        qualitySwitchTimer = null;
+        if (state.switching) { state.switching = false; updateQualityBtn(); }
+      }, 1500);
       toast('清晰度：' + (o.levelIndex < 0 ? '自动' : o.label));
     } else {
       toast('该源仅提供 ' + (currentResolutionLabel() || '单一') + ' 清晰度');
@@ -3154,6 +3357,9 @@
   // 播放器控制层自动淡出：播放中 2.6 秒无操作就收起，暂停 / 打开菜单 / 选集面板时保持显示。
   // 以前只在全屏生效，普通窗口里控制条常驻反而压缩画面；现在全尺寸统一。
   var fsIdleTimer = null;
+  // 触屏在画面上按下的时间，用来区分短按（唤出控制层）与长按倍速（不唤出工具栏）。
+  var touchUiDownAt = 0;
+  var TOUCH_LONGPRESS_MS = 500;
   var fsQuietAutoNext = false;
   // 本地调整（原 issue #38：自动续播且控制层已淡出才静默）：只要是从已打开的播放器切到新一集
   // （自动连播或手动换集），新一集开播就保持静默；首次从详情页打开播放器（播放器仍是隐藏的）照常显示。
@@ -3203,7 +3409,21 @@
     if (isFullscreen()) wakePlayerUi(); else resetPlayerUi();
   }
 
+  // 换档兜底定时器（HLS 多码率 level 切换 1.5s 未收到 LEVEL_SWITCHED 时清 switching）：
+  // 登记句柄并在再次换档/换源/关播放器（destroyHls）时清掉，旧定时器不能清掉新一轮的 switching。
+  var qualitySwitchTimer = null;
+  function clearQualitySwitchTimer() {
+    if (qualitySwitchTimer) { clearTimeout(qualitySwitchTimer); qualitySwitchTimer = null; }
+  }
+  // 转码排队（503/429）重试定时器：随 hls 实例销毁一起清理，回调里再校验实例仍是当前实例。
+  var hlsRetryTimer = null;
+  function clearHlsRetryTimer() {
+    if (hlsRetryTimer) { clearTimeout(hlsRetryTimer); hlsRetryTimer = null; }
+  }
+
   function destroyHls() {
+    clearQualitySwitchTimer();
+    clearHlsRetryTimer();
     if (state.hls) { try { state.hls.destroy(); } catch (e) {} state.hls = null; }
   }
 
@@ -3508,6 +3728,7 @@
       hls.on(window.Hls.Events.LEVEL_LOADED, function (_e, data) { syncLive(data); });
       hls.on(window.Hls.Events.LEVEL_UPDATED, function (_e, data) { syncLive(data); });
       hls.on(window.Hls.Events.LEVEL_SWITCHED, function () {
+        clearQualitySwitchTimer();
         if (state.switching) state.switching = false;
         updateResBadge(); updateQualityBtn();
       });
@@ -3529,7 +3750,13 @@
           if ((busyCode === 503 || busyCode === 429) && (state.busyRetries || 0) < 6) {
             state.busyRetries = (state.busyRetries || 0) + 1;
             toast('转码排队中，正在重试…');
-            setTimeout(function () { try { hls.startLoad(); } catch (e) {} }, 2000);
+            clearHlsRetryTimer();
+            hlsRetryTimer = setTimeout(function () {
+              hlsRetryTimer = null;
+              // 实例已被销毁/已换源：旧定时器不得再驱动已销毁的 hls。
+              if (state.hls !== hls) return;
+              try { hls.startLoad(); } catch (e) {}
+            }, 2000);
             return;
           }
           if (!state.hevcFallback && autoFallbackOnce()) return;
@@ -3731,7 +3958,7 @@
   function applyAutoNext() {
     var btn = $('btnAutoNext');
     if (!btn) return;
-    btn.textContent = state.autoNext ? '连播 开' : '连播 关';
+    // 按钮的静态 HTML 自带连播 SVG 与“连播”文字，开启状态由 .on 高亮表示；这里不重写内容。
     btn.classList.toggle('on', state.autoNext);
     btn.setAttribute('aria-pressed', state.autoNext ? 'true' : 'false');
   }
@@ -3979,8 +4206,15 @@
     var t = $('pTitle'); if (t) t.textContent = d.title || '';
     var idx = (line && line.episodes) ? line.episodes.indexOf(ep) : -1;
     var total = (line && line.episodes) ? line.episodes.length : 0;
+    var epLabel = $('btnEpLabel');
+    if (epLabel) epLabel.textContent = total ? ((idx + 1) + ' / ' + total) : '选集';
+    var epBtn = $('btnEpisodes');
+    if (epBtn) {
+      var epAria = total ? ('选集，第' + (idx + 1) + '/' + total + '集') : '选集';
+      epBtn.title = epAria;
+      epBtn.setAttribute('aria-label', epAria);
+    }
     var bits = [];
-    if (total) bits.push('第 ' + (idx + 1) + ' / ' + total + ' 集');
     if (line && line.name) bits.push(line.name);
     var m = $('pMeta'); if (m) m.textContent = bits.join(' · ');
     var bd = $('pBackdrop');
@@ -4072,7 +4306,7 @@
     if (box) {
       box.classList.remove('is-playing');
       // issue #38：自动续播的静默模式不能被 resetPlayerChrome 清掉 ui-idle，否则工具栏刚藏好又亮。
-      // 本地调整：如果静默开始时工具栏并没有淡出（切换前正显示），这里也要把它收起。
+      // 如果静默开始时工具栏并没有淡出（切换前正显示），这里也要把它收起。
       if (!fsQuietAutoNext) box.classList.remove('ui-idle', 'ui-sticky');
       else { box.classList.add('ui-idle'); box.classList.remove('ui-sticky'); }
     }
@@ -4140,20 +4374,40 @@
     if (!state.sleepDeadline) return 0;
     return Math.max(0, Math.ceil((state.sleepDeadline - Date.now()) / 1000));
   }
+  function fmtSleepDur(sec) {
+    sec = Math.max(0, Math.floor(sec || 0));
+    var h = Math.floor(sec / 3600), m = Math.floor((sec % 3600) / 60), s = sec % 60;
+    return ('0' + h).slice(-2) + ':' + ('0' + m).slice(-2) + ':' + ('0' + s).slice(-2);
+  }
+  // 旧版完整文案（fmtDur 的 mm:ss / 「定时 本剧」）：没有文字 span 的 DOM 桩与 aria 文案使用。
   function sleepLabel() {
     if (state.sleepMode === 'series') return '定时 本剧';
     if (state.sleepMode === 'time' && state.sleepDeadline) return fmtDur(sleepRemainingSec());
     return '定时';
   }
+  // 手机工具栏空间有限：span 内用更短的文案（HH:MM:SS / 「本剧」）。
+  function sleepLabelCompact() {
+    if (state.sleepMode === 'series') return '本剧';
+    if (state.sleepMode === 'time' && state.sleepDeadline) return fmtSleepDur(sleepRemainingSec());
+    return '定时';
+  }
   function sleepHintText() {
     if (state.sleepMode === 'series') return '当前：播完本剧后关闭播放器';
-    if (state.sleepMode === 'time' && state.sleepDeadline) return '当前：将在 ' + fmtDur(sleepRemainingSec()) + ' 后关闭播放器';
+    if (state.sleepMode === 'time' && state.sleepDeadline) return '当前：将在 ' + fmtSleepDur(sleepRemainingSec()) + ' 后关闭播放器';
     return '当前：不开启 · 默认 ' + SLEEP_DEFAULT_MINUTES + ' 分钟，最短 ' + SLEEP_MIN_MINUTES + ' 分钟';
   }
   function updateSleepUi() {
     var btn = $('btnSleep');
     if (btn) {
-      btn.textContent = sleepLabel();
+      // “定时”按钮带时钟图标，只更新文字 span，不能覆盖掉 SVG。
+      var sleepLbl = btn.querySelector ? btn.querySelector('.sleep-label') : null;
+      var fullLabel = sleepLabel();
+      if (sleepLbl) sleepLbl.textContent = sleepLabelCompact();
+      else btn.textContent = fullLabel;
+      // 手机端文字 span 被隐藏时，用 title/aria-label 透出当前倒计时/本剧状态。
+      var aria = state.sleepMode === 'off' ? '定时关闭' : ('定时关闭：' + fullLabel);
+      btn.title = aria;
+      if (btn.setAttribute) btn.setAttribute('aria-label', aria);
       // 只有工具栏的「定时」按钮显示选中状态；菜单里的选项不做常驻高亮，当前状态看提示行
       btn.classList.toggle('on', state.sleepMode !== 'off');
     }
@@ -4233,6 +4487,15 @@
     wakePlayerUi(true);
   }
 
+  function centerCurrentEpisode() {
+    var list = $('pEpList'); if (!list) return;
+    var cur = list.querySelector('.p-epbtn.current'); if (!cur) return;
+    var lr = list.getBoundingClientRect(), cr = cur.getBoundingClientRect();
+    if (!lr.height) return;
+    var target = list.scrollTop + (cr.top + cr.height / 2) - (lr.top + lr.height / 2);
+    var max = Math.max(0, list.scrollHeight - list.clientHeight);
+    list.scrollTop = Math.max(0, Math.min(target, max));
+  }
   function renderEpisodePanel() {
     var d = state.detail; if (!d) return;
     var line = d.lines[state.line] || d.lines[0]; if (!line) return;
@@ -4251,14 +4514,14 @@
         list.appendChild(b);
       })(i);
     }
-    var cur = list.querySelector('.p-epbtn.current');
-    if (cur && cur.scrollIntoView) { try { cur.scrollIntoView({ block: 'center' }); } catch (e) {} }
+    centerCurrentEpisode();
   }
   function openEpisodePanel() {
     if (!state.detail) { toast('请先选择剧集'); return; }
     closeSleepMenu();
     renderEpisodePanel();
     var panel = $('pEpisodePanel'); if (panel) panel.classList.add('open');
+    centerCurrentEpisode();
     var box = fsBox(); if (box) box.classList.add('panel-open');
     wakePlayerUi(true);
   }
@@ -4282,11 +4545,23 @@
     var stage = $('pStage');
     var stageClickTimer = null;
     if (stage) stage.addEventListener('click', function (e) {
+      var heldSinceTouch = touchUiDownAt ? Date.now() - touchUiDownAt : 0;
+      touchUiDownAt = 0;
       if (e.target && e.target.closest && e.target.closest('button, input, .p-drawer, .p-menu, .qmenu, .p-bottom, .p-top')) return;
+      // 长按倍速松手后即使浏览器派发 click，也不要弹出工具栏；松手后补回用户设定倍速。
+      if (heldSinceTouch >= TOUCH_LONGPRESS_MS) {
+        nativeRateHoldUntil = Date.now() + 350;
+        setTimeout(function () { nativeRateHoldUntil = 0; reassertRate(); }, 400);
+        return;
+      }
+      // 选集面板打开时，点画面空白只关闭面板；不能继续走单击播放/暂停逻辑。
+      var openEpPanel = $('pEpisodePanel');
+      if (openEpPanel && openEpPanel.classList.contains('open')) { closeEpisodePanel(); return; }
       var r = stage.getBoundingClientRect();
       // 底部 64px 留给控制条/手势，单击只唤出控制条，不切换播放状态。
       if (e.clientY >= r.bottom - 64) { wakePlayerUi(); return; }
       // 控制条淡出时也允许单击切换播放；同时把控制条唤回来，避免「第一下只亮条」。
+      // 触屏短按与鼠标一致：单击切换播放/暂停（不再按设备主指针直接禁用）。
       wakePlayerUi();
       // 双击的第二次 click 不参与播放/暂停，留给 dblclick 去全屏。
       if (e.detail > 1) {
@@ -4317,6 +4592,12 @@
     });
     var ep = $('btnEpisodes'); if (ep) ep.addEventListener('click', toggleEpisodePanel);
     var epClose = $('btnEpClose'); if (epClose) epClose.addEventListener('click', function (e) { e.stopPropagation(); closeEpisodePanel(); });
+    document.addEventListener('click', function (e) {
+      var panel = $('pEpisodePanel');
+      if (!panel || !panel.classList.contains('open')) return;
+      if (e.target && e.target.closest && (e.target.closest('#pEpisodePanel') || e.target.closest('#btnEpisodes'))) return;
+      closeEpisodePanel();
+    });
     var rm = $('rateMenu');
     if (rm) rm.addEventListener('click', function (e) {
       var t = e.target && e.target.closest ? e.target.closest('.p-rateopt') : null;
@@ -4449,9 +4730,31 @@
     // 全屏浮层靠这些事件唤出；手机触发不了 mousemove，必须绑 touchstart/pointerdown。
     var fsEl = fsBox();
     if (fsEl) {
-      ['mousemove', 'pointerdown', 'touchstart'].forEach(function (ev) {
-        fsEl.addEventListener(ev, function () { wakePlayerUi(); }, { passive: true });
-      });
+      var isTouchWakeTarget = function (e) {
+        return !!(e.target && e.target.closest &&
+          e.target.closest('button, input, .p-drawer, .p-menu, .qmenu, .p-top, .p-bottom'));
+      };
+      fsEl.addEventListener('mousemove', function (e) {
+        if (e.sourceCapabilities && e.sourceCapabilities.firesTouchEvents) return;
+        if (window.matchMedia && window.matchMedia('(pointer: coarse)').matches) return;
+        wakePlayerUi();
+      }, { passive: true });
+      // 触屏在画面上按下/按住时先不唤出工具栏；只有短按松开的 click 才唤出。
+      // 长按是浏览器原生临时倍速，不显示 App 的工具栏，避免挡住画面。
+      fsEl.addEventListener('pointerdown', function (e) {
+        if (e.pointerType === 'touch' || e.pointerType === 'pen') {
+          if (isTouchWakeTarget(e)) { touchUiDownAt = 0; wakePlayerUi(); return; }
+          touchUiDownAt = Date.now();
+          return;
+        }
+        touchUiDownAt = 0;
+        wakePlayerUi();
+      }, { passive: true });
+      fsEl.addEventListener('touchstart', function (e) {
+        // 旧 WebView 没有 pointerdown 时的兜底；与 pointerdown 同时到达时覆盖成同一时刻也安全。
+        if (isTouchWakeTarget(e)) { touchUiDownAt = 0; wakePlayerUi(); return; }
+        touchUiDownAt = Date.now();
+      }, { passive: true });
     }
     document.addEventListener('keydown', onPlayerKeyCapture, true);
     document.addEventListener('keydown', onPlayerKey);
@@ -4461,7 +4764,10 @@
     v.addEventListener('webkitbeginfullscreen', function () { state.iosFs = true; syncFullBtn(); });
     v.addEventListener('webkitendfullscreen', function () { state.iosFs = false; syncFullBtn(); });
     // 手机端倍速（issue #21）：原生播放器在起播、进出全屏、seek 之后会把 playbackRate 重置回 1，
-    // 这几个时机各补写一次；ratechange 也走同一处理，覆盖系统控件改倍速的情况。
+    // 这几个时机各补写一次。
+    // 系统控件/原生全屏改倍速时也要同步回 state.rate（issue #21）；
+    // 手机浏览器全屏原生「长按临时 2×」期间由 reassertRate 的 touchUiDownAt/nativeRateHoldUntil 豁免，
+    // 松手后再补回用户设定倍速，既保留长按 2× 又不丢 #21 的倍速同步。
     ['loadedmetadata', 'loadeddata', 'canplay', 'playing', 'seeked'].forEach(function (ev) {
       v.addEventListener(ev, reassertRate);
     });
@@ -4502,6 +4808,8 @@
     var p = $('player'); if (!p || p.classList.contains('hidden')) return;
     var t = e.target || {};
     if (/^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName || '') || t.isContentEditable) return;
+    // 焦点在可交互控件（按钮/链接/菜单项/可聚焦元素）上时，空格应激活该控件，而不是被抢去切播放。
+    if (t.closest && t.closest('button, a, [role="button"], [role="menuitem"], [tabindex]')) return;
     e.preventDefault();
     e.stopImmediatePropagation();
     if (e.repeat) return;
@@ -4514,6 +4822,8 @@
     if (/^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName || '') || t.isContentEditable) return;
     if (e.ctrlKey || e.metaKey || e.altKey) return;
     var v = $('video'), k = e.key;
+    // 焦点在交互控件上时，空格归控件自身：capture 阶段放行后，冒泡阶段也必须放行，否则仍会切播放（空格既开菜单又暂停）。
+    if ((k === ' ' || k === 'Spacebar') && t.closest && t.closest('button, a, [role="button"], [role="menuitem"], [tabindex]')) return;
     wakePlayerUi();
     if (k === 'Escape') {
       var epPanel = $('pEpisodePanel');
@@ -4892,6 +5202,7 @@
     api('/api/play', {
       source: state.viewSource, flag: line.flag, id: next.id,
       direct: state.directMode ? 1 : 0,
+      hevc: hevcSupported() ? 1 : 0,
     }, ctrl ? { signal: ctrl.signal } : undefined).then(function (r) {
       // 过期代次/已停止：不写缓存、不预热、不碰新请求的状态。
       if (token !== prefetchEpoch || prefetchKey !== key) return;
@@ -5046,6 +5357,12 @@
 
   function openHistory() { $('histModal').classList.remove('hidden'); applyLibraryView('hist'); renderHistory(); }
   function closeHistory() { $('histModal').classList.add('hidden'); }
+
+  // F05：账号切换/合并后用当前账号（或访客）自己的分区重建可见历史与续播条，避免上一账号的记录留在 DOM 上。
+  function refreshHistoryViews() {
+    try { if ($('histList')) renderHistory(); } catch (e) {}
+    try { if (state.detail) updateResumeBar(state.detail); } catch (e) {}
+  }
 
   function renderHistory() {
     var box = $('histList'); box.textContent = '';
@@ -5486,10 +5803,12 @@
   $('btnHistClose').addEventListener('click', closeHistory);
   $('btnHistClear').addEventListener('click', function () {
     if (!window.confirm('清空全部观看记录？此操作不可撤销。')) return;
-    histClear(); renderHistory();
-    if (state.user) deleteJson('/api/me/history').catch(function () {});
-    if (state.detail) updateResumeBar(state.detail);
-    toast('已清空观看历史');
+    // 本地先清并立即重绘；远端失败时 clearHistoryEverywhere 会回滚快照，这里再重绘一次把记录显示回来。
+    clearHistoryEverywhere().then(function (ok) {
+      renderHistory();
+      if (state.detail) updateResumeBar(state.detail);
+      if (ok) toast('已清空观看历史');
+    });
   });
   $('btnAccount').addEventListener('click', function () {
     if (state.user) toast('已登录：' + state.user.username);

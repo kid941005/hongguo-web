@@ -588,6 +588,8 @@ export function createUpdater(options = {}) {
   const pendingFile = path.join(updatesDir, "pending.json");
   // 监听确认的辅助持久化标记：pending.json 落盘失败但监听确实成功时，保证重启后不会误回滚。
   const readyMarkerFile = path.join(updatesDir, "boot-ready.json");
+  // 回滚/恢复出厂的文件事务日志：先写日志再动文件，进程中途崩溃由下次 preflight 续做。
+  const rollbackJournalFile = path.join(updatesDir, "rollback.json");
   const baseVersion = String(options.baseVersion || process.env.APP_VERSION || "0.0.0");
   const logger = options.logger || ((line) => console.log(line));
   const fetchImpl = options.fetchImpl || globalThis.fetch;
@@ -620,6 +622,7 @@ export function createUpdater(options = {}) {
   let restartRequired = false;
   let preflighted = false;
   let healthyTimer = null;
+  let observationSeq = 0;
   let schedulerTimer = null;
   let restartTimer = null;
   let restartSeq = 0;
@@ -1085,18 +1088,181 @@ export function createUpdater(options = {}) {
     return factoryDir;
   }
 
-  function restorePending(value) {
-    const files = Array.isArray(value.files) ? value.files : [];
+  function backupPathFor(backupDir, rel) {
+    const raw = String(backupDir || "").trim();
+    if (!raw) throw err("UPDATE_ROLLBACK", "缺少回滚备份目录");
+    const base = path.resolve(raw);
+    const relBase = path.relative(path.resolve(updatesDir), base);
+    if (!relBase || relBase === ".." || relBase.startsWith(".." + path.sep) || path.isAbsolute(relBase)) {
+      throw err("UPDATE_ROLLBACK", "回滚备份目录非法：" + raw);
+    }
+    return resolveInside(base, rel);
+  }
+  // 先完整预检，再开始任何写文件：备份缺失/不是普通文件必须在第一次写入前就失败，不能改完一半才报错。
+  function planPendingRestore(value) {
+    const files = value && Array.isArray(value.files) ? value.files : [];
+    const plan = [];
+    const seen = new Set();
     for (const item of files) {
-      const target = resolveInside(appRoot, item.path);
+      const rel = String(item && item.path || "");
+      if (seen.has(rel)) throw err("UPDATE_ROLLBACK", "回滚清单包含重复路径：" + rel);
+      seen.add(rel);
+      const target = resolveInside(appRoot, rel);
       if (item.hadOriginal) {
-        const backup = path.join(value.backupDir, item.path.split("/").join(path.sep));
-        if (!fs.existsSync(backup)) throw err("UPDATE_ROLLBACK", "回滚备份缺失：" + item.path);
-        copyAtomic(backup, target);
+        const backup = backupPathFor(value.backupDir, rel);
+        let stat = null;
+        try { stat = fs.lstatSync(backup); } catch { /* 下面统一报缺失 */ }
+        if (!stat) throw err("UPDATE_ROLLBACK", "回滚备份缺失：" + rel);
+        if (!stat.isFile()) throw err("UPDATE_ROLLBACK", "回滚备份不是普通文件：" + rel);
+        plan.push({ target, backup });
       } else {
-        removeQuiet(target);
+        plan.push({ target, backup: null });
       }
     }
+    return plan;
+  }
+  function restorePlan(plan) {
+    for (const step of plan) {
+      if (step.backup) copyAtomic(step.backup, step.target);
+      else removeQuiet(step.target);
+    }
+  }
+  function restorePending(value) {
+    restorePlan(planPendingRestore(value));
+  }
+  function planFactoryRestore(rels) {
+    const plan = [];
+    for (const rel of rels || []) {
+      const target = resolveInside(appRoot, String(rel));
+      const src = resolveInside(factoryDir, String(rel));
+      let stat = null;
+      try { stat = fs.lstatSync(src); } catch { /* 出厂基线没有该文件：OTA 新增的文件要删掉 */ }
+      if (stat && !stat.isFile()) throw err("UPDATE_RESTORE", "出厂文件不是普通文件：" + rel);
+      plan.push({ target, backup: stat ? src : null });
+    }
+    return plan;
+  }
+  function writeRollbackJournal(value) {
+    writeJsonAtomic(rollbackJournalFile, { schema: 1, startedAt: nowIso(), ...value });
+  }
+  // 回滚/恢复出厂最后一次 saveState 前崩溃：文件已经改了但 applied 还没更新。续做文件还原并补提交 applied。
+  function recoverRollbackJournal() {
+    const journal = readJson(rollbackJournalFile, null);
+    if (!journal || typeof journal !== "object") return false;
+    if (Number(journal.schema) !== 1) throw err("UPDATE_ROLLBACK", "回滚日志版本无效");
+    if (journal.kind === "factory") {
+      if (!fs.existsSync(path.join(factoryDir, "web", "index.html"))) {
+        throw err("UPDATE_ROLLBACK", "缺少出厂基线，无法续做恢复出厂");
+      }
+      const rels = Array.isArray(journal.files) ? journal.files.map(String) : [];
+      restorePlan(planFactoryRestore(rels));
+      state.applied = Array.isArray(journal.appliedAfter) ? journal.appliedAfter : [];
+      syncAvailability();
+      saveState();
+      removeQuiet(rollbackJournalFile);
+      removeQuiet(readyMarkerFile);
+      lastBoot = { rolledBack: true, version: String(journal.version || baseVersion), at: nowIso(), reason: "rollback_journal" };
+      log("rollback_journal_recovered", { kind: "factory", phase: String(journal.phase || "") });
+      return true;
+    }
+    if (journal.kind === "rollback") {
+      const entry = journal.entry;
+      if (!entry || typeof entry !== "object") throw err("UPDATE_ROLLBACK", "回滚日志缺少生效记录");
+      restorePlan(planPendingRestore(entry));
+      state.applied = Array.isArray(journal.appliedAfter) ? journal.appliedAfter : state.applied.slice(0, -1);
+      syncAvailability();
+      saveState();
+      removeQuiet(rollbackJournalFile);
+      removeQuiet(readyMarkerFile);
+      lastBoot = { rolledBack: true, version: String(journal.version || entry.version || ""), at: nowIso(), reason: "rollback_journal" };
+      log("rollback_journal_recovered", { kind: "rollback", phase: String(journal.phase || "") });
+      return true;
+    }
+    throw err("UPDATE_ROLLBACK", "回滚日志类型无效");
+  }
+
+  function cancelObservation() {
+    observationSeq += 1;
+    if (healthyTimer) { clearTimeout(healthyTimer); healthyTimer = null; }
+  }
+  function probeVerdict(result) {
+    if (result === true) return { ok: true, reason: "" };
+    if (result && typeof result === "object") return { ok: result.ok === true, reason: String(result.reason || "") };
+    return { ok: false, reason: "健康探测未返回成功" };
+  }
+  function rollbackUnhealthyPending(reason, detail) {
+    const failed = pending;
+    if (!failed) return;
+    const message = String(detail || reason || "健康检查失败").slice(0, 300);
+    log("health_check_failed", { version: failed.version, reason: message });
+    try {
+      restorePending(failed);
+      clearPending();
+      syncAvailability();
+      lastBoot = { rolledBack: true, version: failed.version, at: nowIso(), reason: "health_check_failed" };
+      lastError = "健康检查失败，已回滚 " + failed.version;
+      log("rollback_ok", { version: failed.version, reason: "health_check_failed" });
+      try { scheduleRestart("health_check_failed"); } catch (error) {
+        restartRequired = true;
+        log("restart_failed", { reason: "health_check_failed", message: String(error.message || error) });
+      }
+    } catch (error) {
+      lastError = String(error.message || error);
+      lastBoot = { rolledBack: false, version: failed.version, at: nowIso(), reason: "health_check_failed", error: lastError };
+      log("rollback_failed", { message: lastError });
+      setJob({ phase: "error", finishedAt: now(), error: "健康检查失败且回滚失败：" + lastError });
+    }
+  }
+  // 监听成功只代表进程开始服务，不等于补丁健康：整个观察窗口内周期探测本地 /health，
+  // 任意一次失败立即回滚；窗口完整通过（最后一次探测也成功）才提交 applied。
+  // 同步返回的 healthCheck 走同步续调，兼容只伪造 setTimeout 的旧测试；异步探测等结果再排下一次。
+  function startObservation(healthCheck) {
+    cancelObservation();
+    const seq = observationSeq;
+    let remaining = healthyDelayMs;
+    const stepMs = Math.max(250, Math.min(2000, Math.floor(healthyDelayMs / 4) || 250));
+    const finish = () => {
+      if (seq !== observationSeq) return;
+      healthyTimer = null;
+      observationSeq += 1;
+      try { markHealthy(); } catch (error) { log("healthy_failed", { message: String(error.message || error) }); }
+    };
+    const fail = (verdict) => {
+      if (seq !== observationSeq) return;
+      observationSeq += 1;
+      healthyTimer = null;
+      rollbackUnhealthyPending("health_check_failed", verdict && verdict.reason ? verdict.reason : "health check failed");
+    };
+    const schedule = () => {
+      if (seq !== observationSeq) return;
+      const delay = Math.max(1, Math.min(stepMs, remaining));
+      healthyTimer = setTimeout(() => {
+        if (seq !== observationSeq) return;
+        healthyTimer = null;
+        let result;
+        try { result = typeof healthCheck === "function" ? healthCheck() : true; }
+        catch (error) { fail({ reason: String(error.message || error) }); return; }
+        if (result && typeof result.then === "function") {
+          result.then((value) => {
+            if (seq !== observationSeq) return;
+            const verdict = probeVerdict(value);
+            if (!verdict.ok) { fail(verdict); return; }
+            remaining -= stepMs;
+            if (remaining <= 0) finish(); else schedule();
+          }, (error) => {
+            if (seq !== observationSeq) return;
+            fail({ reason: String(error && error.message || error) });
+          });
+          return;
+        }
+        const verdict = probeVerdict(result);
+        if (!verdict.ok) { fail(verdict); return; }
+        remaining -= stepMs;
+        if (remaining <= 0) finish(); else schedule();
+      }, delay);
+      if (healthyTimer && healthyTimer.unref) healthyTimer.unref();
+    };
+    schedule();
   }
 
   function scheduleRestart(reason) {
@@ -1379,20 +1545,23 @@ export function createUpdater(options = {}) {
     const last = state.applied[state.applied.length - 1];
     setJob({ phase: "applying", startedAt: now(), message: "正在回滚到 " + (state.applied.length > 1 ? state.applied[state.applied.length - 2].version : baseVersion) });
     try {
-      for (const item of last.files || []) {
-        const target = resolveInside(appRoot, item.path);
-        const backup = path.join(last.backupDir, item.path.split("/").join(path.sep));
-        if (fs.existsSync(backup)) copyAtomic(backup, target);
-        else removeQuiet(target);
-      }
+      // 先预检全部备份（缺失/不是普通文件/目录越界）再写日志、动文件：
+      // 旧实现遇到缺失备份会直接删除被热更改过的目标文件，把用户代码一起删掉。
+      const plan = planPendingRestore(last);
       const beforeApplied = state.applied.slice();
-      state.applied.pop();
+      const appliedAfter = state.applied.slice(0, -1);
+      const journal = { kind: "rollback", version: last.version, entry: last, appliedAfter };
+      writeRollbackJournal({ ...journal, phase: "prepared" });
+      restorePlan(plan);
+      writeRollbackJournal({ ...journal, phase: "files_restored" });
+      state.applied = appliedAfter;
       syncAvailability();
       try { saveState(); } catch (error) {
         state.applied = beforeApplied;
         syncAvailability();
         throw error;
       }
+      removeQuiet(rollbackJournalFile);
       removeQuiet(readyMarkerFile);
       log("rollback_ok", { version: last.version });
       scheduleRestart("rollback");
@@ -1411,15 +1580,15 @@ export function createUpdater(options = {}) {
     const factory = ensureFactory();
     setJob({ phase: "applying", startedAt: now(), message: "正在恢复镜像出厂版本" });
     try {
-      const files = new Map();
-      for (const entry of state.applied) for (const item of entry.files || []) files.set(item.path, true);
-      for (const rel of files.keys()) {
-        const target = resolveInside(appRoot, rel);
-        const src = path.join(factory, rel.split("/").join(path.sep));
-        if (fs.existsSync(src)) copyAtomic(src, target);
-        else removeQuiet(target);
-      }
+      const files = new Set();
+      for (const entry of state.applied) for (const item of entry.files || []) files.add(item.path);
+      const rels = Array.from(files);
+      const plan = planFactoryRestore(rels);
       const beforeApplied = state.applied.slice();
+      const journal = { kind: "factory", version: baseVersion, files: rels, appliedAfter: [] };
+      writeRollbackJournal({ ...journal, phase: "prepared" });
+      restorePlan(plan);
+      writeRollbackJournal({ ...journal, phase: "files_restored" });
       state.applied = [];
       syncAvailability();
       try { saveState(); } catch (error) {
@@ -1427,9 +1596,10 @@ export function createUpdater(options = {}) {
         syncAvailability();
         throw error;
       }
+      removeQuiet(rollbackJournalFile);
       clearPending();
       restartRequired = true;
-      log("factory_restored", { files: files.size });
+      log("factory_restored", { files: rels.length });
       scheduleRestart("factory");
       return { ok: true, restartRequired };
     } catch (error) {
@@ -1440,6 +1610,7 @@ export function createUpdater(options = {}) {
   }
 
   function markHealthy() {
+    cancelObservation();
     if (!pending) return;
     const done = pending;
     const patchId = pendingPatchId(done);
@@ -1480,6 +1651,23 @@ export function createUpdater(options = {}) {
     loadState();
     loadSettings();
     try { ensureFactory(); } catch (error) { log("factory_missing", { message: String(error.message || error) }); }
+    // 先把上次中断的回滚/恢复出厂文件事务续完，再决定本次启动如何处置 pending。
+    try {
+      if (recoverRollbackJournal()) {
+        clearPending();
+        preflighted = true;
+        return { pending: false, rolledBack: true, version: lastBoot.version, reason: "rollback_journal" };
+      }
+    } catch (error) {
+      const message = String(error.message || error);
+      lastError = message;
+      log("rollback_journal_failed", { message });
+      const failedBoot = readPending();
+      lastBoot = { rolledBack: false, version: failedBoot ? failedBoot.version : baseVersion, at: nowIso(), error: message };
+      pending = failedBoot || null;
+      preflighted = true;
+      return { pending: Boolean(failedBoot), rolledBack: false, version: failedBoot ? failedBoot.version : baseVersion, error: message };
+    }
     const boot = readPending();
     if (!boot) {
       pending = null;
@@ -1506,41 +1694,44 @@ export function createUpdater(options = {}) {
         return { pending: true, rolledBack: false, version: boot.version, error: String(error.message || error) };
       }
     }
-    if (!boot.readyAt) {
-      const marker = readReadyMarker();
-      if (marker && readyMarkerMatches(marker, boot)) boot.readyAt = Number(marker.readyAt) || now();
+    // state.json 已提交 applied、但清理 pending/boot-ready 前崩溃：同版本/同 patchId 已生效，幂等清理即可，绝不能重复回滚。
+    const patchId = pendingPatchId(boot);
+    const committed = state.applied.some((item) => item && (
+      Boolean(item.patchId && String(item.patchId) === patchId) ||
+      String(item.version || "") === String(boot.version || "")
+    ));
+    if (committed) {
+      log("boot_already_committed", { version: boot.version, patchId });
+      pending = boot;
+      try {
+        markHealthy();
+        preflighted = true;
+        return { pending: false, version: boot.version };
+      } catch (error) {
+        log("healthy_failed", { message: String(error.message || error) });
+        preflighted = true;
+        return { pending: true, version: boot.version, error: String(error.message || error) };
+      }
     }
     const boots = Number(boot.boots || 0);
     if (boots >= 1) {
-      // 上一次补丁进程已经成功监听：观察窗口内被再次重启（看门狗、编排器、手动重启）
-      // 不是启动失败。直接把这次补丁记为生效，否则每次重启都会回滚到补丁前的旧版本。
-      if (boot.readyAt) {
-        log("boot_already_ready", { version: boot.version, boots });
-        pending = boot;
-        try {
-          markHealthy();
-          preflighted = true;
-          return { pending: false, version: boot.version };
-        } catch (error) {
-          log("healthy_failed", { message: String(error.message || error) });
-          preflighted = true;
-          return { pending: true, version: boot.version, error: String(error.message || error) };
-        }
-      }
-      log("boot_failed_rollback", { version: boot.version, boots });
+      // readyAt 只说明上一次进程曾经监听成功，不代表补丁健康。观察窗口尚未完整通过就再次重启
+      // （看门狗/编排器/手动重启）或 ready 落盘后崩溃：补丁从未被确认，必须回滚，不能凭 readyAt 直接提交。
+      const reason = boot.readyAt ? "observation_incomplete" : "boot_failed";
+      log(boot.readyAt ? "boot_observation_incomplete" : "boot_failed_rollback", { version: boot.version, boots });
       try {
         restorePending(boot);
         clearPending();
-        lastBoot = { rolledBack: true, version: boot.version, at: nowIso() };
-        log("rollback_ok", { version: boot.version });
+        lastBoot = { rolledBack: true, version: boot.version, at: nowIso(), reason };
+        log("rollback_ok", { version: boot.version, reason });
         preflighted = true;
-        return { pending: false, rolledBack: true, version: boot.version };
+        return { pending: false, rolledBack: true, version: boot.version, reason };
       } catch (error) {
-        lastBoot = { rolledBack: false, version: boot.version, error: String(error.message || error) };
+        lastBoot = { rolledBack: false, version: boot.version, at: nowIso(), reason, error: String(error.message || error) };
         log("rollback_failed", { message: String(error.message || error) });
         pending = boot;
         preflighted = true;
-        return { pending: true, rolledBack: false, error: String(error.message || error) };
+        return { pending: true, rolledBack: false, version: boot.version, error: String(error.message || error) };
       }
     }
     boot.boots = boots + 1;
@@ -1551,35 +1742,31 @@ export function createUpdater(options = {}) {
     return { pending: true, version: boot.version };
   }
 
-  function ready() {
+  function ready(options = {}) {
     if (!preflighted) {
       throw err("UPDATE_NOT_READY", "updater 未执行 preflight");
     }
-    if (pending) {
-      // 必须先落盘“已监听成功”，再开始观察计时：此后无论进程何时退出/被重启，下次启动都
-      // 只会确认生效而不会回滚；只有从未到达这里的启动失败才保留 boots 计数供回滚判定。
-      if (!pending.readyAt) {
-        const confirmed = { ...pending, patchId: pendingPatchId(pending), readyAt: now() };
-        try {
-          savePending(confirmed);
-          pending = confirmed;
-          removeQuiet(readyMarkerFile);
-          log("boot_ready", { version: confirmed.version, boots: Number(confirmed.boots || 0) });
-        } catch (error) {
-          let markerSaved = false;
-          try { saveReadyMarker(confirmed); markerSaved = true; }
-          catch (markerError) { log("boot_ready_marker_failed", { message: String(markerError.message || markerError) }); }
-          if (healthyTimer) { clearTimeout(healthyTimer); healthyTimer = null; }
-          log("boot_ready_save_failed", { message: String(error.message || error), markerSaved });
-          throw err("UPDATE_READY", "监听成功确认落盘失败：" + String(error.message || error), error);
-        }
+    if (!pending) return;
+    const healthCheck = options && typeof options.healthCheck === "function" ? options.healthCheck : () => true;
+    // readyAt 只记录“进程曾监听成功”，用于重启时判断是观察窗口未完成还是从未监听；
+    // 它不再作为生效依据，真正的提交只发生在整个观察窗口的探测全部成功之后。
+    if (!pending.readyAt) {
+      const confirmed = { ...pending, patchId: pendingPatchId(pending), readyAt: now() };
+      try {
+        savePending(confirmed);
+        pending = confirmed;
+        removeQuiet(readyMarkerFile);
+        log("boot_ready", { version: confirmed.version, boots: Number(confirmed.boots || 0) });
+      } catch (error) {
+        let markerSaved = false;
+        try { saveReadyMarker(confirmed); markerSaved = true; }
+        catch (markerError) { log("boot_ready_marker_failed", { message: String(markerError.message || markerError) }); }
+        cancelObservation();
+        log("boot_ready_save_failed", { message: String(error.message || error), markerSaved });
+        throw err("UPDATE_READY", "监听成功确认落盘失败：" + String(error.message || error), error);
       }
-      if (healthyTimer) clearTimeout(healthyTimer);
-      healthyTimer = setTimeout(() => {
-        try { markHealthy(); } catch (error) { log("healthy_failed", { message: String(error.message || error) }); }
-      }, healthyDelayMs);
-      if (healthyTimer.unref) healthyTimer.unref();
     }
+    startObservation(healthCheck);
   }
 
   async function tick() {
@@ -1616,7 +1803,7 @@ export function createUpdater(options = {}) {
 
   function stopScheduler() {
     if (schedulerTimer) { clearInterval(schedulerTimer); schedulerTimer = null; }
-    if (healthyTimer) { clearTimeout(healthyTimer); healthyTimer = null; }
+    cancelObservation();
   }
 
   function updateSettings(patch) {

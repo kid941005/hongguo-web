@@ -37,7 +37,7 @@ import {
 import { fail, headersOf, publicMessage, statusOf } from "./errors.mjs";
 import { openDb } from "./db.mjs";
 import { UserStore } from "./users.mjs";
-import { h264Args, vvcFrameRate, transcodeEncoderInfo, resetTranscodeEncoderCache } from "./transcode.mjs";
+import { h264Args, vvcFrameRate, transcodeEncoderInfo, ensureTranscodeEncoderInfo, resetTranscodeEncoderCache } from "./transcode.mjs";
 import { createOfficial, officialFetchPlan } from "./official.mjs";
 import { createLogThrottle } from "./log-throttle.mjs";
 import { createUpstreamGuard, isRejectStatus, upstreamCooldown } from "./upstream-guard.mjs";
@@ -866,9 +866,9 @@ section("h264Args（VVC / HEVC 编码参数）");
 
 const hevcArgs = h264Args({ kind: "hevc", mp4File: "x.mp4", hasAudio: true }).join(" ");
 ok(hevcArgs.includes("-preset superfast"), "HEVC 默认使用 superfast 预设");
-ok(hevcArgs.includes("-maxrate 2500k") && hevcArgs.includes("-bufsize 5000k"), "HEVC 有码率上限");
+ok(hevcArgs.includes("-maxrate 6000k") && hevcArgs.includes("-bufsize 12000k"), "HEVC 有码率上限（默认 6000k/12000k，issue #45）");
 const vvcArgs = h264Args({ kind: "vvc", vFile: "v.h266", aFile: "a.mp4", hasAudio: true }).join(" ");
-ok(vvcArgs.includes("-maxrate 2500k") && vvcArgs.includes("-bufsize 5000k"), "VVC 也补上码率上限");
+ok(vvcArgs.includes("-maxrate 6000k") && vvcArgs.includes("-bufsize 12000k"), "VVC 也补上码率上限（默认 6000k/12000k）");
 ok(vvcArgs.includes("-map 1:a:0"), "VVC 音频取自第二个输入");
 
 // issue #30：裸 VVC 输入没有时间戳，ffmpeg 默认按 25fps 解读 30fps 的片源 → 视频慢 20%。
@@ -901,14 +901,23 @@ resetTranscodeEncoderCache();
 
   const qsvArgs = h264Args({ kind: "hevc", mp4File: "x.mp4", hasAudio: true }, { encoder: "qsv" }).join(" ");
   ok(qsvArgs.includes("-c:v h264_qsv") && !qsvArgs.includes("libx264"), "encoder=qsv 使用 h264_qsv");
-  ok(qsvArgs.includes("-global_quality 23") && qsvArgs.includes("-maxrate 2500k"), "qsv 带质量与码率上限");
+  ok(qsvArgs.includes("-global_quality 23") && qsvArgs.includes("-maxrate 6000k") && qsvArgs.includes("-bufsize 12000k"), "qsv 带质量与码率上限（6000k/12000k）");
 
   const vaapiArgs = h264Args({ kind: "vvc", vFile: "v.h266", aFile: "a.mp4", hasAudio: true }, { encoder: "vaapi" }).join(" ");
   ok(vaapiArgs.includes("-vaapi_device") && vaapiArgs.includes("-c:v h264_vaapi"), "encoder=vaapi 使用 h264_vaapi 并指定设备");
-  ok(vaapiArgs.includes("format=nv12,hwupload") && vaapiArgs.includes("-qp 23"), "vaapi 先 nv12/hwupload 再编码");
+  ok(vaapiArgs.includes("format=nv12,hwupload") && vaapiArgs.includes("-rc_mode VBR") && vaapiArgs.includes("-b:v 5000k"), "vaapi 先 nv12/hwupload 再显式 VBR 编码（issue #45）");
+  ok(vaapiArgs.includes("-maxrate 6000k") && vaapiArgs.includes("-bufsize 12000k") && !vaapiArgs.includes("-qp 23"), "vaapi 不再用 -qp 强制 CQP，码率上限真正生效");
+
+  const nvencArgs = h264Args({ kind: "hevc", mp4File: "x.mp4", hasAudio: true }, { encoder: "nvenc" }).join(" ");
+  ok(nvencArgs.includes("-c:v h264_nvenc") && !nvencArgs.includes("libx264"), "encoder=nvenc 使用 h264_nvenc");
+  ok(nvencArgs.includes("-preset p4") && nvencArgs.includes("-tune hq") && nvencArgs.includes("-rc vbr") && nvencArgs.includes("-cq 23") && nvencArgs.includes("-b:v 0"), "nvenc 用 VBR + CQ 23 恒定质量");
+  ok(nvencArgs.includes("-maxrate 6000k") && nvencArgs.includes("-bufsize 12000k"), "nvenc 带码率上限");
+  const nvencVvcArgs = h264Args({ kind: "vvc", vFile: "v.h266", aFile: "a.mp4", hasAudio: true, frameRate: "30/1" }, { encoder: "nvenc" }).join(" ");
+  ok(nvencVvcArgs.includes("-f vvc") && nvencVvcArgs.includes("-framerate 30/1") && nvencVvcArgs.includes("-c:v h264_nvenc"), "nvenc 可用于 VVC 软解后的视频编码");
 
   const x264Args = h264Args({ kind: "hevc", mp4File: "x.mp4", hasAudio: true }, { encoder: "x264" }).join(" ");
   ok(x264Args.includes("-c:v libx264") && x264Args.includes("-crf 23"), "encoder=x264 保持原软件参数");
+  ok(x264Args.includes("-maxrate 6000k") && x264Args.includes("-bufsize 12000k"), "x264 默认码率上限同步提高到 6000k/12000k");
 
   const savedThreads = process.env.TRANSCODE_THREADS;
   process.env.TRANSCODE_THREADS = "1";
@@ -916,6 +925,14 @@ resetTranscodeEncoderCache();
   ok(x264ThreadsArgs.includes("-threads 1"), "TRANSCODE_THREADS 限制 x264 每路线程");
   if (savedThreads === undefined) delete process.env.TRANSCODE_THREADS;
   else process.env.TRANSCODE_THREADS = savedThreads;
+
+  process.env.TRANSCODE_ENCODER = "nvenc";
+  resetTranscodeEncoderCache();
+  const nvencPending = transcodeEncoderInfo();
+  eq(nvencPending.configured, "nvenc", "TRANSCODE_ENCODER=nvenc 被识别为已配置编码器");
+  eq(nvencPending.pending, true, "nvenc 探测异步进行，不同步阻塞事件循环");
+  ok(typeof ensureTranscodeEncoderInfo === "function", "nvenc 提供异步单飞探测入口");
+  resetTranscodeEncoderCache();
 
   process.env.TRANSCODE_ENCODER = "bogus";
   resetTranscodeEncoderCache();
@@ -2102,8 +2119,8 @@ section("账号自助删除（issue #35）");
   const store = new UserStore(db);
   const pwKey = "pass" + "word";
   try {
-    const a = store.register("delete_me", "secret1");
-    const b = store.register("keep_me", "secret2");
+    const a = await store.register("delete_me", "secret1");
+    const b = await store.register("keep_me", "secret2");
     eq(Number(db.prepare("PRAGMA foreign_keys").get().foreign_keys), 1, "删除账号：连接已启用 foreign_keys 级联");
     for (const u of [a, b]) {
       store.putHistory(u.user.id, { source: "hongguo", id: "1001", title: "记录", epIdx: 1, pos: 12, dur: 100 });
@@ -2112,7 +2129,7 @@ section("账号自助删除（issue #35）");
       store.setPrefs(u.user.id, { rate: 1.5 });
     }
     let wrong = null;
-    try { store.deleteAccount(a.user.id, "wrong-pass"); } catch (error) { wrong = error; }
+    try { await store.deleteAccount(a.user.id, "wrong-pass"); } catch (error) { wrong = error; }
     eq(wrong && wrong.code, "UNAUTHORIZED", "删除账号：密码错误被拒绝");
     eq(wrong && wrong.message, "密码不正确", "删除账号：密码错误有明确提示");
     ok(store.auth(a.token) != null, "删除账号：密码错误时令牌仍有效");
@@ -2121,10 +2138,10 @@ section("账号自助删除（issue #35）");
     eq(store.listFollows(a.user.id).length, 1, "删除账号：密码错误时追剧未动");
     eq(store.getPrefs(a.user.id).rate, 1.5, "删除账号：密码错误时播放偏好未动");
     let ghost = null;
-    try { store.deleteAccount(999999, "secret1"); } catch (error) { ghost = error; }
+    try { await store.deleteAccount(999999, "secret1"); } catch (error) { ghost = error; }
     eq(ghost && ghost.code, "UNAUTHORIZED", "删除账号：不存在的账号被拒绝");
 
-    const deleted = store.deleteAccount(a.user.id, "secret1");
+    const deleted = await store.deleteAccount(a.user.id, "secret1");
     eq(deleted.ok, true, "删除账号：正确密码删除成功");
     eq(store.auth(a.token), null, "删除账号：该账号所有旧令牌立即失效");
     eq(store.listHistory(a.user.id).length, 0, "删除账号：服务端观看历史清空");
@@ -2136,7 +2153,7 @@ section("账号自助删除（issue #35）");
     }
     eq(Number(db.prepare("SELECT COUNT(*) AS n FROM users WHERE id = ?").get(a.user.id).n), 0, "删除账号：users 行已删除");
     let relogin = null;
-    try { store.login("delete_me", "secret1"); } catch (error) { relogin = error; }
+    try { await store.login("delete_me", "secret1"); } catch (error) { relogin = error; }
     eq(relogin && relogin.code, "UNAUTHORIZED", "删除账号：已删账号无法再登录");
     ok(store.auth(b.token) != null && store.auth(b.token).username === "keep_me", "删除账号：另一账号仍可正常登录");
     eq(store.listHistory(b.user.id).length, 1, "删除账号：另一账号观看历史保留");
@@ -2147,11 +2164,11 @@ section("账号自助删除（issue #35）");
     const server = createServer({
       provider: { metrics: () => ({}) },
       sources: { activeId: "builtin", list: () => ({ sources: [{ id: "builtin" }] }) },
-      catalog: {}, users: store, webDir: path.join(HERE, "..", "web"), version: "0.0.0",
+      catalog: {}, users: store, webDir: path.join(HERE, "..", "web"), version: "0.0.0", token: "s3cret",
     });
     await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
     const base = "http://127.0.0.1:" + server.address().port;
-    const headers = { "content-type": "application/json", "x-auth-token": b.token };
+    const headers = { "content-type": "application/json", "x-auth-token": b.token, authorization: "Bearer s3cret" };
     try {
       const anonymous = await fetch(base + "/api/auth/me", { method: "DELETE", headers: { "content-type": "application/json" }, body: "{}" });
       await anonymous.text();
@@ -2165,7 +2182,7 @@ section("账号自助删除（issue #35）");
       const goneBody = await gone.json();
       eq(gone.status, 200, "删除账号接口：本人凭正确密码删除返回 200");
       eq(goneBody.ok, true, "删除账号接口：删除返回 ok");
-      const after = await fetch(base + "/api/auth/me", { headers: { "x-auth-token": b.token } });
+      const after = await fetch(base + "/api/auth/me", { headers: { "x-auth-token": b.token, authorization: "Bearer s3cret" } });
       await after.text();
       eq(after.status, 401, "删除账号接口：删除后旧令牌访问 /api/auth/me 是 401");
     } finally {
@@ -2176,7 +2193,7 @@ section("账号自助删除（issue #35）");
     ok(htmlSrc.includes('id="delAccountModal"') && htmlSrc.includes('id="btnDeleteAccount"'), "删除账号：账号菜单与确认弹窗已接入页面");
     ok(appSrc.includes("openDeleteAccount") && appSrc.includes("confirmDeleteAccount"), "删除账号：前端打开与确认逻辑存在");
     ok(appSrc.includes("deleteJson('/api/auth/me', body)"), "删除账号：前端调用 DELETE /api/auth/me 并提交密码");
-    ok(appSrc.includes("localStorage.removeItem(RATE_KEY + ':u' + uid)"), "删除账号：前端清掉该账号的倍速偏好");
+    ok(appSrc.includes("localStorage.removeItem(RATE_PREFIX + String(uid))"), "删除账号：前端清掉该账号的倍速偏好");
     ok(appSrc.includes("histClear();") && appSrc.includes("clearTimeout(pushTimer);"), "删除账号：前端清本地观看记录并取消待推送历史");
   } finally {
     try { db.close(); } catch {}
@@ -2736,7 +2753,7 @@ section("OTA 重启确认与更新可用性（v0.17.3 回归）");
     };
   };
 
-  // A. 真实下载并应用补丁 → 首次监听写 readyAt → 观察窗口内再次重启：不得回滚。
+  // A. 真实下载并应用补丁 → 首次监听写 readyAt → 观察窗口内再次重启：窗口未通过必须回滚旧版本。
   {
     const ctx = makeApp("second-boot");
     const logs = [];
@@ -2764,25 +2781,22 @@ section("OTA 重启确认与更新可用性（v0.17.3 回归）");
 
     const boot2 = makeUpdater(ctx, logs, fetchImpl);
     const r2 = await boot2.preflight();
-    eq(r2.pending, false, "OTA 回归：已监听成功后的再次启动不再挂起");
-    eq(r2.version, VERSION, "OTA 回归：再次启动确认新版本");
-    ok(!r2.rolledBack, "OTA 回归：观察窗口内再次重启不触发回滚");
+    eq(r2.pending, false, "OTA 回归：观察窗口内重启后不再挂起待确认");
+    eq(r2.rolledBack, true, "OTA 回归：观察窗口未完成前再次重启必须回滚");
+    eq(r2.reason, "observation_incomplete", "OTA 回归：回滚原因标记为观察窗口未完成");
     const st = boot2.status();
-    eq(st.version, VERSION, "OTA 回归：再次启动后版本仍是新版本");
-    eq(st.applied.length, 1, "OTA 回归：补丁记为生效");
-    eq(st.applied[0] && st.applied[0].version, VERSION, "OTA 回归：生效记录版本正确");
-    eq(st.pending, null, "OTA 回归：生效后清除 pending");
+    eq(st.version, BASE, "OTA 回归：回滚后版本回到基线");
+    eq(st.applied.length, 0, "OTA 回归：未通过观察窗口不得记为生效");
+    eq(st.pending, null, "OTA 回归：回滚后清除 pending");
     ok(!fs.existsSync(PENDING_PATH(ctx)), "OTA 回归：pending.json 已移除");
-    eq(fs.readFileSync(path.join(ctx.appRoot, "web", "app.js"), "utf8"), NEW, "OTA 回归：补丁文件未被还原");
-    ok(logs.some((line) => line.includes(`"event":"ota_boot_already_ready"`)), "OTA 回归：日志记录复用已监听确认");
-    ok(logs.some((line) => line.includes(`"event":"ota_healthy"`) && line.includes(VERSION)), "OTA 回归：日志记录补丁生效");
-    eq(boot2.updateInfo().available, false, "OTA 回归：生效后不再提示同一版本可更新");
-    eq(boot2.status().latest && boot2.status().latest.available, false, "OTA 回归：状态接口最新包标记已更新");
+    eq(fs.readFileSync(path.join(ctx.appRoot, "web", "app.js"), "utf8"), OLD, "OTA 回归：观察窗口内重启恢复旧文件");
+    ok(st.lastBoot && st.lastBoot.rolledBack === true, "OTA 回归：状态记录启动回滚");
+    ok(logs.some((line) => line.includes(`"event":"ota_boot_observation_incomplete"`)), "OTA 回归：日志记录观察窗口未完成");
+    ok(logs.some((line) => line.includes(`"event":"ota_rollback_ok"`) && line.includes("observation_incomplete")), "OTA 回归：日志记录回滚完成");
+    eq(boot2.updateInfo().available, true, "OTA 回归：回滚后重新提示同一版本可更新");
+    eq(boot2.status().latest && boot2.status().latest.available, true, "OTA 回归：回滚后状态接口可更新");
     const savedState = JSON.parse(fs.readFileSync(STATE_PATH(ctx), "utf8"));
-    eq(savedState.lastCheck && savedState.lastCheck.latest.available, false, "OTA 回归：持久化的可用标志同步为否");
-    let noUpdate = null;
-    try { await boot2.applyNow(); } catch (error) { noUpdate = error; }
-    ok(noUpdate && noUpdate.code === "UPDATE_NO_UPDATE", "OTA 回归：已生效版本再次应用被拒绝", noUpdate && (noUpdate.code + " " + noUpdate.message));
+    eq(savedState.lastCheck && savedState.lastCheck.latest.available, true, "OTA 回归：回滚后持久化可用标志恢复为是");
     boot2.stopScheduler();
   }
 
@@ -3205,16 +3219,17 @@ section("手动上传更新包（issue #33）");
      recommend: { async forYou(opts) { gotPost = opts; return { items: [], basis: { audience: opts.audience } }; } },
      webDir: path.join(HERE, "..", "web"),
      version: "0.0.0",
+     token: "s3cret",
    });
    await new Promise((resolve) => apiServer.listen(0, "127.0.0.1", resolve));
    const apiBase = "http://127.0.0.1:" + apiServer.address().port;
    try {
-     let res = await fetch(apiBase + "/api/recommend?page=2&audience=female");
+     let res = await fetch(apiBase + "/api/recommend?page=2&audience=female", { headers: { authorization: "Bearer s3cret" } });
      await res.json();
      eq(res.status, 200, "推荐接口：GET 携带 audience 参数正常返回");
      eq(gotGet && gotGet.aud, "female", "推荐接口：GET audience 原样交给目录层归一化");
      eq(gotGet && gotGet.page, 2, "推荐接口：GET 仍正确解析 page 参数");
-     res = await fetch(apiBase + "/api/for-you", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ seeds: [], audience: "female" }) });
+     res = await fetch(apiBase + "/api/for-you", { method: "POST", headers: { "content-type": "application/json", authorization: "Bearer s3cret" }, body: JSON.stringify({ seeds: [], audience: "female" }) });
      await res.json();
      eq(res.status, 200, "猜你喜欢接口：POST 携带 audience 正常返回");
      eq(gotPost && gotPost.audience, "female", "猜你喜欢接口：POST 把 audience 传给推荐服务");

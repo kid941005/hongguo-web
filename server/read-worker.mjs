@@ -88,26 +88,38 @@ const HOP_BY_HOP = new Set([
   "connection", "keep-alive", "proxy-connection", "proxy-authenticate",
   "proxy-authorization", "te", "trailer", "transfer-encoding", "upgrade",
 ]);
-function forwardToBackend(req, res, pathname) {
-  if (!BACKEND_PORT) { sendUnavailable(res); return; }
+// 内部信任头：只能由边缘副本根据真实 socket 对端重新生成；客户端自带的同名头一律先剥离。
+const INTERNAL_EDGE_HEADERS = ["x-hg-client-ip", "x-hg-edge-token", "x-hg-edge-peer"];
+function normalizePeer(value) {
+  let peer = String(value || "").trim();
+  if (peer.startsWith("[") && peer.includes("]")) peer = peer.slice(1, peer.indexOf("]"));
+  if (/^::ffff:/i.test(peer)) peer = peer.slice(7);
+  return peer;
+}
+function buildEdgeHeaders(req, edgeToken = process.env.HG_EDGE_TOKEN || "") {
   const headers = { ...req.headers };
   const connectionTokens = String(headers.connection || "").split(",").map((v) => v.trim().toLowerCase()).filter(Boolean);
   for (const name of HOP_BY_HOP) delete headers[name];
   for (const name of connectionTokens) delete headers[name];
-  // 客户端 IP 只信边缘看到的真实 socket 对端：丢弃客户端自带的同名内部头/伪造 XFF，
-  // 写入真实对端供 backend 按 IP 限流（否则全部用户共用 127.0.0.1 桶，或可伪造 XFF 绕过）。
-  delete headers["x-hg-client-ip"];
-  delete headers["x-hg-edge-token"];
-  let peer = String((req.socket && req.socket.remoteAddress) || "").trim();
-  if (peer.startsWith("[") && peer.includes("]")) peer = peer.slice(1, peer.indexOf("]"));
-  if (/^::ffff:/i.test(peer)) peer = peer.slice(7);
+  // 客户端伪造的 x-hg-edge-peer / x-hg-edge-token / x-hg-client-ip 全部丢弃，随后只写入边缘真实观察值。
+  for (const name of INTERNAL_EDGE_HEADERS) delete headers[name];
+  const peer = normalizePeer(req.socket && req.socket.remoteAddress);
   if (peer) {
-    headers["x-forwarded-for"] = peer;
-    if (process.env.HG_EDGE_TOKEN) {
+    // 保留客户端/反代原始 X-Forwarded-For 链并追加边缘看到的真实 socket 对端，绝不覆盖原始链。
+    const originalXff = String(headers["x-forwarded-for"] || "").trim();
+    headers["x-forwarded-for"] = originalXff ? originalXff + ", " + peer : peer;
+    headers["x-hg-edge-peer"] = peer;
+    if (edgeToken) {
+      headers["x-hg-edge-token"] = edgeToken;
+      // 兼容尚未迁移的旧后端；新后端只信 x-hg-edge-peer + 原始 XFF（经 TRUST_PROXY/TRUSTED_PROXIES 解析）。
       headers["x-hg-client-ip"] = peer;
-      headers["x-hg-edge-token"] = process.env.HG_EDGE_TOKEN;
     }
   }
+  return headers;
+}
+function forwardToBackend(req, res, pathname) {
+  if (!BACKEND_PORT) { sendUnavailable(res); return; }
+  const headers = buildEdgeHeaders(req);
   const method = String(req.method || "GET").toUpperCase();
   const upstream = http.request({
     host: "127.0.0.1",
@@ -145,7 +157,29 @@ function forwardToBackend(req, res, pathname) {
   req.pipe(upstream);
 }
 
+let inflight = 0;
+const inflightResponses = new Set();
+let drainCheck = null;
+let closing = false;
+function trackRequest(req, res) {
+  inflight += 1;
+  inflightResponses.add(res);
+  let done = false;
+  const onDone = () => {
+    if (done) return;
+    done = true;
+    inflight -= 1;
+    inflightResponses.delete(res);
+    if (!closing) return;
+    // 在途请求完成后连接变为空闲：只关闭空闲连接，让 server.close 能尽快自然完成。
+    try { server.closeIdleConnections && server.closeIdleConnections(); } catch {}
+    if (drainCheck) drainCheck();
+  };
+  res.once("finish", onDone);
+  res.once("close", onDone);
+}
 const server = http.createServer((req, res) => {
+  trackRequest(req, res);
   let url;
   try { url = new URL(req.url || "/", "http://localhost"); } catch { forwardToBackend(req, res, ""); return; }
   const method = String(req.method || "GET").toUpperCase();
@@ -169,17 +203,50 @@ server.listen(PORT, HOST, () => {
   log("read_worker_listening", { port, host: HOST, pid: process.pid, version, backendPort: BACKEND_PORT });
   sendToPrimary({ type: "read-ready", pid: process.pid, port });
 });
-let closing = false;
+// 优雅关停：停止接收新连接 → 只关闭空闲连接 → 等待在途 HTTP 请求排空；
+// 达到有界超时（HG_READ_SHUTDOWN_TIMEOUT_MS / HG_SHUTDOWN_TIMEOUT_MS，默认 5s）后强制关闭剩余连接并 flushCache 退出 0。
+const READ_SHUTDOWN_TIMEOUT_MS = (() => {
+  const raw = process.env.HG_READ_SHUTDOWN_TIMEOUT_MS || process.env.HG_SHUTDOWN_TIMEOUT_MS;
+  const n = Math.floor(Number(raw));
+  return Number.isFinite(n) && n > 0 ? n : 5000;
+})();
+let serverClosed = false;
+let shutdownPromise = null;
 function shutdown(signal) {
-  if (closing) return;
+  if (shutdownPromise) return shutdownPromise;
   closing = true;
-  try { server.close(); } catch {}
-  try { server.closeAllConnections && server.closeAllConnections(); } catch {}
-  const finish = () => {
-    Promise.resolve(catalog.flushCache ? catalog.flushCache() : null).catch(() => {}).finally(() => process.exit(0));
-  };
-  Promise.resolve().then(finish);
-  setTimeout(() => process.exit(0), 5000).unref();
+  log("read_worker_shutdown", { signal, inflight, timeoutMs: READ_SHUTDOWN_TIMEOUT_MS });
+  shutdownPromise = new Promise((resolve) => {
+    let finished = false;
+    let forceTimer = null;
+    const finish = (forced) => {
+      if (finished) return;
+      finished = true;
+      if (forceTimer) clearTimeout(forceTimer);
+      if (forced) {
+        log("read_worker_shutdown_forced", { signal, inflight });
+        for (const res of inflightResponses) { try { res.destroy(); } catch {} }
+        try { server.closeAllConnections && server.closeAllConnections(); } catch {}
+      }
+      Promise.resolve(catalog.flushCache ? catalog.flushCache() : null)
+        .catch(() => {})
+        .finally(() => { resolve(); process.exit(0); });
+    };
+    const maybeDrained = () => {
+      if (finished) return;
+      if (inflight === 0 && serverClosed) finish(false);
+    };
+    drainCheck = maybeDrained;
+    forceTimer = setTimeout(() => finish(true), READ_SHUTDOWN_TIMEOUT_MS);
+    if (forceTimer.unref) forceTimer.unref();
+    try {
+      server.close(() => { serverClosed = true; maybeDrained(); });
+    } catch { serverClosed = true; }
+    if (!server.listening) serverClosed = true;
+    try { server.closeIdleConnections && server.closeIdleConnections(); } catch {}
+    maybeDrained();
+  });
+  return shutdownPromise;
 }
 process.on("SIGTERM", () => shutdown("SIGTERM"));
 process.on("SIGINT", () => shutdown("SIGINT"));

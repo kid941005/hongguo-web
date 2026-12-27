@@ -506,8 +506,12 @@ await test("HLS-2 GET 保持功能：创建任务、改写绝对分片 URL；已
   assert.equal(r.ok, true, "GET 应成功: " + (r.error && r.error.message));
   assert.equal(got.res.state.status, 200);
   assert.equal(got.res.state.headers["x-stream-transcode"], "1");
-  assert.match(got.res.state.body, /URI="\/api\/tc\/92001\/720p\/init\.mp4\?at=p2"/);
-  assert.match(got.res.state.body, /\/api\/tc\/92001\/720p\/seg_00000\.m4s\?at=p2/);
+  // F10：清单中的分片/初始化 URL 必须携带随机任务代次 gen（?gen=<gen>&at=p2），防止旧 URL 命中新任务
+  const genMatch = /[?&]gen=([A-Za-z0-9_-]{16,})/.exec(got.res.state.body);
+  assert.ok(genMatch, "清单 URI 应携带 gen 任务代次");
+  const gen = genMatch[1];
+  assert.match(got.res.state.body, new RegExp('URI="/api/tc/92001/720p/init\\.mp4\\?gen=' + gen + '&at=p2"'));
+  assert.match(got.res.state.body, new RegExp('/api/tc/92001/720p/seg_00000\\.m4s\\?gen=' + gen + '&at=p2'));
   assert.ok(!got.res.state.body.includes("URI=\"init.mp4\""), "原始相对 init 路径应被改写");
   assert.equal(tracker.calls(), 1, "GET 应 spawn 一次转码");
   await waitFor(() => hlsMod.hlsTranscodeStats().active === 0, 2500, "假 ffmpeg 退出并释放槽位");

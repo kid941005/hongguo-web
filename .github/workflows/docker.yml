@@ -6,17 +6,105 @@ on:
     tags: ["v*"]
   workflow_dispatch:
 
-permissions:
-  # contents: write 用于在 tag 构建时创建/更新 GitHub Release 并上传 OTA 补丁资产。
-  contents: write
-  packages: write
+# 顶层默认零权限：写令牌只授予真正需要它的 job，校验/安装步骤拿不到写令牌。
+permissions: {}
+
+# 同一 ref 的多次触发串行执行且不取消进行中的运行（避免旧构建晚完成覆盖新标签）；不同 ref 可并行。
+# release job 另有全局互斥组 ota-release（见 jobs.release.concurrency），所有 tag 的 OTA 发布串行。
+concurrency:
+  group: docker-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
-  image:
+  # 只读校验：离线自测 + 全部专项回归 + 生产依赖漏洞门禁；本 job 只有 contents: read。
+  verify:
+    name: Verify (selftest, specialized tests, prod audit)
     runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
     steps:
+      # 先校验发布 tag 格式：非法 v* tag 必须在任何构建/推送/latest 移动之前失败（与 OTA 的纯 x.y.z 约束一致）。
+      - name: Validate release tag
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -eu
+          if [ "${REF_TYPE}" = "tag" ]; then
+            # grep 按行匹配：先拒绝换行，避免多行输入只匹配其中一行就通过。
+            if [ "$(printf '%s' "${REF_NAME}" | wc -l | tr -d ' ')" -ne 0 ]; then
+              echo "发布 tag 不能包含换行: ${REF_NAME}" >&2
+              exit 1
+            fi
+            if ! printf '%s' "${REF_NAME}" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
+              echo "发布 tag 必须是 v<主>.<次>.<修>（纯 x.y.z，与 OTA 清单约束一致）: ${REF_NAME}" >&2
+              exit 1
+            fi
+          fi
+
       # 供应链：动作固定到已核对的完整 commit（注释保留可读主版本）；升版必须人工复核 diff。
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      # 与 Dockerfile 同一 Node 版本与多架构摘要；corepack 按 server/package.json 的 packageManager
+      # 使用固定 pnpm@9.15.9（corepack 按 packageManager 解析），不再用未固定的包运行器临时拉取 pnpm。专项测试均不依赖真实 ffmpeg/GPU/外网。
+      - name: Selftest and specialized regressions (Node pinned, offline)
+        env:
+          NODE_IMAGE: node:22.22.2-trixie-slim@sha256:55931e785da6feb47a9ed9ee54093b7710f3cbab9962708e5c4c9b5318c66451
+        run: |
+          set -eu
+          docker run --rm \
+            -v "$GITHUB_WORKSPACE:/w" \
+            -w /w \
+            "$NODE_IMAGE" \
+            sh -eu -c '
+              corepack enable
+              cd server
+              pnpm install --prod --frozen-lockfile
+              cd ..
+              node server/selftest.mjs
+              for t in server/tests/*.mjs; do
+                echo "::group::specialized $t"
+                node "$t"
+                echo "::endgroup::"
+              done
+            '
+
+      - name: Dependency audit gate (production, high+)
+        env:
+          NODE_IMAGE: node:22.22.2-trixie-slim@sha256:55931e785da6feb47a9ed9ee54093b7710f3cbab9962708e5c4c9b5318c66451
+        run: |
+          set -eu
+          docker run --rm \
+            -v "$GITHUB_WORKSPACE/server:/s" \
+            -w /s \
+            "$NODE_IMAGE" \
+            sh -eu -c '
+              corepack enable
+              pnpm audit --prod --audit-level=high
+            '
+
+  # 镜像构建与推送：只有 main 分支 push（或 main 上的手动 dispatch）产出 edge；
+  # 只有 push 的 v* tag（纯 x.y.z，verify 已校验）产出同名版本号与 latest。
+  # 其他 ref 的手动 dispatch 只跑 verify，本 job 被 if 跳过，绝不推送任何标签。
+  # 本 job 只需要读仓库 + 推送 GHCR 的 packages: write，不持有 contents: write。
+  image:
+    needs: verify
+    if: github.ref == 'refs/heads/main' || (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      digest: ${{ steps.digest.outputs.digest }}
+      version: ${{ steps.meta.outputs.version }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
       - uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3.7.0
 
@@ -29,44 +117,62 @@ jobs:
         id: meta
         env:
           DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          REPOSITORY: ${{ github.repository }}
         run: |
           set -eu
-          ghcr="ghcr.io/$(echo "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')"
-          name="$(echo "${GITHUB_REPOSITORY#*/}" | tr '[:upper:]' '[:lower:]')"
-          dh_user="$(echo "${DOCKERHUB_USERNAME}" | tr '[:upper:]' '[:lower:]')"
+          ghcr="ghcr.io/$(printf '%s' "${REPOSITORY}" | tr '[:upper:]' '[:lower:]')"
+          name="$(printf '%s' "${REPOSITORY#*/}" | tr '[:upper:]' '[:lower:]')"
+          dh_user="$(printf '%s' "${DOCKERHUB_USERNAME}" | tr '[:upper:]' '[:lower:]')"
           dh_repo=""
           if [ -n "${dh_user}" ]; then
             dh_repo="docker.io/${dh_user}/${name}"
           fi
 
-          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
-            version="${GITHUB_REF_NAME#v}"
+          if [ "${REF_TYPE}" = "tag" ]; then
+            version="${REF_NAME#v}"
+            # 写 GITHUB_OUTPUT 前做字符白名单校验，阻止换行/元字符注入输出与镜像 tag。
+            case "${version}" in
+              ''|.*|-*|*[!0-9A-Za-z._-]*)
+                echo "非法 tag 版本号: ${REF_NAME}" >&2
+                exit 1
+                ;;
+            esac
             tags="${ghcr}:${version},${ghcr}:latest"
             if [ -n "${dh_repo}" ]; then
               tags="${tags},${dh_repo}:${version},${dh_repo}:latest"
             fi
           else
+            # 非 tag 只允许 main 分支产出 edge；其他分支一律失败退出，不产出可被 dispatch 的 edge 标签。
+            if [ "${REF_TYPE}" != "branch" ] || [ "${REF_NAME}" != "main" ]; then
+              echo "拒绝为非 main 分支/非 v* tag 构建镜像: ref_type=${REF_TYPE} ref=${REF_NAME}" >&2
+              exit 1
+            fi
             version=edge
             tags="${ghcr}:edge"
             if [ -n "${dh_repo}" ]; then
               tags="${tags},${dh_repo}:edge"
             fi
           fi
+          case "${dh_repo}" in
+            *[!a-z0-9._/-]*)
+              echo "DOCKERHUB_USERNAME 含非法字符" >&2
+              exit 1
+              ;;
+          esac
+          case "${tags}" in
+            *[!a-z0-9._/:,-]*)
+              echo "镜像标签含非法字符" >&2
+              exit 1
+              ;;
+          esac
 
-          echo "tags=${tags}" >> "$GITHUB_OUTPUT"
-          echo "version=${version}" >> "$GITHUB_OUTPUT"
-          echo "dockerhub=${dh_repo}" >> "$GITHUB_OUTPUT"
-
-      # 密钥派生/分块解密/播放签名这些纯逻辑一旦改坏，镜像是能构建成功的，
-      # 只是上线后所有播放失效。构建前先离线自测（不联网）。
-      - name: Selftest (offline)
-        run: |
-          set -eu
-          # 仓库根目录没有 package.json，corepack 在根目录调用 pnpm 会解析不到
-          # packageManager，转而下载 latest 并与 server/package.json 的 9.15.9 冲突。
-          # 这里用 npx 显式固定版本，避开 corepack 的版本解析。
-          npx --yes pnpm@9.15.9 --prefix server install --prod --frozen-lockfile
-          node server/selftest.mjs
+          {
+            echo "tags=${tags}"
+            echo "version=${version}"
+            echo "dockerhub=${dh_repo}"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Login to GHCR
         uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
@@ -84,6 +190,7 @@ jobs:
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
       - name: Build and push
+        id: build
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
         with:
           context: .
@@ -98,34 +205,177 @@ jobs:
           labels: |
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.version=${{ steps.meta.outputs.version }}
+            org.opencontainers.image.revision=${{ github.sha }}
             org.opencontainers.image.licenses=GPL-3.0-only
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
-      # tag 构建额外产出「轻量热更新补丁」：web/ 与 server/ 运行文件的 tar.gz + 清单，
-      # 客户端在「系统设置 → 轻量热更新」里检查、下载、校验并应用。edge 构建不发补丁。
+      # 发布验收以不可变 digest 为准：校验 build-push-action 产出的 digest，写入 job output 与 job summary。
+      # 生产部署请把 compose 的 image 固定为 ghcr.io/<owner>/<repo>@sha256:<digest>；:latest / :edge 只是可变别名。
+      - name: Record image digest
+        id: digest
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          set -eu
+          case "${DIGEST}" in
+            sha256:*) digest_hex="${DIGEST#sha256:}" ;;
+            *)
+              echo "构建未产出可用的镜像 digest: ${DIGEST}" >&2
+              exit 1
+              ;;
+          esac
+          case "${digest_hex}" in
+            ''|*[!0-9a-f]*)
+              echo "镜像 digest 格式非法: ${DIGEST}" >&2
+              exit 1
+              ;;
+          esac
+          if [ "${#digest_hex}" -ne 64 ]; then
+            echo "镜像 digest 长度非法: ${DIGEST}" >&2
+            exit 1
+          fi
+          repo="$(printf '%s' "${REPOSITORY}" | tr '[:upper:]' '[:lower:]')"
+          pinned="ghcr.io/${repo}@${DIGEST}"
+          {
+            echo "digest=${DIGEST}"
+            echo "pinned=${pinned}"
+          } >> "$GITHUB_OUTPUT"
+          {
+            echo "### Published image digest"
+            echo ""
+            echo "- version: \`${VERSION}\`"
+            echo "- immutable ref: \`${pinned}\`"
+            echo ""
+            echo "生产部署请用上面的 @sha256 digest 固定镜像；:latest / :edge 只是可变别名。"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # tag 构建额外产出「轻量热更新补丁」：web/ 与 server/ 运行文件的 tar.gz + 清单，
+  # 客户端在「系统设置 → 轻量热更新」里检查、下载、校验并应用。edge 构建不发补丁。
+  # 只有本 job 持有 contents: write（创建 GitHub Release 并上传 OTA 资产）与 OTA 签名密钥。
+  # environment: ota-release 让管理员在仓库 Settings → Environments 配置 required reviewers / 部署限制；
+  # 未配置时 GitHub 会隐式创建无保护的同名环境（不会自动有审批），所以必须由管理员显式创建并配置。
+  release:
+    name: Publish OTA patch (tag only)
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [verify, image]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: ota-release
+    # 独立于顶层按 ref 并发的全局互斥组：所有 tag 的 OTA 发布串行，不取消进行中的发布。
+    # 注意 GitHub 语义：同一并发组已有运行中任务时，新任务进入 pending，旧的 pending 会被新 pending 取代；
+    # 已发布资产不可变，被取代的 tag 重新运行即可安全补发。
+    concurrency:
+      group: ota-release
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+          # 需要完整历史来判断 tag 提交是否为 origin/main 的祖先。
+          fetch-depth: 0
+
+      # 安全门：签名密钥只存在于后续步骤；这里先拉取最新 origin/main 并校验 tag 提交已合并进 main。
+      # 不通过则整个 job 失败，后面的 Build update patch（唯一注入签名密钥的步骤）不会执行、不会生成签名。
+      - name: Verify tag commit is an ancestor of origin/main
+        run: |
+          set -eu
+          git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
+          if ! git cat-file -e "${GITHUB_SHA}^{commit}" 2>/dev/null; then
+            echo "拒绝发布：tag 指向的提交 ${GITHUB_SHA} 不存在" >&2
+            exit 1
+          fi
+          if ! git merge-base --is-ancestor "${GITHUB_SHA}" refs/remotes/origin/main; then
+            echo "拒绝发布：tag 指向的提交 ${GITHUB_SHA} 不是 origin/main 的祖先；只能对已合并进 main 的提交打 v* tag" >&2
+            exit 1
+          fi
+          echo "OK: ${GITHUB_SHA} 已包含在 origin/main 中"
+
       - name: Build update patch
-        if: startsWith(github.ref, 'refs/tags/v')
         id: patch
         env:
           OTA_SIGNING_KEY: ${{ secrets.OTA_SIGNING_KEY }}
+          NODE_IMAGE: node:22.22.2-trixie-slim@sha256:55931e785da6feb47a9ed9ee54093b7710f3cbab9962708e5c4c9b5318c66451
+          REF_NAME: ${{ github.ref_name }}
         run: |
           set -eu
-          version="${GITHUB_REF_NAME#v}"
+          version="${REF_NAME#v}"
+          # OTA 版本号必须是纯 x.y.z（README「发布补丁」约束）；先拒绝换行，防止多行输入只匹配其中一行并污染 GITHUB_OUTPUT。
+          if [ "$(printf '%s' "${version}" | wc -l | tr -d ' ')" -ne 0 ]; then
+            echo "OTA 版本号不能包含换行: ${REF_NAME}" >&2
+            exit 1
+          fi
+          if ! printf '%s' "${version}" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "OTA 版本号必须是纯 x.y.z: ${REF_NAME}" >&2
+            exit 1
+          fi
           echo "version=${version}" >> "$GITHUB_OUTPUT"
-          node scripts/make-update-manifest.mjs --version "${version}" --out dist
+          # -e OTA_SIGNING_KEY（不带 =值）由 docker 从当前环境透传，密钥不出现在命令行参数里。
+          docker run --rm \
+            -e OTA_SIGNING_KEY \
+            -v "$GITHUB_WORKSPACE:/w" \
+            -w /w \
+            "$NODE_IMAGE" \
+            node scripts/make-update-manifest.mjs --version "${version}" --out dist
 
       - name: Publish update assets to release
-        if: startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ steps.patch.outputs.version }}
         run: |
           set -eu
-          version="${{ steps.patch.outputs.version }}"
-          tag="v${version}"
-          if gh release view "$tag" >/dev/null 2>&1; then
-            gh release upload "$tag" dist/hongguo-web-patch-*.tar.gz dist/update-manifest.json --clobber
+          # 不把表达式直接插进 shell；经 env 中转后再做同一份白名单校验。
+          if [ "$(printf '%s' "${VERSION}" | wc -l | tr -d ' ')" -ne 0 ]; then
+            echo "非法版本号（包含换行）: ${VERSION}" >&2
+            exit 1
+          fi
+          if ! printf '%s' "${VERSION}" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "非法版本号: ${VERSION}" >&2
+            exit 1
+          fi
+          tag="v${VERSION}"
+          patch="dist/hongguo-web-patch-${VERSION}.tar.gz"
+          manifest="dist/update-manifest.json"
+          for f in "${patch}" "${manifest}"; do
+            if [ ! -f "${f}" ]; then
+              echo "缺少待发布资产: ${f}" >&2
+              exit 1
+            fi
+          done
+          # 已存在的 Release 资产视为不可变：绝不使用 --clobber。
+          # 逐个下载已发布资产并与本次构建产物比对 SHA-256：
+          #   - 完全一致：跳过（不重传、不覆盖），最终成功；
+          #   - 任一不一致：明确失败退出非零，保留旧资产（需提升版本号重新发布）；
+          #   - 已存在 Release 但缺少某个资产：只补传缺失的那个（仍不带 --clobber）。
+          if gh release view "${tag}" >/dev/null 2>&1; then
+            echo "Release ${tag} 已存在：校验已发布资产，禁止覆盖"
+            existing_dir="$(mktemp -d)"
+            trap 'rm -rf "${existing_dir}"' EXIT
+            missing=""
+            for f in "${patch}" "${manifest}"; do
+              name="$(basename "${f}")"
+              if gh release download "${tag}" --pattern "${name}" --dir "${existing_dir}" >/dev/null 2>&1 && [ -f "${existing_dir}/${name}" ]; then
+                local_sha="$(sha256sum "${f}" | awk '{print $1}')"
+                published_sha="$(sha256sum "${existing_dir}/${name}" | awk '{print $1}')"
+                if [ "${local_sha}" != "${published_sha}" ]; then
+                  echo "拒绝覆盖：已发布资产 ${name} 与本次构建不一致（已发布 sha256=${published_sha}，本次 sha256=${local_sha}）；保留旧资产，请提升版本号发布新 tag。" >&2
+                  exit 1
+                fi
+                echo "已发布资产一致，跳过: ${name} (sha256=${local_sha})"
+              else
+                echo "已发布 Release 缺少资产，将补传: ${name}"
+                missing="${missing} ${f}"
+              fi
+            done
+            if [ -n "${missing}" ]; then
+              # 只上传缺失资产；不带 --clobber，若资产已被并发创建则 gh 报错退出而不是覆盖。
+              gh release upload "${tag}" ${missing}
+            fi
           else
-            gh release create "$tag" dist/hongguo-web-patch-*.tar.gz dist/update-manifest.json \
-              --title "v${version}" --generate-notes
+            gh release create "${tag}" "${patch}" "${manifest}" \
+              --title "v${VERSION}" --generate-notes
           fi

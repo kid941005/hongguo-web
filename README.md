@@ -31,7 +31,7 @@
 
 | 模块 | 能力 |
 | --- | --- |
-| 内置红果 | V5 签名取址（SM3 + x-helios / x-medusa / x-ss-stub）+ CENC 分块解密 + Range 转发；360P H.264、720P VVC、1080P HEVC 由服务端按需转成 H.264 HLS；系列剧季表切换 |
+| 内置红果 | V5 签名取址（SM3 + x-helios / x-medusa / x-ss-stub）+ CENC 分块解密 + Range 转发；360P H.264、720P VVC、1080P HEVC；支持 HEVC 的浏览器 1080P 原片直连，其余由服务端按需转成 H.264 HLS；系列剧季表切换 |
 | JS 源 | 单文件 spider，独立 worker 线程沙箱；网页内导入 / 自检 / 删除 / 自动更新；多源聚合搜索；播放失败自动换源；直连 / 代理线路一键切换 |
 | 发现 | 首页、分类分页、搜索、推荐（多榜单真实评分合并，可按男频 / 女频偏好重排）、猜你喜欢（协同过滤 + 相似题材 + 热门兜底）、无限滚动 |
 | 播放 | HLS 多码率切档、当前分辨率徽标、0.5×–2× 倍速、全屏、上一集 / 下一集、定时关闭（5–720 分钟或播完本剧）、换集工具栏静默、常显进度、单击暂停 / 双击全屏、失败诊断、替代源 |
@@ -39,7 +39,7 @@
 | 个人数据 | 账号登录、观看历史 / 续播、收藏、追剧提醒、倍速偏好，SQLite 跨设备同步 |
 | 界面 | 深色 / 浅色 / 跟随设备、响应式、手机端菜单抽屉、PWA、深链 |
 | 运维 | /health、/api/metrics、/api/alerts、缓存清理、下一集预热、访问日志、Webhook 告警、播放通道探针、在线热更新（OTA） |
-| 质量 | server/selftest.mjs 离线自测（813 断言）+ P2/P3 专项回归，CI 构建镜像前先跑 |
+| 质量 | server/selftest.mjs 离线自测（1193 断言）+ 专项回归（24 套），CI 构建镜像前先跑离线自测、专项回归与生产依赖审计 |
 
 ## 界面
 
@@ -71,20 +71,20 @@
 ```bash
 git clone https://github.com/kid941005/hongguo-web.git
 cd hongguo-web
+# 先编辑 compose.yaml：把 TOKEN 的占位符 CHANGE_ME_ACCESS_TOKEN 改成你自己的长随机口令
 docker compose up -d
 ```
+
+> `compose.yaml` 里的 `TOKEN: CHANGE_ME_ACCESS_TOKEN` 是占位符：**必须改成自己的长随机口令，否则启动拒绝**（`start.mjs` 输出 `token_placeholder_rejected` 并以退出码 1 结束，不监听端口、不写数据），避免默认口令或空口令裸奔。配置全部直接写在 compose 文件里，不使用 `.env`，也不支持 `${PORT}` 之类的 shell / 环境变量插值。
 
 首次启动会拉取镜像并创建两样东西：
 
 - 容器：`hongguo-web`
 - 数据目录：`./hongguo-data`（账号、历史、收藏、导入的源都在这里，可直接备份）
 
-浏览器打开 <http://localhost:8787> 即可。换端口不必改文件：
+默认端口映射为 `127.0.0.1:8787:8787`，只绑定宿主机回环地址，浏览器打开 <http://localhost:8787> 即可。换端口直接改 `compose.yaml`（`ports` 与 `environment.PORT` 两处一起改），再执行 `docker compose up -d`。
 
-```bash
-PORT=9000 docker compose up -d
-# 打开 http://localhost:9000
-```
+> 仅本机只读调试时才可以显式写成 `TOKEN: ""`：此时按只读白名单默认拒绝，只放行无状态公开浏览/播放，所有写请求、账号/我的数据、源日志与健康检查、更新、下载、`/api/metrics` 等一律返回 403 `PROTECTED`。需要账号、收藏、源管理或任何对外暴露时，必须设置长随机口令。
 
 ### 确认部署成功
 
@@ -97,14 +97,16 @@ curl -s http://localhost:8787/health
 正常返回：
 
 ```json
-{"service":"hongguo-web","ok":true,"version":"0.20.1","active":"hongguo","sources":5,"accounts":true,"tokenRequired":false,"update":{"available":false,"version":""}}
+{"service":"hongguo-web","ok":true,"version":"0.21.0","active":"hongguo","sources":5,"accounts":true,"tokenRequired":true,"update":{"available":false,"version":""}}
 ```
 
-也可以跑仓库自带的冒烟脚本（健康、源列表、首页、猜你喜欢、通道探针）：
+也可以跑仓库自带的冒烟脚本（健康、源列表、首页、猜你喜欢、通道探针，并在未设 `TOKEN` 的只读实例上校验 `/api/metrics` 拒绝未带或伪造 `X-Forwarded-For` 的请求）：
 
 ```bash
 BASE=http://127.0.0.1:8787 node server/scripts/smoke.mjs
 ```
+
+冒烟脚本对每个请求默认 15 秒超时（可用 `SMOKE_TIMEOUT_MS` 调整）。脚本本身不携带口令：设置了 `TOKEN` 的实例上 `/api/*` 会返回 401，仅 `admin-xff` 探针项会明确 skip，其余检查会失败；请在显式 `TOKEN: ""` 的本机只读实例上运行，或自行用 `Authorization: Bearer <TOKEN>` 调用 `/api/*`。
 
 ### 升级与卸载
 
@@ -127,17 +129,26 @@ rm -rf ./hongguo-data                         # 彻底清空数据（账号/历�
 
 ### 用现成镜像（推荐）
 
-仓库根目录的 [compose.yaml](compose.yaml) 默认使用 `ghcr.io/kid941005/hongguo-web:latest`（bridge 网络 + 端口映射），已写好 read_only、tmpfs /tmp、cap_drop ALL、no-new-privileges、非 root 等加固选项，以及常用环境变量注释。
+仓库根目录的 [compose.yaml](compose.yaml) 默认使用 `ghcr.io/kid941005/hongguo-web:latest`（bridge 网络 + 仅回环端口映射 `127.0.0.1:8787:8787`），已写好 read_only、tmpfs /tmp、cap_drop ALL、no-new-privileges、非 root 等加固选项，以及常用环境变量注释。基础配置明确 `TRANSCODE_ENCODER: "x264"` 软编，**不映射任何 GPU 设备**，没有核显的 VPS / 云主机 / 普通服务器可以直接启动；有 Intel/AMD 核显时再叠加可选的 [compose.gpu.yaml](compose.gpu.yaml)（见下文「服务端转码」）。
 
 同一份镜像同步推送到 Docker Hub：`docker.io/kid941005/hongguo-web:latest`，标签与 GHCR 一一对应。
 
-| 触发 | 产出标签 |
-| --- | --- |
-| push main | `:edge` |
-| 打 v* 标签 | `:版本号` 与 `:latest` |
-| 手动 workflow_dispatch | `:edge` |
+| 触发 | 是否推送镜像 | 产出标签 |
+| --- | --- | --- |
+| push main | 是 | `:edge` |
+| push `v*` 标签（纯 `x.y.z`，由 verify 先校验） | 是 | `:版本号` 与 `:latest` |
+| 手动 workflow_dispatch（main 分支） | 是 | `:edge` |
+| 手动 workflow_dispatch（其他分支或 tag） | 否（只跑只读校验，image/release 跳过） | 无 |
 
-镜像为 linux/amd64 + linux/arm64 多架构；构建前会先跑离线自测。
+镜像为 linux/amd64 + linux/arm64 多架构；构建前会先跑离线自测与生产依赖漏洞门禁。
+
+**用 digest 固定镜像（推荐用于生产验收）**：`image` job 构建推送后会校验 buildx 产出的 `sha256:<64位>` digest，写入该 job 的 Summary 与 job output `digest`；`release` job 只在该 tag 的 `verify` + `image` 都成功后运行。可变标签 `:latest` / `:edge` 只是别名，不应当作发布验收依据。部署时把 compose 的 `image:` 改成不可变引用：
+
+```yaml
+    image: ghcr.io/kid941005/hongguo-web@sha256:<image job Summary 里的 64 位 digest>
+```
+
+**并发与不可变发布**：工作流顶层 `concurrency` 按 `github.ref` 分组且 `cancel-in-progress: false`（同一 ref 串行、不取消进行中的运行，不同 ref 可并行）；`release` job 另有全局互斥组 `ota-release`（同样不取消进行中）。已存在的 Release 资产禁止覆盖：CI 会下载已发布资产并与本次构建产物比对 SHA-256，完全一致则跳过并成功，不一致则失败退出并保留旧资产（必须提升版本号重新发布）；只有缺失的资产才补传，全程不使用 `--clobber`。
 
 ### 不克隆代码
 
@@ -148,44 +159,49 @@ services:
   hongguo-web:
     image: ghcr.io/kid941005/hongguo-web:latest
     container_name: hongguo-web
-    ports: ["8787:8787"]
+    ports: ["127.0.0.1:8787:8787"]
     environment:
       PORT: "8787"
-      TOKEN: ""
+      HOST: "0.0.0.0"
+      TOKEN: CHANGE_ME_ACCESS_TOKEN   # 必须改成自己的长随机口令，否则启动拒绝
     volumes: ["./hongguo-data:/app/data"]
     restart: unless-stopped
 ```
 
-然后 `docker compose up -d`；换端口、改数据目录都改这个文件。
+然后 `docker compose up -d`；换端口、改数据目录、设置口令都直接改这个文件（不使用 `.env`，不做变量插值）。默认只绑定宿主机回环；对外暴露前必须先把 `TOKEN` 改成自己的长随机口令，再把 `ports` 的宿主机地址改为 `0.0.0.0`（并配置防火墙/反向代理）。
 
 ### host 网络模式
 
-某些 NAS / Linux 主机希望容器直接占用宿主机网络，用 [compose.host.yaml](compose.host.yaml)：
+某些 NAS / Linux 主机希望容器直接占用宿主机网络，用 [compose.host.yaml](compose.host.yaml)：先直接编辑该文件里的 `TOKEN`（把 `CHANGE_ME_ACCESS_TOKEN` 改成自己的长随机口令）、`PORT`（默认 `"8787"`）与 `HOST`（默认 `"127.0.0.1"`），再启动：
 
 ```bash
-PORT=9000 docker compose -f compose.host.yaml up -d
-# 浏览器打开 http://<宿主机IP>:9000
+docker compose -f compose.host.yaml up -d
+# 默认仅本机可访问：http://127.0.0.1:8787
 ```
 
-- 没有 `ports` 段，监听端口完全由 `PORT` 决定（默认 8787）。
-- `HOST` 保持 `0.0.0.0` 才能被局域网访问。
+- 没有 `ports` 段，监听端口与监听地址只由文件里的 `PORT` / `HOST` 决定；host 模式不读 `.env`，也不做 shell 变量插值。
+- 安全默认 `HOST: "127.0.0.1"` 只监听本机回环。**要对外暴露（局域网/公网/NAS）必须同时**：先把 `TOKEN` 改成自己的长随机口令（占位符未改会拒绝启动），再把 `HOST` 改成 `"0.0.0.0"`；建议前置 HTTPS 反向代理并限制防火墙来源。
+- 仅本机只读调试时可显式写 `TOKEN: ""`（只读白名单，默认拒绝所有写与敏感读）。
 - 同一端口只能有一个进程占用，host 模式与默认 bridge 模式不要同时启动。
 - Docker Desktop（Windows/macOS）的 host 网络能力受版本与平台限制，这类系统建议用默认 compose。
 
 ### 从源码构建
 
-把 compose.yaml 里的 `image:` 注释掉、取消 `build: .` 的注释，然后：
+把 compose.yaml 里的 `image:` 注释掉、取消 `build: .` 的注释（并把 `TOKEN` 改成自己的长随机口令），然后：
 
 ```bash
 docker compose up -d --build
+# 需要核显硬编时叠加：docker compose -f compose.yaml -f compose.gpu.yaml up -d --build
 ```
 
-完全不用 compose 时：
+完全不用 compose 时（把 `换成你自己的长随机口令` 替换为真实口令；`-p 127.0.0.1:8787:8787` 只绑定本机回环，对外暴露需同时设置长随机口令并调整绑定地址）：
 
 ```bash
 docker build -t hongguo-web .
-docker run -d --name hongguo-web -p 8787:8787 -e PORT=8787 -e HOST=0.0.0.0 -e DATA_DIR=/app/data -e SOURCES_DIR=/app/sources/builtin -e TZ=Asia/Shanghai -e TOKEN= -e MAX_STREAMS=8 -e ALLOW_PRIVATE_MEDIA=0 -e ALLOW_PRIVATE_FETCH=0 -v "$PWD/hongguo-data:/app/data" --restart unless-stopped --read-only --tmpfs /tmp --security-opt no-new-privileges --cap-drop ALL hongguo-web
+docker run -d --name hongguo-web -p 127.0.0.1:8787:8787 -e PORT=8787 -e HOST=0.0.0.0 -e DATA_DIR=/app/data -e SOURCES_DIR=/app/sources/builtin -e TZ=Asia/Shanghai -e TOKEN='换成你自己的长随机口令' -e TRANSCODE_ENCODER=x264 -e MAX_STREAMS=8 -e ALLOW_PRIVATE_MEDIA=0 -e ALLOW_PRIVATE_FETCH=0 -v "$PWD/hongguo-data:/app/data" --restart unless-stopped --read-only --tmpfs /tmp --security-opt no-new-privileges --cap-drop ALL hongguo-web
 ```
+
+> 占位符拒绝启动在应用启动层（`start.mjs`）生效，与是否使用 compose 无关；空 `TOKEN` 会进入受限只读白名单模式，请务必显式传入自己的长随机口令。
 
 ## 轻量热更新（OTA）
 
@@ -234,14 +250,37 @@ docker run -d --name hongguo-web -p 8787:8787 -e PORT=8787 -e HOST=0.0.0.0 -e DA
 
 ### 发布补丁（维护者）
 
-CI 在 push `v*` 标签时自动完成：构建镜像（注入 `APP_VERSION`、`UPDATE_REPO`）→ 生成 `dist/hongguo-web-patch-<版本>.tar.gz` 与 `update-manifest.json` → 上传到同名 GitHub Release。手动发布：
+CI 在 push `v*` 标签（且 tag 指向的提交已合并进 `origin/main`）时自动完成：只读校验 → 构建并推送镜像（注入 `APP_VERSION`、`UPDATE_REPO`，并在 job Summary 输出不可变 digest）→ 在 `ota-release` 环境中生成 `dist/hongguo-web-patch-<版本>.tar.gz` 与 `update-manifest.json` → 创建同名 GitHub Release 并上传。**已发布的 Release 资产不可变**：Release 已存在时 CI 逐资产下载并比对 SHA-256，完全一致则跳过并成功，不一致则失败退出并保留旧资产，绝不使用 `--clobber`；只有缺失的资产才补传（同样不带 `--clobber`）。
+
+手动发布同样禁止覆盖已发布资产（先 `gh release view v<版本>` 确认不存在，再创建）：
 
 ```bash
 node scripts/make-update-manifest.mjs --version 0.16.0 --out dist
-gh release upload v0.16.0 dist/hongguo-web-patch-0.16.0.tar.gz dist/update-manifest.json --clobber
+gh release create v0.16.0 dist/hongguo-web-patch-0.16.0.tar.gz dist/update-manifest.json --title "v0.16.0" --generate-notes
 ```
 
+若 Release 已存在且只缺资产，可先下载已发布资产核对 SHA-256，再用不带 `--clobber` 的 `gh release upload v<版本> <缺失文件>` 补传；内容不一致时请提升版本号重新发布，不要覆盖旧资产。
+
 约束：版本号用纯 `x.y.z`（不要预发布后缀），Release tag 为 `v<版本>`，manifest 内的 SHA-256 必须与实际包一致。
+
+### 发布与供应链保护（管理员 / 维护者）
+
+工作流 [.github/workflows/docker.yml](.github/workflows/docker.yml) 的当前护栏（仓库文本层面；**GitHub 仓库实际保护规则需管理员在线核实，离线无法确认是否已配置**）：
+
+- **触发与并发**：`push main`、`push v*`、`workflow_dispatch`。顶层 `concurrency` 按 `github.ref` 分组、`cancel-in-progress: false`；`release` job 另有全局互斥 `concurrency: group: ota-release`（同样不取消进行中）。
+- **镜像推送范围**：`image` job 仅在 `refs/heads/main` 或 `push` 的 `refs/tags/v*` 上运行；其他分支或 tag 的手动 dispatch 只跑只读 `verify`，不推送任何标签。非 tag 的标签计算只接受 `main → :edge`，其他分支直接失败退出。tag 的 `v<主>.<次>.<修>` 格式先由 `verify` 校验，非法 tag 不会进入构建。
+- **OTA 发布门禁**：`release` job 只在 `push` 的 `refs/tags/v*` 上运行，绑定 GitHub Environment `ota-release`；在接触 `OTA_SIGNING_KEY` 之前先 `git fetch origin main` 并执行 `git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/main`，非 `origin/main` 祖先的 tag 提交直接失败，不会生成签名。签名密钥只注入 `release` job 的签名步骤环境，不暴露给 `verify` / `image`。
+- **发布资产不可变**：已存在的 Release 资产按 SHA-256 比对，一致跳过、不一致失败，绝不 `--clobber`。
+- **镜像验收用 digest**：以 `image` job Summary 输出的 `ghcr.io/...@sha256:<digest>` 为准；可变 tag 只是别名。
+
+**管理员必须完成的仓库侧配置（本仓库代码无法替代，当前是否已配置未离线核实）：**
+
+1. **Settings → Environments**：创建名为 `ota-release` 的 Environment；配置 **Required reviewers**（受信发布者/审批人）以及部署分支/标签限制（只允许受保护分支与 `v*` 标签部署）。把 `OTA_SIGNING_KEY` 配置为该 Environment 的 Secret（或组织级受保护 Secret），不要放在所有 job 都能读取的普通仓库 Secret 中。未配置审批人的同名环境不提供保护。
+2. **Settings → Rules → Rulesets（Tag ruleset）**：为 `v*` 标签启用 Ruleset，限制创建 tag 的主体（仅受信发布者或受信 GitHub App），禁止更新（update）与删除（delete）已存在的 `v*` tag，阻止非受信协作者在未合并分支上打发布 tag。
+3. 保持默认分支保护（`main` 仅经受审核 PR 合并），否则主线祖先校验不能保证 tag 提交经过审核。
+4. 发布后核对：`release` job 成功、`verify`/`image` 与 `release` 使用同一 tag 提交、`image` job Summary 的 digest 已记录并用于部署固定。
+
+> 说明：GitHub 对同一 job 级并发组已有运行中任务时，新进入的任务为 pending，旧的 pending 会被新 pending 取代；`ota-release` 中被取代的 tag 重新运行即可安全补发（资产不可变，不会覆盖）。
 
 ### 环境变量
 
@@ -250,7 +289,7 @@ gh release upload v0.16.0 dist/hongguo-web-patch-0.16.0.tar.gz dist/update-manif
 | UPDATE_REPO | 镜像内写入的 `owner/repo` | 从 GitHub Releases 取最新补丁；置空则只认 `UPDATE_MANIFEST_URL` |
 | UPDATE_MANIFEST_URL | 空 | 直接指定 `update-manifest.json`（自建源 / 内网） |
 | UPDATE_MIRROR_URL | 空 | 自建/第三方加速线路。含 `{url}` 时把目标官方地址整段拼在其后（可代理清单与补丁）；否则按 `{tag}` / `{asset}`（或 `base/{tag}/{asset}`）替换，只用于加速补丁归档，清单仍需官方线路可达 |
-| UPDATE_PUBLIC_MIRRORS | 1 | `0` 关闭内置公共镜像，只保留官方或你配置的 `UPDATE_MIRROR_URL`；「GitHub 直连」始终只用官方 |
+| UPDATE_PUBLIC_MIRRORS | 0 | 默认关闭内置公共镜像，只保留官方或你配置的 `UPDATE_MIRROR_URL`；设为 `1` 才在官方与自建线路都不可用时依次尝试内置公共镜像（仍需验签）；「GitHub 直连」始终只用官方 |
 | UPDATE_GITHUB_TOKEN | 空 | GitHub Token：私有仓库必需；公共仓库遇到 API 限流时也可配置以提高配额。只发给 api.github.com |
 | UPDATE_AUTO | 1 | `0` 关闭自动检查（手动检查/更新仍可用） |
 | UPDATE_CHECK_INTERVAL_MINUTES | 360 | 自动检查间隔（15–1440） |
@@ -268,7 +307,7 @@ gh release upload v0.16.0 dist/hongguo-web-patch-0.16.0.tar.gz dist/update-manif
 v0.18.0 / v0.19.1 等旧镜像的引导层只转发 `server/updater.mjs` 的导出，当时体积上限常量没有导出。修复后上限独立在 `server/update-limits.mjs`，由 `http.mjs` 与 `updater.mjs` 直接导入，旧引导无需认识这些名称；该修复随 OTA 补丁生效，不需要先拉新镜像。
 
 **检查更新 / 应用更新失败：`下载失败：HTTP 403`，或 `网页线路也失败：下载失败：fetch failed`**
-GitHub 未认证 API 按出口 IP 限 60 次/小时；即使走不消耗 API 配额、优先取 Releases 页面的网页线路，github.com 或 release 资产也可能被当前网络出口拦截/超时。v0.17.4 起「自动优选」在官方网页与 API 都失败后，会依次尝试带 `{url}` 的自建镜像与内置公共镜像读取清单、下载补丁；也可以直接选「镜像加速」。若仍失败，可换时段重试、设置 `UPDATE_GITHUB_TOKEN` 提高 GitHub API 配额，或把 `UPDATE_MIRROR_URL` 指向你信任且支持 `{url}` 的加速服务。
+GitHub 未认证 API 按出口 IP 限 60 次/小时；即使走不消耗 API 配额、优先取 Releases 页面的网页线路，github.com 或 release 资产也可能被当前网络出口拦截/超时。v0.17.4 起「自动优选」在官方网页与 API 都失败后，会尝试带 `{url}` 的自建镜像读取清单、下载补丁；v0.18.0 起内置公共镜像默认关闭，只有显式设置 `UPDATE_PUBLIC_MIRRORS=1` 才会依次尝试内置公共镜像（清单仍须通过内置公钥验签），也可以直接选「镜像加速」。若仍失败，可换时段重试、设置 `UPDATE_GITHUB_TOKEN` 提高 GitHub API 配额，或把 `UPDATE_MIRROR_URL` 指向你信任且支持 `{url}` 的加速服务。
 
 **v0.18.0 起公共加速默认关闭并强制验签。** 引导层不随 OTA 补丁下发，旧镜像须先拉取一次新镜像（`docker compose pull && docker compose up -d`，NAS 用对应的「拉取镜像并重建容器」）才能得到签名校验与安全修复。临时直连困难可配置 `UPDATE_GITHUB_TOKEN` 让官方 API 兜底通过（v0.16.2+ 才有 API 兜底，v0.15.x 请直接换新镜像）。
 
@@ -276,27 +315,29 @@ GitHub 未认证 API 按出口 IP 限 60 次/小时；即使走不消耗 API 配
 
 - 只热更 `web/` 与 `server/` 运行代码，**不更新镜像、Node、ffmpeg、原生依赖或 `package.json`**；这类变更仍要发新镜像。
 - 引导层（`server/updater.mjs`、`server/start.mjs`）不可热更，保证任何坏补丁都能启动并回滚；更新器自身的修复只能通过拉取新镜像交付，不能靠 OTA 修改旧镜像。
-- 发布清单用 Ed25519 签名，镜像内置受信公钥（key id `hongguo-ota-2026-12`），默认所有来源（包括自建镜像和公共加速）都必须验签；缺少签名、算法/密钥不匹配、签名失败或任何清单字段被改都会拒绝更新。SHA-256 仍用于校验传输完整性与文件内容。私钥只存在 CI Secret `OTA_SIGNING_KEY`，不进入镜像或仓库。`UPDATE_ALLOW_UNSIGNED=1` 只供自建发布者明确选择无签名信任，公网部署不应开启。
+- 发布清单用 Ed25519 签名，镜像内置受信公钥（key id `hongguo-ota-2026-12`），默认所有来源（包括自建镜像和公共加速）都必须验签；缺少签名、算法/密钥不匹配、签名失败或任何清单字段被改都会拒绝更新。SHA-256 仍用于校验传输完整性与文件内容。私钥只存在受保护的 GitHub Environment `ota-release` 中的 CI Secret `OTA_SIGNING_KEY`（仅 `release` job 的签名步骤可见），不进入镜像或仓库。`UPDATE_ALLOW_UNSIGNED=1` 只供自建发布者明确选择无签名信任，公网部署不应开启。
 - 应用补丁后必须重启进程才会生效；`/health` 的 `update.available` 可用于外部监控。
 
 ## 配置
 
-所有变量都能写在 [compose.yaml](compose.yaml) 的 `environment` 里，也可以用同名环境变量覆盖；改完 `docker compose up -d` 生效。
+所有变量都能写在 [compose.yaml](compose.yaml)（或 [compose.host.yaml](compose.host.yaml)）的 `environment` 里，**直接修改文件**后 `docker compose up -d` 生效；compose 文件不使用 `.env`、`env_file` 或 `${VAR}` 变量插值，所有值直接写死。容器运行时仍按同名进程环境变量读取这些值。
 
 ### 常见定制
 
 | 需求 | 做法 |
 | --- | --- |
-| 换端口（bridge） | `PORT=9000 docker compose up -d` |
-| 换端口（host） | `PORT=9000 docker compose -f compose.host.yaml up -d` |
+| 换端口（bridge） | 直接改 `compose.yaml`：`ports` 的宿主机端口、容器端口与 `environment.PORT` 三处一起改（默认 `127.0.0.1:8787:8787` 与 `PORT: "8787"`），再 `docker compose up -d` |
+| 换端口（host） | 直接改 `compose.host.yaml` 的 `PORT`（默认 `"8787"`），再 `docker compose -f compose.host.yaml up -d` |
 | 改数据目录 | volumes 左边改成目标路径，如 `/volume1/docker/hongguo-data:/app/data` |
-| 加访问口令 | `TOKEN` 填口令：整站都要口令，未带口令时只显示登录页（界面外壳也不给），也可用 `?at=<口令>` 打开一次；输入后浏览器会记住（刷新/新标签页无需重输） |
+| 加访问口令 | 把 `TOKEN` 的占位符 `CHANGE_ME_ACCESS_TOKEN` 改成自己的长随机口令（占位符未改会拒绝启动）：整站都要口令，未带口令时只显示登录页（界面外壳也不给），也可用 `?at=<口令>` 打开一次；输入后浏览器会记住（刷新/新标签页无需重输） |
+| 对外暴露（局域网/公网/NAS） | 必须先把 `TOKEN` 改成自己的长随机口令；bridge 模式再把 `compose.yaml` 的 `ports` 宿主机地址从 `127.0.0.1` 改为 `0.0.0.0`（`"0.0.0.0:8787:8787"`），host 模式把 `compose.host.yaml` 的 `HOST` 从 `"127.0.0.1"` 改为 `"0.0.0.0"`；建议再加 HTTPS 反向代理与防火墙 |
+| 启用核显硬编（QSV） | 在基础 compose 上叠加 `compose.gpu.yaml`：`docker compose -f compose.yaml -f compose.gpu.yaml up -d`（host 模式：`docker compose -f compose.host.yaml -f compose.gpu.yaml up -d`）；先按宿主机修改该文件里的 `group_add` GID |
 | 放大并发播放 | `MAX_STREAMS: "12"` |
 | 低配机器省 CPU | `HONGGUO_HEVC_TRANSCODE: "0"`（关闭 1080P 转码） |
 | 关闭官方 SDK 取址 | `HONGGUO_SDK_PLAYBACK: "0"` |
-| 允许代理内网媒体 | `ALLOW_PRIVATE_MEDIA: "1"`（默认拒绝，防 SSRF） |
+| 允许代理内网媒体 | 同时设 `ALLOW_PRIVATE_MEDIA: "1"` 与 `MEDIA_PRIVATE_ALLOWLIST`（如 `192.168.1.20,media.example.com` 或 `.example.com`）；默认拒绝，只开总开关不配白名单仍全部拒绝（防 SSRF） |
 | 改时区 | `TZ: "Asia/Shanghai"` |
-| 固定版本 | 镜像改成 `:0.20.1` |
+| 固定版本 | 镜像改成 `:0.21.0` |
 | 开启在线热更新 | 设置 → 系统设置；补丁源默认取镜像内 `UPDATE_REPO` 指向的 GitHub Releases |
 
 <details>
@@ -310,7 +351,7 @@ GitHub 未认证 API 按出口 IP 限 60 次/小时；即使走不消耗 API 配
 | HOST | 0.0.0.0 | 监听地址 |
 | DATA_DIR | /app/data | 配置、用户源、缓存、账号库目录；必须可写并挂到宿主机 |
 | SOURCES_DIR | /app/sources/builtin | 内置源目录，镜像自带 |
-| TOKEN | 空 | 访问口令。设置后整站（页面与所有 /api/*）都需 `Authorization: Bearer <TOKEN>` 或 `?at=<TOKEN>`，未带口令的页面请求只返回一张登录页；浏览器输入口令后会同步 `hg_access` Cookie 记住页面访问（仅整页 GET/HEAD 文档，刷新/新标签页不用重输；`/api/*` 仍只认 Authorization 头或 `?at=`，不认 Cookie）。未设置时只读浏览仍公开，但所有管理写接口与 /api/metrics 一律返回 PROTECTED，不再因来源是回环/私网而放行；需要使用源管理、缓存、更新等管理功能必须设置 TOKEN |
+| TOKEN | 空（compose 为占位符 `CHANGE_ME_ACCESS_TOKEN`） | 访问口令。设置后整站（页面与所有 /api/*）都需 `Authorization: Bearer <TOKEN>` 或 `?at=<TOKEN>`，未带口令的页面请求只返回一张登录页；浏览器输入口令后会同步 `hg_access` Cookie 记住页面访问（仅整页 GET/HEAD 文档，刷新/新标签页不用重输；`/api/*` 仍只认 Authorization 头或 `?at=`，不认 Cookie）。**占位符拒绝启动**：`start.mjs` 在启动任何角色前校验 `TOKEN`（去除首尾空白后匹配），若仍是 `CHANGE_ME_ACCESS_TOKEN`（或 `CHANGE_ME` / `REPLACE_ME` 及其下划线后缀的占位形式，大小写不敏感）会向 stderr 输出 JSON（`event: token_placeholder_rejected`）并以退出码 1 退出，不监听端口、不写数据。显式留空/未设置时进程可启动，但进入受限只读白名单模式（默认拒绝）：只放行无状态公开浏览/播放（`/api/home`、`/api/category`、`/api/recommend`、`/api/detail`、`/api/search`、`/api/play`、`/api/play/fallback`、`/api/stream/*`、`/api/tc/*`、`/api/media`、`/api/hls`、`GET /api/sources` 列表）、`/health` 与静态/PWA 资产；所有非 GET/HEAD 的 `/api` 写（含 for-you、auth、me、sources/active）以及账号/我的数据、源日志与健康检查、update、downloads、alerts、prewarm、cache 等敏感管理读一律 403 PROTECTED（不因来源是回环/私网而放行）。需要使用账号、源管理、缓存、更新等任何写/管理功能或对外暴露必须设置长随机口令；compose 默认只绑定宿主机回环 `127.0.0.1` |
 | TRUST_PROXY | 空 | 仅设为 1/true/yes 时，且 TCP 对端命中显式 `TRUSTED_PROXIES`，才从 `X-Forwarded-For` 从右往左解析真实客户端。未配置受信代理时始终使用 TCP 对端地址，不默认信任私网，也不取 XFF 最左项 |
 | TRUSTED_PROXIES | 空 | 逗号分隔的可信反向代理 IP 或 CIDR（如 `172.18.0.0/16,127.0.0.1`）；仅在 `TRUST_PROXY=1` 时生效。应只列出你的实际代理地址，并让代理覆盖而非追加不可信的 XFF |
 | RATE_BUCKETS_MAX | 10000 | 登录/敏感接口限流键的桶容量上限；桶满时淘汰最旧的过期/空闲键，避免伪造大量地址使内存增长 |
@@ -346,13 +387,15 @@ GitHub 未认证 API 按出口 IP 限 60 次/小时；即使走不消耗 API 配
 | 变量 | 默认 | 说明 |
 | --- | --- | --- |
 | MAX_STREAMS | 6 | 内置红果解密流最大并发（compose 预置 8） |
-| ALLOW_PRIVATE_MEDIA | 空 | 1 允许 /api/media、/api/hls 代理内网地址 |
+| ALLOW_PRIVATE_MEDIA | 空 | 媒体内网总开关：仅当设为 `1` 且目标主机命中 `MEDIA_PRIVATE_ALLOWLIST` 时，才允许 /api/media、/api/hls 代理该内网主机；默认拒绝 |
+| MEDIA_PRIVATE_ALLOWLIST | 空 | 配合 `ALLOW_PRIVATE_MEDIA=1`：逗号分隔的精确主机名（如 `192.168.1.20`、`nas.lan`），或以 `.` / `*.` 开头的域名后缀（如 `.example.com`，按 DNS 标签边界匹配后缀自身及子域）。只匹配 URL 主机名、不看 userinfo/端口/路径；每次重定向都重新判定。留空时即使总开关为 1 也一律拒绝内网媒体 |
+| MEDIA_IDLE_TIMEOUT_MS | 20000 | 媒体上游读取空闲超时（毫秒，钳制在 50–600000）；非法值回退默认。下游播放端背压（读得慢）不算上游空闲，不会误杀 |
 | ALLOW_PRIVATE_FETCH | 空 | 1 允许 JS 源 fetch 与按 URL 导入源访问内网 |
 | HONGGUO_DEVICE_ID | 空 | 钉死红果播放通道匿名设备号（10–20 位数字） |
 | HONGGUO_INSTALL_ID | 空 | 配合 HONGGUO_DEVICE_ID 的 install id |
 | HONGGUO_OFFICIAL_UNSIGNED | 空 | 1 改用旧的「无签名 + 注册身份」取址；仅上游确已关闭签名校验时使用 |
 | HONGGUO_CURRENT_APP | 1 | currentApp 协议通道：preload → SDK → video_tab → 单集 video_model → 旧链；`first` 优先单集，`0` 关闭 video_tab 与单集 |
-| HONGGUO_HEVC_TRANSCODE | 1 | 0 关闭 1080P HEVC 服务端转码，1080P 只给原始 HEVC 直连 |
+| HONGGUO_HEVC_TRANSCODE | 1 | 0 关闭「客户端不支持 HEVC 时」的 1080P 服务端转码，1080P 只给原始 HEVC 直连（支持 HEVC 的浏览器始终直连原片） |
 | HONGGUO_MODEL_CACHE_MAX | 512 | 官方播放模型缓存条目上限（最小 16） |
 | HONGGUO_SDK_PLAYBACK | 1 | 官方 SDK v5 取址开关 |
 | HONGGUO_SDK_TIMEOUT_MS | 45000 | 单次 SDK 取址超时（毫秒） |
@@ -362,13 +405,31 @@ GitHub 未认证 API 按出口 IP 限 60 次/小时；即使走不消耗 API 配
 
 ### 服务端转码
 
-浏览器没有 VVC（H.266）解码器；1080P 是 HEVC、中间档是 VVC、360P 是 H.264。默认用 libx264 软编；有 Intel/AMD 核显的 NAS 可用 QSV / VAAPI，明显降低 CPU 占用。启动时会做极小样本试编，编码器不可用或没有 `/dev/dri` 时自动回退 x264。`/health` 的 `transcodeEncoder` 显示实际编码器。
+浏览器没有 VVC（H.266）解码器；1080P 是 HEVC、中间档是 VVC、360P 是 H.264。默认用 libx264 软编；有 Intel/AMD 核显的 NAS 可用 QSV / VAAPI，有 NVIDIA 显卡可用 NVENC，明显降低 CPU 占用。支持 HEVC 的浏览器请求 `/api/play` 时带 `hevc=1`，自动档/1080P 返回原片直连（`/api/stream`），不再二次转码；不支持或未声明 HEVC 的客户端仍由服务端转成 H.264 HLS，VVC 档始终走服务端转码。硬编（QSV / VAAPI / NVENC / auto）会异步做小样本试编，编码器不可用或缺少对应设备时自动回退 x264；探测为异步单飞，不阻塞事件循环。`/health` 的 `transcodeEncoder` 显示实际编码器。
+
+VAAPI 使用显式 VBR（`-rc_mode VBR -b:v 5000k -maxrate 6000k -bufsize 12000k`），避免只给 `-qp` 时落入 CQP 导致码率上限失效；x264 / QSV 的码率上限同步从 2500k/5000k 提升到 6000k/12000k，减轻 1080P 重编码的块状失真。可用 `TRANSCODE_MAXRATE` / `TRANSCODE_BUFSIZE` / `TRANSCODE_VAAPI_BITRATE` 覆盖。NVENC 使用 `h264_nvenc`，需要宿主机 NVIDIA 驱动与容器 GPU 运行时（如 `--gpus all`）；`compose.gpu.yaml` 仅用于 Intel/AMD 的 `/dev/dri`，NVIDIA 部署请按自己的运行时额外透传 GPU。
+
+**默认 compose 与 GPU override**：基础 `compose.yaml` / `compose.host.yaml` 明确设置 `TRANSCODE_ENCODER: "x264"`，不映射任何设备、不 `group_add` GPU 组，因此无核显主机不会因缺少 `/dev/dri` 而容器创建失败。有 Intel/AMD 核显时使用可选 [compose.gpu.yaml](compose.gpu.yaml) 叠加：
+
+```bash
+# bridge 网络
+docker compose -f compose.yaml -f compose.gpu.yaml up -d
+# host 网络（compose.host.yaml 的 network_mode: host 保持不变）
+docker compose -f compose.host.yaml -f compose.gpu.yaml up -d
+```
+
+`compose.gpu.yaml` 提供 `devices: /dev/dri:/dev/dri`、数值 `group_add`（`"44"` video 组、`"107"` render 组）与 `TRANSCODE_ENCODER: "qsv"`；**不读 `.env`、不使用变量插值**。不同宿主机的 render GID 可能不同：请直接修改 `compose.gpu.yaml` 里的数值，用 `stat -c '%g' /dev/dri/renderD128` 查 render GID、`getent group video | cut -d: -f3` 查 video GID。AMD 或部分老 Intel 核显可把该文件的 `TRANSCODE_ENCODER` 改为 `"vaapi"`，不确定用 `"auto"`（nvenc→qsv→vaapi→x264）。宿主机根本没有 `/dev/dri` 时不要叠加该文件（否则容器会在设备映射阶段失败）；叠加后若硬编探测不可用，应用仍会自动回退 x264。
 
 | 变量 | 默认 | 说明 |
 | --- | --- | --- |
 | FFMPEG_PATH | ffmpeg | 服务端转码用 ffmpeg；官方镜像已装 |
-| TRANSCODE_ENCODER | x264 | `x264` / `qsv` / `vaapi` / `auto`（qsv→vaapi→x264） |
+| TRANSCODE_ENCODER | x264 | `x264` / `qsv` / `vaapi` / `nvenc` / `auto`（nvenc→qsv→vaapi→x264） |
 | VAAPI_DEVICE | /dev/dri/renderD128 | VAAPI 渲染节点；节点不同时改这里 |
+| TRANSCODE_MAXRATE | 6000k | 视频码率上限（x264 / QSV / VAAPI / NVENC 通用） |
+| TRANSCODE_BUFSIZE | 12000k | 视频码率缓冲区（x264 / QSV / VAAPI / NVENC 通用） |
+| TRANSCODE_VAAPI_BITRATE | 5000k | VAAPI VBR 目标码率 |
+| TRANSCODE_NVENC_PRESET | p4 | NVENC 预设（p1 最快 … p7 最慢、质量更高） |
+| TRANSCODE_NVENC_CQ | 23 | NVENC VBR 恒定质量（数值越小质量越高） |
 | TRANSCODE_PRESET | superfast | x264 预设；追求画质可设 veryfast，极低配可设 ultrafast |
 | TRANSCODE_THREADS | 0 | x264 每路线程数；0=自动。4 路 1080P 建议设 1，仅 x264 生效 |
 | TRANSCODE_MAX_INPUT_BYTES | 100663296 | 单集转码输入上限（96MB） |
@@ -377,11 +438,13 @@ GitHub 未认证 API 按出口 IP 限 60 次/小时；即使走不消耗 API 配
 | TRANSCODE_READ_TIMEOUT_MS | 60000 | 单次读取上游停滞超时 |
 | TRANSCODE_JOB_TIMEOUT_MS | 600000 | 单个转码任务硬超时（最小 60000） |
 | HLS_TC_TTL_MS | 1800000 | 转码产物保留时长（30 分钟） |
-| HLS_TC_IDLE_MS | 60000 | 无人观看自动取消阈值（最小 20000） |
+| HLS_TC_IDLE_MS | 300000 | 无人观看自动取消阈值（默认 5 分钟，最小 20000）；回收后再次请求清单或分片会按需自动重建同一转码任务，不再直接裸 404 |
 | HLS_TC_FIRST_SEGMENT_WAIT_MS | 25000 | 请求清单时等待首个分片就绪的最长毫秒数（最小 50）；超时返回 `BUSY` 与 `retryAfter`，任务继续保留供重试 |
 | HLS_TC_SWEEP_INTERVAL_MS | 15000 | 空闲取消与过期任务清扫间隔（毫秒，最小 10） |
 
-已落盘的初始化段与分片按不可变内容提供，支持 `ETag`/`304`、`Range`/`206`/`416`、`HEAD` 与私有长期缓存；清单请求与真实存在的分片请求才会刷新任务活跃时间，反复请求不存在分片不能绕过无人观看回收。
+已落盘的初始化段与分片按不可变内容提供，支持 `ETag`/`304`、`Range`/`206`/`416`、`HEAD` 与私有长期缓存；清单请求与真实存在的分片请求才会刷新任务活跃时间，反复请求不存在分片不能绕过无人观看回收。转码任务被空闲回收或产物过期后，只要最近一次清单请求的上下文仍在，再次请求该档位清单或分片会按需自动重建同一任务（无需手动清缓存或重开页面）。
+
+ffmpeg 可用性、硬编码器（QSV/VAAPI/NVENC）探测均为异步单飞（并发调用共享同一个探测子进程，不再 `execFileSync` 阻塞事件循环）；`/api/play` 与转码清单请求会 `await` 真实探测结果，`/health` 只读已缓存结果（未完成时标记 pending 并暂报配置值），`HEAD` 不触发转码或探测。
 
 ### 下载到 NAS
 
@@ -391,9 +454,16 @@ GitHub 未认证 API 按出口 IP 限 60 次/小时；即使走不消耗 API 配
 | DOWNLOAD_CONCURRENCY | 1 | 同时下载的任务数；NAS 性能富余可调大 |
 | DOWNLOAD_MAX_EPISODES | 2000 | 单个下载任务最多包含多少集（默认覆盖 1000 集以上的短剧；只下一集不受整部剧集数影响；更长的剧可自行调大，例如 3000） |
 | DOWNLOAD_FOLDER_SUFFIX | 空（关） | 设为 `1` 恢复旧版目录命名：每个任务一个 `<剧名>-<随机后缀>` 目录；默认同一部剧共用一个 `<剧名>` 目录 |
+| DOWNLOAD_MERGE_COMPAT | 1 | 分集编码/分辨率/像素格式/帧率/SAR/音频参数不一致时，默认逐集归一化为 H.264 + yuv420p + AAC 48kHz 双声道（无音轨补静音）再合并；设为 `0` 恢复旧行为（不一致时跳过合并、只保留每集文件） |
 | FFMPEG_PATH | ffmpeg | 合并长视频与第三方源取流使用的 ffmpeg |
 | FFPROBE_PATH | 与 ffmpeg 同目录 | 校验分集编码 / 分辨率 / 时长；缺失时跳过合并 |
 | DOWNLOAD_BASE_URL | 空（用 `http://127.0.0.1:<PORT>`） | 下载第三方 JS 源时 ffmpeg 访问本站代理的地址；容器内一般不用改 |
+| DOWNLOAD_FFMPEG_TIMEOUT_MS | 1800000 | ffmpeg 子进程默认超时（毫秒，默认 30 分钟）；第三方源单集下载使用该超时，超时终止并清理临时文件 |
+| DOWNLOAD_MERGE_TIMEOUT_MS | 3600000 | 合并长视频的 ffmpeg 超时（毫秒，默认 60 分钟）；超时终止并保留已下载的每集文件 |
+| DOWNLOAD_MAX_EPISODE_MB | 4096 | 第三方源单集下载结果大小上限（MB，默认 4096）；超限丢弃并报错 |
+| DOWNLOAD_MAX_MERGE_MB | 0 | 合并输出大小上限（MB）；`0` 表示自动取 `DOWNLOAD_MAX_EPISODE_MB × 本次已下载集数`；预计或实际超过上限时拒绝合并并保留每集文件 |
+| DOWNLOAD_MIN_FREE_MB | 512 | 下载与合并前要求数据卷保留的最小剩余空间（MB）；不足时拒绝/中止，合并失败保留每集文件 |
+| DOWNLOAD_FFMPEG_POLL_MS | 500 | ffmpeg 进度与超时轮询间隔（毫秒，最小 50） |
 
 ### JS 源沙箱与监控
 
@@ -402,9 +472,12 @@ GitHub 未认证 API 按出口 IP 限 60 次/小时；即使走不消耗 API 配
 | SOURCE_WORKER_MAX_OLD_MB | 64 | 每个源线程 V8 老生代上限（MB，最小 32） |
 | SOURCE_WORKER_MAX_YOUNG_MB | 16 | V8 新生代上限（MB，最小 8） |
 | SOURCE_WORKER_STACK_MB | 4 | 栈上限（MB，最小 2） |
-| SOURCE_AUTO_UPDATE | 1 | 启动后自动检查 JS 源上游更新；0 关闭 |
+| SOURCE_WORKER_HEARTBEAT_MS | 1000 | 源子进程心跳上报间隔（毫秒，worker 内钳制在 20–600000）；用于检测源脚本是否卡死事件循环 |
+| SOURCE_WORKER_STALL_TIMEOUT_MS | 10000 | 超过该毫秒数未收到心跳判定源进程无响应并强制回收（实际阈值不低于心跳间隔的 3 倍）；下次调用自动重启 worker |
+| SOURCE_TIMER_CALLBACK_TIMEOUT_MS | 5000 | 定时器回调（setTimeout / setInterval 回调）执行超时（毫秒，钳制在 50–60000）；回调内死循环或长时间阻塞会被终止回收 |
+| SOURCE_AUTO_UPDATE | 1 | 是否启动后台源更新调度器；0 完全关闭。注意：第三方 JS 源默认不自动更新，只有显式开启自动更新的源（且配置 HTTPS 上游地址）才会被检查/更新；内置源随镜像升级，不参与自动更新 |
 | SOURCE_UPDATE_INTERVAL_HOURS | 6 | 自动检查间隔（小时，最小 1） |
-| SOURCE_UPDATE_START_DELAY_SECONDS | 15 | 启动后首次检查延迟（秒） |
+| SOURCE_UPDATE_START_DELAY_SECONDS | 15 | 启动后首次检查延迟（秒）；到点后仅检查已显式开启自动更新的第三方 HTTPS 源 |
 | PLAYBACK_MONITOR | 1 | 定时探针检测内置红果通道；0 关闭 |
 | PLAYBACK_MONITOR_INTERVAL_MINUTES | 10 | 探针间隔（分钟，最小 1） |
 | PLAYBACK_ALERT_THRESHOLD | 3 | 连续失败多少次判定不可用并告警 |
@@ -442,10 +515,10 @@ GitHub 未认证 API 按出口 IP 限 60 次/小时；即使走不消耗 API 配
 - **上限**：单个下载任务默认最多 2000 集（可用 `DOWNLOAD_MAX_EPISODES` 调大）；上限按本次实际选择的分集数计算，只下一集不受整部剧有多少集影响。向已有任务追加分集时按累计总数检查。
 - **清晰度**：内置红果可选自动 / 1080p / 720p / 540p / 480p / 360p / 兼容（H.264）。同一部剧不同分集可能混 HEVC 与 H.266（VVC），VVC 档会自动改下 360P 兼容版，任务里会写明原因。
 - **追加**：同一部剧已经有任务在下载时，再点其它集不会报「该剧已有视频下载中」，而是把这一集追加进正在跑的任务（已经在队列里/已下完的集会自动跳过）。
-- **合并**：勾选「合并为一个长视频」时，全部集下载完成后用 ffmpeg 无损拼接成 `<剧名>.mp4`；分集编码或分辨率不一致时跳过合并并保留每集文件（不会产出坏文件）。
+- **合并**：勾选「合并为一个长视频」时，全部集下载完成后用 ffmpeg 拼接成 `<剧名>.mp4`。分集编码、分辨率、像素格式、帧率、SAR 或音频参数完全一致时走 `-c copy` 无损快路径；任一项不一致时自动走兼容模式（`merged.mode=compat`）：逐集归一化为 H.264 + yuv420p + AAC 48kHz 双声道（分辨率取各集最大、帧率取最高、无音轨补静音），再无损拼接并校验成品时长，分集原文件始终保留。兼容模式峰值磁盘约为原分集 3.2 倍；设为 `DOWNLOAD_MERGE_COMPAT=0` 可恢复「不一致则跳过合并」。
 - **文件位置**：`DATA_DIR/<保存目录>/<剧名>/`，每集 `NNN-<集名>.mp4`；同一部剧后续再下载都写回这个目录（不再出现多个带随机后缀的目录），只有同名不同剧才追加 `-2`、`-3`。默认保存目录是 `downloads`，可在下载任务面板的「保存目录」里改成任意相对子路径（如 `短剧/红果`），实际绝对路径会实时显示；改目录只影响新任务，已有任务仍指向各自原目录。Docker 部署时 `DATA_DIR` 就是挂载出来的 NAS 目录，所以下载直接落在 NAS 上。
 - **任务面板**：显示进度、体积、失败原因与绝对路径；进行中可取消，失败 / 中断可重试，完成后可删除或点「▶ 长视频」直接在网页里播放。
-- **注意**：下载与转码共用 CPU / 带宽，默认一次跑 1 个任务（`DOWNLOAD_CONCURRENCY`）；下载期间自动更新会等待任务结束。
+- **注意**：下载与转码共用 CPU / 带宽，默认一次跑 1 个任务（`DOWNLOAD_CONCURRENCY`）；下载期间自动更新会等待任务结束。第三方源单集下载与合并由 ffmpeg 执行，受 `DOWNLOAD_FFMPEG_TIMEOUT_MS` / `DOWNLOAD_MERGE_TIMEOUT_MS`（默认 30 / 60 分钟）、`DOWNLOAD_MAX_EPISODE_MB`（默认 4096）、`DOWNLOAD_MAX_MERGE_MB`（默认 0 即单集上限 × 集数）和 `DOWNLOAD_MIN_FREE_MB`（默认 512MB 余量）约束，超限会中止并清理临时文件，合并失败保留每集文件。
 
 ### 账号、收藏与追剧
 
@@ -460,7 +533,7 @@ GitHub 未认证 API 按出口 IP 限 60 次/小时；即使走不消耗 API 配
 - 顶栏「源」→「目前数据源」切换；管理面板可查看版本 / 类型 / 是否使用中，一键启用。
 - 「自检」做连通性检查；Shift 点击内置红果会真实取流校验首块 ftyp。
 - 「＋ 新增」粘贴 HTTPS 源地址或 JS 源码；导入后先跑一次 home 自检，失败不保存。
-- 有上游地址的 JS 源可开自动更新；更新失败保留旧版本并记录原因。
+- 有 HTTPS 上游地址的 JS 源可开自动更新（默认关闭，需显式开启）；更新失败保留旧版本并记录原因。
 
 ### PWA、快捷键与深链
 
@@ -632,9 +705,9 @@ var spider = {
 
 ```text
 hongguo-web/
-├─ Dockerfile / compose.yaml / compose.host.yaml
+├─ Dockerfile / compose.yaml / compose.host.yaml / compose.gpu.yaml
 ├─ LICENSE / THIRD-PARTY-NOTICES.md
-├─ .github/workflows/docker.yml     # main→:edge，tag→:版本+:latest
+├─ .github/workflows/docker.yml     # main→:edge，push v* tag→:版本+:latest（其他 ref 不推送）；release 需 ota-release 环境 + 主线祖先校验
 ├─ docs/                            # research.md + screenshots/
 ├─ server/
 │  ├─ start.mjs                     # 引导：物化运行层 → 加载 index（OTA 的可写层）
@@ -654,8 +727,8 @@ hongguo-web/
 │  ├─ recommend-audience.mjs        # 男频 / 女频本地估算、同系列去重与跨榜打散
 │  ├─ db.mjs / users.mjs            # SQLite 与用户数据
 │  ├─ http.mjs                      # 路由、鉴权、访问日志
-│  ├─ selftest.mjs                  # 离线自测（813 断言）
-│  ├─ tests/                        # P2/P3 专项回归（9 套）
+│  ├─ selftest.mjs                  # 离线自测（1193 断言）
+│  ├─ tests/                        # 专项回归（24 套）
 │  └─ scripts/smoke.mjs             # 发布冒烟
 ├─ scripts/                         # make-update-manifest.mjs / make-factory.mjs（补丁包 / 出厂基线）
 ├─ sources/builtin/                 # qimao / xifan / xingya / niuniu
@@ -666,15 +739,16 @@ hongguo-web/
 
 ## 安全说明
 
+- **默认部署（compose）**：`TOKEN: CHANGE_ME_ACCESS_TOKEN` 是占位符，**必须改成自己的长随机口令，否则启动拒绝**（`token_placeholder_rejected`，退出码 1，不监听端口、不写数据）。`compose.yaml` 的端口映射固定为 `127.0.0.1:8787:8787`，`compose.host.yaml` 的 `HOST` 默认为 `127.0.0.1`：默认只绑定宿主机回环，仅本机可访问。**对外暴露（局域网/公网/NAS/反代）前必须**先把 `TOKEN` 改成自己的长随机口令，再按需调整监听/端口映射（bridge 改 `ports` 宿主机地址为 `0.0.0.0`，host 改 `HOST` 为 `0.0.0.0`），并自行配置防火墙与 HTTPS 反代。
 - **公网 / NAS 部署务必设置 TOKEN。** 设置后整站都要口令：未带口令的浏览器只会拿到一张登录页（不加载 app.js，连界面外壳和数据都不给），输入一次口令后写进 localStorage，并同步写一份 `hg_access` Cookie 供整页导航使用（`SameSite=Lax`，HTTPS 下加 `Secure`；仅用于页面文档，数据接口不认 Cookie），刷新、新标签页、重启浏览器都不必重输，多个标签页里其它页登录后切回会自动恢复；也可用 `?at=<口令>` 打开一次。升级 v0.17.2 后首次访问需重新输入一次口令以写入 Cookie。口令改错了入口在「账号 → 🔑 口令」，可改可清（会同步更新或删除 Cookie）。界面必需的静态资源（`style.css`、`app.js`、`vendor/hls.light.min.js`、图标、`manifest.webmanifest`）不受口令限制，只放行这些公开文件，`index.html` 与数据接口仍然要口令。
-- **未设 TOKEN 时**：只读浏览与播放公开；源导入 / 删除 / 更新 / 自检 / 日志、清缓存、告警检查、下载管理、更新应用/回滚/设置与 /api/metrics 一律拒绝（`PROTECTED`），回环、私网、Docker 网桥或伪造 XFF 都不能绕过；「切换当前源」是普通操作，不受此限制。
+- **未设 TOKEN（显式 `TOKEN: ""`）时**：进入受限只读白名单模式（默认拒绝）：只放行无状态公开浏览/播放接口（`/api/home`、`/api/category`、`/api/recommend`、`/api/detail`、`/api/search`、`/api/play`、`/api/play/fallback`、`/api/stream/*`、`/api/tc/*`、`/api/media`、`/api/hls`、`GET /api/sources` 列表）、`/health` 与静态/PWA 资产；所有非 GET/HEAD 的 `/api` 写（含 for-you、auth、me、sources/active）、账号注册/登录/我的数据、源日志与健康检查、update、downloads、alerts、prewarm、cache、`/api/metrics` 等敏感管理读一律返回 403 `PROTECTED`，回环、私网、Docker 网桥或伪造 XFF 都不能绕过。仅建议本机只读调试时使用；要使用账号、源管理、更新等功能或对外暴露必须设置长随机口令。
 - **管理写与 CSRF**：所有 `/api/*` 的 POST/PUT/PATCH/DELETE（包括不读请求体的动作与 `DELETE`）都要求 `Content-Type: application/json`；带 `Origin` 或 `Referer` 时必须与站点 Host 同源，`Sec-Fetch-Site: cross-site` 一律拒绝。命令行客户端须持有口令并设置 JSON Content-Type；浏览器界面已同步适配。
 - **反代与限流**：只在确认前面是受信反向代理时才设 `TRUST_PROXY=1`，并且必须用 `TRUSTED_PROXIES` 明确列出代理 IP/CIDR。解析从右往左跳过多层受信代理，遇到第一个非受信地址即为客户端，最左侧自报值不能改写真实限流键。
-- **SSRF**：默认禁止代理内网媒体、禁止 JS 源访问内网；确有需要再分别打开 `ALLOW_PRIVATE_MEDIA` / `ALLOW_PRIVATE_FETCH`。
+- **SSRF**：默认禁止代理内网媒体、禁止 JS 源访问内网。媒体代理确有需要时必须**同时**设置 `ALLOW_PRIVATE_MEDIA=1` 与 `MEDIA_PRIVATE_ALLOWLIST`（逗号分隔的精确主机名，或 `.example.com` / `*.example.com` 后缀，按 DNS 标签边界匹配）；只开总开关而不配白名单时内网媒体仍全部拒绝，且每一跳重定向都按新地址重新判定。JS 源访问内网仍由 `ALLOW_PRIVATE_FETCH=1` 单独控制。
 - **JS 源沙箱**：每源独立受限子进程（最小环境变量，不继承服务端口令；Node Permission Model 只读源目录并禁止子进程/Worker），另有 V8 堆上限、调用超时与原生内建捕获隔离；但源代码仍由你导入，请只安装可信来源。
 - **媒体代理**：上游返回 SVG / HTML / XHTML / XML 等可执行文档时，统一降级为 `application/octet-stream` + `Content-Disposition: attachment`、移除 CORS；全部代理响应带 `X-Content-Type-Options: nosniff` 和严格 CSP（`default-src 'none'; script-src 'none'; object-src 'none'; base-uri 'none'; sandbox`）。视频/音频/位图白名单与内置无脚本占位图仍正常显示。
 - **容器加固**：官方 compose 默认 read_only、tmpfs /tmp、cap_drop ALL、no-new-privileges、非 root。
-- **OTA 信任链**：更新清单必须带有效的 Ed25519 发布者签名，内置公钥验签后才信任摘要；归档、逐文件 SHA-256、大小、路径白名单和语法校验继续保留。默认只走官方 GitHub，不再自动回退第三方镜像；`UPDATE_PUBLIC_MIRRORS=1` 才启用公共加速，且它们只转发已签名官方资产、不能伪造受信清单。更新签名密钥由 CI Secret 管理，公开仓库只含公钥。
+- **OTA 信任链**：更新清单必须带有效的 Ed25519 发布者签名，内置公钥验签后才信任摘要；归档、逐文件 SHA-256、大小、路径白名单和语法校验继续保留。默认只走官方 GitHub，不再自动回退第三方镜像；`UPDATE_PUBLIC_MIRRORS=1` 才启用公共加速，且它们只转发已签名官方资产、不能伪造受信清单。更新签名密钥只注入受保护的 GitHub Environment `ota-release` 中的 `release` job 签名步骤（签名前强制校验 tag 提交是 `origin/main` 祖先），公开仓库只含公钥；详见「发布与供应链保护」。
 
 ## 已知限制
 
@@ -682,7 +756,7 @@ hongguo-web/
 - **直连不是万能**：第三方 HLS 需要源站 CORS；MP4 可能遇到 Referer/UA 防盗链、签名过期或 HTTPS 页面遇 HTTP 源。任一失败都会自动回退本站代理。内置红果始终走服务端。
 - **`parse: 1` 不可用**：本服务没有浏览器内核，需要 webview 嗅探的源不支持。
 - **同时播放上限**：内置红果解密流默认 6 路（`MAX_STREAMS` 可调，compose 预置 8）；同一集同一档位多人同时点开只取址一次。
-- **红果档位与编码**：360P 是 H.264；1080P 是 HEVC、中间档是 H.266/VVC，浏览器都没有解码器，只有服务端装了 ffmpeg 7.1+ 才转成 H.264 HLS。1080P 25fps 实测：6C/12T 上 4 路 x264 约 4.1 核 / 3.1GB；4 核机器设 `TRANSCODE_THREADS=1` 后 4 路约 3.95 核 / 1.2GB、约 1.6× 实时。4 路以上或 N100 这类低功耗 4 核建议用 QSV。
+- **红果档位与编码**：360P 是 H.264；1080P 是 HEVC、中间档是 H.266/VVC。支持 HEVC 的浏览器 1080P 直连原片；不支持的客户端由服务端用 ffmpeg 7.1+ 转成 H.264 HLS，VVC 档始终需要服务端转码。1080P 25fps 实测（x264 旧上限）：6C/12T 上 4 路 x264 约 4.1 核 / 3.1GB；4 核机器设 `TRANSCODE_THREADS=1` 后 4 路约 3.95 核 / 1.2GB、约 1.6× 实时。4 路以上或 N100 这类低功耗 4 核建议用 QSV/VAAPI，有 NVIDIA 显卡可用 NVENC。VAAPI 画质修复在 v0.21.0 调整了码控参数，但无 AMD 真机，实际观感仍建议在对应 NAS 上复核。
 - **红果加密格式**：只支持 CENC（AES-128-CTR）、每样本 8 字节 IV、无 subsample、moov 前置的非分片 MP4；上游若改格式会返回 CENC_UNSUPPORTED。
 - **上游接口会变**：2026-11 起部分纯 HTTP 签名链路对匿名设备返回 200 空正文。本服务优先走官方 SDK v5，再走 currentApp 的 video_tab / 单集，最后才是旧链。SDK 首次取址需下载约 5.4MB 素材，约多花 3–5 秒。
 - **Windows Docker Desktop**：部分 WSL2 NAT 环境无法完成到 `log.snssdk.com` 的 TLS 握手；v0.14.35 起会自动改走 currentApp video_tab，仍可拿 1080P。
@@ -694,8 +768,8 @@ hongguo-web/
 - **推荐页首次加载慢**：需抓四个榜单约 20 页（约 10 秒），结果缓存 10 分钟。
 - **受众偏好是本地估算**：`audience=all|male|female` 只影响推荐与猜你喜欢的重排；优先展示关键词判断为所选受众的剧，其余保留在后，不改变首页、分类、搜索。切换偏好在全部、男频、女频各自缓存。
 - **聚合搜索耗时**：各源并发、先回先展示；单源上限 12 秒（内置红果 30 秒），超时只丢该源并注明。
-- **JS 源沙箱**：默认 64MB 内存上限；死循环 / 超时 / 内存超限自动终止该源子进程，下次调用自动重启。
-- **源自动更新**：只对 HTTPS 上游的用户 JS 源生效；内置源随镜像升级，不参与自动更新。
+- **JS 源沙箱**：默认 64MB 内存上限；死循环 / 超时 / 内存超限自动终止该源子进程，下次调用自动重启。源子进程按 `SOURCE_WORKER_HEARTBEAT_MS`（默认 1 秒）上报心跳，超过 `SOURCE_WORKER_STALL_TIMEOUT_MS`（默认 10 秒，且不低于心跳间隔 3 倍）未收到心跳即判定卡死并回收；定时器回调另有 `SOURCE_TIMER_CALLBACK_TIMEOUT_MS`（默认 5 秒）执行超时。
+- **源自动更新**：第三方 JS 源**默认不自动更新**，需要在源管理里显式开启（且上游地址为 HTTPS）才会参与后台检查与更新；旧版本状态里残留的 `autoUpdate:true` 但无显式开启标记的源也按关闭处理。内置源随镜像升级，不参与自动更新。`SOURCE_AUTO_UPDATE=0` 关闭整个后台更新调度器（手动检查/更新仍可用）。
 - **OTA 不覆盖镜像**：只更新 web/server 运行代码；Node、ffmpeg、Node 原生模块、Dockerfile 变更必须发新镜像。补丁需写入 `DATA_DIR`，数据目录不可写时热更新不可用（设置页会提示）。
 - **OTA 需要重启**：应用补丁后进程必须重启才生效；默认 20 秒确认窗口内再次重启不会丢补丁，只有新版本进程在监听成功前就启动失败，才会在下次启动自动回滚。
 - **OTA 下载线路**：官方网页与 API 都可能被出口 IP 限制；公共镜像依赖第三方服务可用性，可能临时超时或限流。内置兜底只存在于 v0.17.4 及之后的更新器代码，旧版本首次升级需先拉新镜像或配置可用线路。
@@ -704,7 +778,8 @@ hongguo-web/
 
 最新发布见 [Releases](https://github.com/kid941005/hongguo-web/releases)。main 对应 `:edge`；正式版本打 v* 标签并同时推 `:版本号` 与 `:latest`。
 
-- **v0.20.1**：修复 #43、实现 #44。修复 `/api/home` 预序列化 gzip 多 member 拼接导致 Chromium `fetch` 只解出半截 JSON、首页显示「服务返回了非 JSON 响应（HTTP 200）」的问题，改为单个完整压缩体并新增单 member 回归断言。播放器新增定时关闭（5–720 分钟、默认 30 分钟、快捷档/自定义、播完本剧、倒计时与清理）；自动和手动换集均保持工具栏静默，点按画面或移动鼠标仍可唤出；HLS 清单出现 `ENDLIST` 时提前预热下一集。selftest 1185 assertions；真实 Chrome 端到端 31/31。
+- **v0.21.0**：修复 #45、#47，整合 #48 手机播放器与 NVENC 硬编，并纳入 v0.20.1 后的一轮安全/稳定性审计修复。#45：支持 HEVC 的浏览器自动档/1080P 改为原片直连，不再被 VAAPI 二次转码；VAAPI 改用显式 VBR（目标 5000k、上限 6000k、缓冲 12000k），x264/QSV 上限同步提升，改善 AMD 核显 NAS 的 1080P 画质。#47：下载合并遇到编码/分辨率/像素格式/帧率/SAR/音频参数不一致时默认进入兼容模式，逐集归一化为 H.264 yuv420p + AAC 48k 立体声后拼接并校验成品时长（`DOWNLOAD_MERGE_COMPAT=0` 可关闭）。#48：新增 NVENC 硬编（auto 顺序 nvenc→qsv→vaapi→x264）；手机播放器支持长按临时 2 倍速、更紧凑的触屏工具栏、选集自动定位、点空白关闭工具栏。审计修复包含默认拒绝未设口令的管理接口、compose 占位口令拒绝启动、源子进程沙箱、OTA 签名与发布护栏等。selftest 1193 assertions；24 套专项回归全部通过；#47 另用真实 ffmpeg 9.0.2 端到端验证，实际手机与 AMD/NVIDIA 硬件观感未做真机手测。
+- **v0.20.1**：修复 #43、实现 #44。修复 `/api/home` 预序列化 gzip 多 member 拼接导致 Chromium `fetch` 只解出半截 JSON、首页显示「服务返回了非 JSON 响应（HTTP 200）」的问题，改为单个完整压缩体并新增单 member 回归断言。播放器新增定时关闭（5–720 分钟、默认 30 分钟、快捷档/自定义、播完本剧、倒计时与清理）；自动和手动换集均保持工具栏静默，点按画面或移动鼠标仍可唤出；HLS 清单出现 `ENDLIST` 时提前预热下一集。selftest 1184 assertions；真实 Chrome 端到端 31/31。
 - **v0.20.0**：性能、缓存与转码路径升级（P0–P6 + CDN/持久缓存）。首页预序列化、gzip/Brotli 协商、弱 ETag/304、category/search 单飞与 TTL、provider 跨 realm 缓存治理与按路由指标；可选 `WEB_CONCURRENCY` 共享端口边缘集群，只读副本本地直出目录接口，backend 独占写与媒体，按真实客户端 IP 限流，故障自动重建与优雅退出；目录公共读支持有界分片磁盘缓存、启动按预算淘汰并清理陈旧分片；匿名无口令部署的公共目录下发 CDN 白名单缓存头；HLS 分片不可变、ETag/304/Range/HEAD、首片慢转码 BUSY 重试与无效请求不续命。selftest 1097 assertions。
 - **v0.19.5**：修复 #40、#41、#42。旧镜像的 OTA 引导层仅转发 `updater.mjs` 的导出，下载清单 / 归档体积上限改为独立的 `server/update-limits.mjs` 导出，避免升级后 `http.mjs` 启动时报缺少 `MAX_ARCHIVE_BYTES`；下载上限按本次所选分集数计算并默认支持 2000 集，单集下载不再被整部剧的集数拦截，追加后同样检查累计上限；观看历史、收藏、追剧、下载任务四个面板新增滚动时置顶的工具条与「列表 / 封面墙」切换（每个面板独立记忆），可用 `Esc` 或点击面板外遮罩关闭。selftest 813 assertions。
 - **v0.19.4**：优化推荐并新增男频/女频偏好（#39）。推荐页可在「全部 / 男频 / 女频」间切换，默认全部，选择保存在 localStorage 并同步影响「猜你喜欢」；`/api/recommend` 与 `/api/for-you` 支持可选 `audience=all|male|female`，各受众缓存隔离。「全部」在四个榜单间轮流取剧，同系列先推一部、其余季靠后；男频/女频按片名、简介与题材标签本地估算，优先同侧、保留待确认并排除确定属于另一侧的条目，界面标注「本地估算，仅供参考」。上游没有可靠的男女频字段，不改变首页、分类与搜索。selftest 764 assertions。

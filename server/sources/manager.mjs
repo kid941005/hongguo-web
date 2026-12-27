@@ -38,6 +38,23 @@ function isHttps(url) {
   }
 }
 
+// 更新源必须仍是 HTTPS，且重定向后仍与配置的更新地址同源；否则视为被劫持/配置漂移。
+export function isTrustedUpdateUrl(updateUrl, finalUrl) {
+  try {
+    const configured = new URL(String(updateUrl));
+    const landed = new URL(String(finalUrl));
+    return configured.protocol === "https:" && landed.protocol === "https:" && configured.origin === landed.origin;
+  } catch {
+    return false;
+  }
+}
+
+// 只有显式开启（autoUpdate===true 且 autoUpdateExplicit===true）的第三方源才参与自动更新。
+// 旧版本磁盘状态里可能残留 autoUpdate:true 而没有显式标记，这里一律按关闭处理。
+function autoUpdateEnabled(saved) {
+  return Boolean(saved) && saved.autoUpdate === true && saved.autoUpdateExplicit === true;
+}
+
 function safeFileName(id) {
   return String(id).replace(/[^\w.\-]/g, "_");
 }
@@ -327,7 +344,7 @@ export class SourceManager {
         hasCategories: Boolean(source.hasCategories),
         active: source.id === this.activeId,
         updateable: Boolean(updateUrl),
-        autoUpdate: Boolean(updateUrl) && saved.autoUpdate !== false,
+        autoUpdate: Boolean(updateUrl) && autoUpdateEnabled(saved),
         lastCheckAt: Number(saved.lastCheckAt || 0),
         lastError: saved.lastError || "",
       });
@@ -604,7 +621,7 @@ export class SourceManager {
     return this.get(id);
   }
 
-  async install({ code, url }) {
+  async install({ code, url, autoUpdate }) {
     const source = code || (url ? await this.download(url) : "");
     if (!source) throw fail("BAD_INPUT", "请提供源代码或下载地址");
     if (Buffer.byteLength(source, "utf8") > MAX_SOURCE_BYTES) throw fail("TOO_BIG", "源文件不能超过 2 MB");
@@ -635,14 +652,20 @@ export class SourceManager {
       updateState: () => {
         if (updateUrl) {
           const secure = isHttps(updateUrl);
+          // 第三方 HTTPS 源默认不自动更新，只有调用方显式传 autoUpdate:true 才开启。
+          const enabled = secure && autoUpdate === true;
           this.patchState(meta.id, {
             url: updateUrl,
-            autoUpdate: secure,
+            autoUpdate: enabled,
+            autoUpdateExplicit: autoUpdate === true || autoUpdate === false,
             contentHash: sha256(source),
             lastCheckAt: Date.now(),
             lastVersion: meta.version || "",
             lastError: secure ? "" : "自动更新需要 HTTPS 源地址",
           });
+          if (enabled) {
+            console.log(JSON.stringify({ event: "source_auto_update_enabled", id: meta.id, via: "install", url: updateUrl }));
+          }
         } else {
           this.deleteState(meta.id);
         }
@@ -665,6 +688,9 @@ export class SourceManager {
     this.updatingIds.add(id);
     try {
       const fetched = await this.fetchSource(updateUrl, { etag: force ? "" : saved.etag || "" });
+      if (!isTrustedUpdateUrl(updateUrl, fetched.finalUrl)) {
+        throw fail("BAD_URL", "更新源最终地址与配置的 HTTPS 源不同源，已拒绝应用");
+      }
       const checkedAt = Date.now();
       if (fetched.notModified) {
         this.patchState(id, { lastCheckAt: checkedAt, lastError: "" });
@@ -676,7 +702,11 @@ export class SourceManager {
       if (meta.id !== entry.id) throw fail("INVALID_SOURCE", "上游源 id 不一致: " + meta.id);
       const localVersion = String(entry.version || "");
       const nextVersion = String(meta.version || "");
-      if (localVersion && nextVersion && compareVersions(nextVersion, localVersion) < 0) {
+      // 严格版本递增：上游必须比本地更新才允许覆盖；相同版本视为未更新（内容变化另报 not-newer）。
+      const comparison = localVersion && nextVersion
+        ? compareVersions(nextVersion, localVersion)
+        : (nextVersion && !localVersion ? 1 : (nextVersion === localVersion ? 0 : -1));
+      if (comparison < 0) {
         this.patchState(id, { lastCheckAt: checkedAt, lastError: "" });
         return { id, status: "older", version: localVersion, upstreamVersion: nextVersion };
       }
@@ -691,6 +721,11 @@ export class SourceManager {
           etag: fetched.etag || saved.etag || "",
         });
         return { id, status: "not-modified", version: entry.version };
+      }
+      if (comparison === 0) {
+        // 版本号没有递增但内容指纹变了：不覆盖已安装的代码，只记录检查时间。
+        this.patchState(id, { lastCheckAt: checkedAt, lastError: "" });
+        return { id, status: "not-newer", version: localVersion, upstreamVersion: nextVersion };
       }
 
       let previous = null;
@@ -710,7 +745,8 @@ export class SourceManager {
         updateState: () => {
           this.patchState(entry.id, {
             url: updateUrl,
-            autoUpdate: saved.autoUpdate !== false,
+            autoUpdate: autoUpdateEnabled(saved),
+            autoUpdateExplicit: saved.autoUpdateExplicit === true,
             etag: fetched.etag || "",
             lastModified: fetched.lastModified || "",
             contentHash: nextHash,
@@ -720,6 +756,13 @@ export class SourceManager {
           });
         },
       });
+      console.log(JSON.stringify({
+        event: "source_updated",
+        id: entry.id,
+        from: localVersion,
+        to: nextVersion,
+        autoUpdate: autoUpdateEnabled(saved),
+      }));
       return { id: entry.id, status: "updated", from: localVersion, to: nextVersion, name: targetMeta.name };
     } catch (error) {
       try {
@@ -742,7 +785,7 @@ export class SourceManager {
     for (const entry of this.registry.values()) {
       if (entry.type !== "js" || entry.builtin) continue;
       const saved = state[entry.id] || {};
-      if (saved.autoUpdate === false) continue;
+      if (!autoUpdateEnabled(saved)) continue;
       if (!(saved.url || entry.updateUrl)) continue;
       ids.push(entry.id);
     }
@@ -795,7 +838,9 @@ export class SourceManager {
     const updateUrl = String(saved.url || entry.updateUrl || "").trim();
     if (!updateUrl) throw fail("BAD_INPUT", "该源没有配置上游地址");
     if (enabled && !isHttps(updateUrl)) throw fail("BAD_URL", "自动更新仅支持 HTTPS 源地址");
-    this.patchState(id, { url: updateUrl, autoUpdate: Boolean(enabled) });
+    const on = Boolean(enabled);
+    this.patchState(id, { url: updateUrl, autoUpdate: on, autoUpdateExplicit: true });
+    console.log(JSON.stringify({ event: on ? "source_auto_update_enabled" : "source_auto_update_disabled", id, via: "setAutoUpdate", url: updateUrl }));
     return this.list();
   }
 

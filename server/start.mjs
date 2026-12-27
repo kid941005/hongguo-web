@@ -5,8 +5,9 @@
 //     /app/web、/app/server 不可写。所以补丁不写镜像层，而是写 DATA_DIR/runtime/
 //     这一份可写副本；本文件启动时从只读出厂基线（/app/.factory）物化运行层，
 //     再从运行层加载 index.mjs。镜像升级后基线指纹变化，会自动重建运行层并丢掉旧补丁。
-//  2) 启动失败回滚：补丁进程必须在下次重启前留下"已监听成功"标记；只有还没来得及监听
-//     就崩溃退出的那次启动才算失败，下次启动先还原备份再加载（preflight）。
+//  2) 启动失败回滚：补丁首次监听成功后只记录 readyAt 并开始观察窗口，期间持续探测本机 /health；
+//     未监听就退出、探测失败或观察窗口未完成前再次重启，下次启动都会先还原备份再加载（preflight），
+//     只有完整通过整个观察窗口才提交生效。
 //
 // 本文件与 updater.mjs 不参与热更新（BOOTSTRAP_FILES）：坏了就没有恢复手段。
 import fs from "node:fs";
@@ -24,6 +25,19 @@ const baseVersion = process.env.APP_VERSION && process.env.APP_VERSION !== "dev"
 
 function log(event, extra) {
   console.log(JSON.stringify({ event, ...(extra || {}) }));
+}
+
+
+// 占位口令拒绝：compose/README 示例统一使用 CHANGE_ME_ACCESS_TOKEN。任何角色（backend/read/cluster）
+// 启动前都必须先校验，绝不允许把示例占位符当成真实访问口令运行；空 TOKEN 仍走受限只读模式。
+const TOKEN_PLACEHOLDER_PATTERN = /^(?:CHANGE_ME|REPLACE_ME)(?:_[A-Z0-9]+)*$/i;
+const configuredToken = String(process.env.TOKEN || "").trim();
+if (TOKEN_PLACEHOLDER_PATTERN.test(configuredToken)) {
+  console.error(JSON.stringify({
+    event: "token_placeholder_rejected",
+    message: "TOKEN 仍是示例占位符（CHANGE_ME_ACCESS_TOKEN），请改为随机长口令后再启动；仅本机只读调试可显式留空 TOKEN",
+  }));
+  process.exit(1);
 }
 function walkFiles(dir, prefix = "") {
   const out = [];
@@ -66,6 +80,8 @@ function linkNodeModules(runtimeServer) {
 }
 
 // 把只读出厂基线物化成 DATA_DIR/runtime。返回实际运行根目录。
+// 运行层重建走“旁路构建 → 换入”而不是先删旧目录再复制：构建失败时旧运行层仍完整，
+// 且换入前先使旧 marker 失效并清空全部 OTA 状态，任何时刻崩溃下次启动都会重新物化出厂基线。
 function prepareRuntime(factoryDir) {
   const runtimeDir = path.resolve(process.env.UPDATE_RUNTIME_DIR || path.join(DATA_DIR, "runtime"));
   const markerFile = path.join(runtimeDir, ".runtime.json");
@@ -78,21 +94,39 @@ function prepareRuntime(factoryDir) {
 
   if (!ready) {
     const hadRuntime = Boolean(marker);
-    removeQuiet(runtimeDir);
-    for (const rel of walkFiles(factoryDir)) {
-      if (rel === "factory-meta.json") continue;
-      copyFileInto(factoryDir, runtimeDir, rel);
-    }
-    linkNodeModules(path.join(runtimeDir, "server"));
-    fs.mkdirSync(runtimeDir, { recursive: true });
-    fs.writeFileSync(markerFile, JSON.stringify({ fingerprint, baseVersion, createdAt: new Date().toISOString() }, null, 2) + "\n");
-    // 镜像基线变了：旧补丁针对的是旧镜像，全部丢弃；保留用户设置（线路/策略）。
-    if (hadRuntime) {
-      const updatesDir = path.join(DATA_DIR, "updates");
-      for (const name of ["state.json", "pending.json", "staging", "backup"]) removeQuiet(path.join(updatesDir, name));
-      log("ota_runtime_rebuilt", { baseVersion });
-    } else {
-      log("ota_runtime_created", { baseVersion });
+    const updatesDir = path.join(DATA_DIR, "updates");
+    const suffix = process.pid + "-" + crypto.randomBytes(6).toString("hex");
+    const buildDir = runtimeDir + ".build-" + suffix;
+    const oldDir = runtimeDir + ".old-" + suffix;
+    try {
+      removeQuiet(buildDir);
+      fs.mkdirSync(buildDir, { recursive: true });
+      for (const rel of walkFiles(factoryDir)) {
+        if (rel === "factory-meta.json") continue;
+        copyFileInto(factoryDir, buildDir, rel);
+      }
+      linkNodeModules(path.join(buildDir, "server"));
+      fs.writeFileSync(path.join(buildDir, ".runtime.json"), JSON.stringify({ fingerprint, baseVersion, createdAt: new Date().toISOString() }, null, 2) + "\n");
+      // 镜像基线变了（或旧 marker 丢失/损坏）：旧补丁针对的是旧镜像，全部丢弃；保留用户设置（线路/策略）。
+      // 先移除旧 marker，确保清理状态后、换入前崩溃也不会把旧运行层误判为 ready。
+      removeQuiet(markerFile);
+      for (const name of ["state.json", "pending.json", "boot-ready.json", "rollback.json", "staging", "backup"]) removeQuiet(path.join(updatesDir, name));
+      let movedOld = false;
+      if (fs.existsSync(runtimeDir)) { fs.renameSync(runtimeDir, oldDir); movedOld = true; }
+      try {
+        fs.renameSync(buildDir, runtimeDir);
+      } catch (error) {
+        // 换入失败：旧运行层的 marker 已被移除，下次启动会从出厂基线重建，不会继续使用旧补丁。
+        if (movedOld) {
+          try { fs.renameSync(oldDir, runtimeDir); } catch { removeQuiet(oldDir); }
+        }
+        throw error;
+      }
+      removeQuiet(oldDir);
+      log(hadRuntime ? "ota_runtime_rebuilt" : "ota_runtime_created", { baseVersion });
+    } catch (error) {
+      removeQuiet(buildDir);
+      throw error;
     }
   }
   // 引导层不在补丁包里，但运行层必须能 import 到它。这里不复制 updater.mjs，而是写一个

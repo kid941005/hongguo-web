@@ -7,7 +7,7 @@
 //   1. 采样描述里的 4CC 写的是 hvc1（HEVC），实际码流是 VVC → 必须自己按 stsz/stco/stsc 剥出 NAL；
 //   2. 配置盒是 bv2C（非标准），ffmpeg 会当成 extradata 解析失败 → 只取码流，不依赖容器。
 // 音轨另存一份“去掉视频轨”的 MP4 让 ffmpeg 直接读，避免自己实现 ADTS 封装。
-import { execFileSync } from "node:child_process";
+import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -16,8 +16,16 @@ import { fileURLToPath } from "node:url";
 import { fail } from "./errors.mjs";
 
 const FFMPEG = process.env.FFMPEG_PATH || "ffmpeg";
-const MAX_INPUT = Number(process.env.TRANSCODE_MAX_INPUT_BYTES || 64 * 1024 * 1024);
-const READ_TIMEOUT_MS = Number(process.env.TRANSCODE_READ_TIMEOUT_MS || 60 * 1000);
+// 数值型 env 必须校验：NaN/Infinity/<=0 会让大小上限或读超时形同虚设，非法值回退默认并夹到安全区间。
+function positiveIntEnv(name, fallback, max) {
+  const raw = process.env[name];
+  if (raw === undefined || String(raw).trim() === "") return fallback;
+  const value = Number(raw);
+  if (!Number.isFinite(value) || value <= 0) return fallback;
+  return Math.max(1, Math.min(max, Math.floor(value)));
+}
+const MAX_INPUT = positiveIntEnv("TRANSCODE_MAX_INPUT_BYTES", 64 * 1024 * 1024, 1024 * 1024 * 1024);
+const READ_TIMEOUT_MS = positiveIntEnv("TRANSCODE_READ_TIMEOUT_MS", 60 * 1000, 30 * 60 * 1000);
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 // 暂存目录按 DATA_DIR 派生实例标识隔离：同机多实例/开发实例互不扫描、互不删除对方目录。
 const INSTANCE_ID = createHash("sha256")
@@ -31,6 +39,7 @@ const STAGE_DIRS = new Set();
 const STAGE_REMOVALS = new Set();
 let availability = null;
 let availabilityAt = 0;
+let availabilityProbe = null;
 const AVAILABILITY_RETRY_MS = 60 * 1000;
 
 export function transcodeStageRoot() {
@@ -97,57 +106,108 @@ export async function stopAllTranscode() {
   return shutdownTranscode();
 }
 
-// ffmpeg 是否存在：可用结果长期缓存；不可用时 60 秒后重探，避免运行期装上 ffmpeg 也永远被判无转码。
-export function transcodeAvailable() {
-  if (availability === true) return true;
-  if (availability === false && Date.now() - availabilityAt < AVAILABILITY_RETRY_MS) return false;
-  try {
-    execFileSync(FFMPEG, ["-hide_banner", "-version"], { timeout: 5000, stdio: "ignore" });
-    availability = true;
-  } catch {
-    availability = false;
-  }
-  availabilityAt = Date.now();
-  return availability;
+// 统一异步子进程探测：不经 shell、固定超时、输出有上限，绝不阻塞事件循环。
+function runFfmpegProbe(args, timeoutMs) {
+  return new Promise((resolve) => {
+    try {
+      execFile(
+        FFMPEG,
+        args,
+        { timeout: timeoutMs, killSignal: "SIGKILL", maxBuffer: 1024 * 1024, windowsHide: true, encoding: "utf8" },
+        (error, stdout, stderr) => {
+          resolve({ ok: !error, stdout: String(stdout || ""), stderr: String(stderr || ""), error });
+        }
+      );
+    } catch (error) {
+      resolve({ ok: false, stdout: "", stderr: "", error });
+    }
+  });
 }
 
-// ---- 硬件编码（QSV / VAAPI）----
-// TRANSCODE_ENCODER 取值：x264（默认，行为不变）/ qsv / vaapi / auto（qsv→vaapi→x264）。
-// 选硬编时先做一次极小样本试编，确认编码器与 /dev/dri 真的可用；不可用自动退回 libx264，
-// 避免低配机器/没挂载核显的容器一开硬编就整条转码链路起不来。
+function availabilityCached() {
+  if (availability === true) return true;
+  if (availability === false && Date.now() - availabilityAt < AVAILABILITY_RETRY_MS) return false;
+  return null;
+}
+
+// ffmpeg 是否存在：可用结果长期缓存；不可用时 60 秒后重探，避免运行期装上 ffmpeg 也永远被判无转码。
+// 异步单飞：并发调用共享同一个探测子进程；调用方（catalog/hls-tc）用 await ensureTranscodeAvailable()。
+export function ensureTranscodeAvailable() {
+  const cached = availabilityCached();
+  if (cached !== null) return Promise.resolve(cached);
+  if (availabilityProbe) return availabilityProbe;
+  let probe = null;
+  probe = runFfmpegProbe(["-hide_banner", "-version"], 5000).then(({ ok }) => {
+    availability = ok;
+    availabilityAt = Date.now();
+    return ok;
+  });
+  availabilityProbe = probe;
+  const cleanup = () => { if (availabilityProbe === probe) availabilityProbe = null; };
+  probe.then(cleanup, cleanup);
+  return probe;
+}
+
+// 同步兼容入口：只读缓存；未知/过期时启动异步单飞探测并保守返回 false（不阻塞事件循环）。
+export function transcodeAvailable() {
+  const cached = availabilityCached();
+  if (cached !== null) return cached;
+  ensureTranscodeAvailable().catch(() => {});
+  return false;
+}
+
+// ---- 硬件编码（QSV / VAAPI / NVENC）----
+// TRANSCODE_ENCODER 取值：x264（默认，行为不变）/ qsv / vaapi / nvenc / auto（nvenc→qsv→vaapi→x264）。
+// 选硬编时先做一次小样本试编，确认编码器与驱动/设备真的可用；不可用自动退回 libx264，
+// 避免低配机器/没挂载显卡的容器一开硬编就整条转码链路起不来。
+// 1080P 默认码率上限 6000k/缓冲 12000k（原 2500k/5000k 会让重编码明显降质，issue #45）。
+const VIDEO_MAXRATE = process.env.TRANSCODE_MAXRATE || "6000k";
+const VIDEO_BUFSIZE = process.env.TRANSCODE_BUFSIZE || "12000k";
+const VAAPI_BITRATE = process.env.TRANSCODE_VAAPI_BITRATE || "5000k";
+const NVENC_PRESET = process.env.TRANSCODE_NVENC_PRESET || "p4";
+const NVENC_CQ = process.env.TRANSCODE_NVENC_CQ || "23";
 const VAAPI_DEVICE = process.env.VAAPI_DEVICE || "/dev/dri/renderD128";
 const ENCODER_RETRY_MS = 60 * 1000;
 let encoderInfo = null;
 let encoderInfoAt = 0;
+let encoderProbe = null;
+let encoderGeneration = 0;
 
-function ffmpegEncoders() {
-  try {
-    return String(execFileSync(FFMPEG, ["-hide_banner", "-encoders"], { timeout: 5000, stdio: ["ignore", "pipe", "ignore"] }) || "");
-  } catch {
-    return "";
-  }
+async function ffmpegEncoders() {
+  const result = await runFfmpegProbe(["-hide_banner", "-encoders"], 5000);
+  return result.ok ? result.stdout : "";
 }
 
-function probeEncoder(name) {
-  // 先用 ffmpeg -encoders 确认这个编码器编进了二进制，再做一次 128x72/0.2s 的试编，
-  // 后者能顺带验证 /dev/dri（QSV/VAAPI 初始化）是否真的可用。
-  const encoders = ffmpegEncoders();
-  const codec = name === "qsv" ? "h264_qsv" : "h264_vaapi";
+async function probeEncoder(name) {
+  // 先用 ffmpeg -encoders 确认这个编码器编进了二进制，再做一次小样本试编，
+  // 后者能顺带验证驱动/设备（QSV/VAAPI 的 /dev/dri，NVENC 的显卡运行时）是否真的可用。
+  const encoders = await ffmpegEncoders();
+  const codec = name === "qsv" ? "h264_qsv" : (name === "nvenc" ? "h264_nvenc" : "h264_vaapi");
   if (!new RegExp("(^|\\s)" + codec + "(\\s|$)", "m").test(encoders)) return "当前 ffmpeg 未包含 " + codec;
-  if (process.platform === "linux" && !fs.existsSync("/dev/dri")) return "未检测到 /dev/dri（容器需挂载 /dev/dri）";
+  // NVENC 走显卡运行时，不依赖 /dev/dri（Windows Docker Desktop 透传的是 /dev/dxg）。
+  if (name !== "nvenc" && process.platform === "linux" && !fs.existsSync("/dev/dri")) return "未检测到 /dev/dri（容器需挂载 /dev/dri）";
   if (name === "vaapi" && !fs.existsSync(VAAPI_DEVICE)) return "未检测到 VAAPI 设备 " + VAAPI_DEVICE;
-  try {
-    const args = ["-hide_banner", "-v", "error"];
-    if (name === "vaapi") args.push("-vaapi_device", VAAPI_DEVICE);
+  const args = ["-hide_banner", "-v", "error"];
+  if (name === "vaapi") args.push("-vaapi_device", VAAPI_DEVICE);
+  if (name === "nvenc") {
+    // NVENC 对最小分辨率有要求（128x72 会报 Frame Dimension less than the minimum supported value），
+    // 所以试编用 640x360；参数与生产编码同构，避免试编通过而实际命令失败。
+    args.push("-f", "lavfi", "-i", "testsrc=size=640x360:rate=25:duration=0.2");
+    args.push("-pix_fmt", "yuv420p", "-c:v", "h264_nvenc", "-preset", NVENC_PRESET, "-tune", "hq",
+      "-rc", "vbr", "-cq", NVENC_CQ, "-b:v", "0", "-maxrate", VIDEO_MAXRATE, "-bufsize", VIDEO_BUFSIZE);
+  } else {
     args.push("-f", "lavfi", "-i", "testsrc=size=128x72:rate=5:duration=0.2");
-    if (name === "vaapi") args.push("-vf", "format=nv12,hwupload", "-c:v", "h264_vaapi", "-qp", "23");
-    else args.push("-c:v", "h264_qsv", "-global_quality", "23");
-    args.push("-f", "null", "-");
-    execFileSync(FFMPEG, args, { timeout: 20000, stdio: "ignore" });
-    return "";
-  } catch (error) {
-    return codec + " 试编失败：" + String((error && (error.stderr || error.message)) || error).split("\n")[0].slice(0, 160);
+    if (name === "vaapi") {
+      // 显式 VBR：只用 -qp 会强制 CQP，maxrate/bufsize 被静默忽略（issue #45）。
+      args.push("-vf", "format=nv12,hwupload", "-c:v", "h264_vaapi", "-rc_mode", "VBR", "-b:v", VAAPI_BITRATE,
+        "-maxrate", VIDEO_MAXRATE, "-bufsize", VIDEO_BUFSIZE);
+    } else args.push("-c:v", "h264_qsv", "-global_quality", "23", "-maxrate", VIDEO_MAXRATE, "-bufsize", VIDEO_BUFSIZE);
   }
+  args.push("-f", "null", "-");
+  const result = await runFfmpegProbe(args, 20000);
+  if (result.ok) return "";
+  const detail = result.stderr || String((result.error && result.error.message) || "unknown");
+  return codec + " 试编失败：" + detail.split("\n")[0].slice(0, 160);
 }
 
 export function transcodeEncoderConfigured() {
@@ -160,28 +220,77 @@ export function transcodeEncoderCached() {
   return encoderInfo;
 }
 
-export function transcodeEncoderInfo() {
-  if (encoderInfo && Date.now() - encoderInfoAt < ENCODER_RETRY_MS) return encoderInfo;
-  const configured = transcodeEncoderConfigured();
+function staticEncoderInfo(configured) {
   let active = "x264";
   let reason = "";
-  if (configured === "qsv" || configured === "auto") {
-    reason = probeEncoder("qsv");
-    if (!reason) active = "qsv";
-    else if (configured === "qsv") reason = "已回退 libx264：" + reason;
-  }
-  if (active === "x264" && (configured === "vaapi" || configured === "auto")) {
-    const vaapiReason = probeEncoder("vaapi");
-    if (!vaapiReason) { active = "vaapi"; reason = ""; }
-    else if (configured === "vaapi") reason = "已回退 libx264：" + vaapiReason;
-    else if (!reason) reason = vaapiReason;
-  }
-  if (configured !== "x264" && configured !== "qsv" && configured !== "vaapi" && configured !== "auto") {
+  if (configured !== "x264" && configured !== "qsv" && configured !== "vaapi" && configured !== "nvenc" && configured !== "auto") {
     reason = "未知 TRANSCODE_ENCODER=" + configured + "，已回退 libx264";
   }
-  encoderInfo = { configured, active, hardware: active !== "x264", device: active === "vaapi" ? VAAPI_DEVICE : (active === "qsv" ? "/dev/dri" : ""), reason };
-  encoderInfoAt = Date.now();
-  return encoderInfo;
+  return { configured, active, hardware: false, device: "", reason };
+}
+
+function encoderFresh() {
+  return encoderInfo && Date.now() - encoderInfoAt < ENCODER_RETRY_MS ? encoderInfo : null;
+}
+
+// 异步单飞探测：qsv/vaapi/auto 的 -encoders 与试编全部走异步 execFile，同一时刻只跑一个探测。
+// 结果缓存 60 秒；resetTranscodeEncoderCache 用 generation 防止旧探测回写覆盖新配置。
+export function ensureTranscodeEncoderInfo() {
+  const fresh = encoderFresh();
+  if (fresh) return Promise.resolve(fresh);
+  const configured = transcodeEncoderConfigured();
+  if (configured !== "qsv" && configured !== "vaapi" && configured !== "nvenc" && configured !== "auto") {
+    encoderInfo = staticEncoderInfo(configured);
+    encoderInfoAt = Date.now();
+    return Promise.resolve(encoderInfo);
+  }
+  if (encoderProbe) return encoderProbe;
+  const generation = encoderGeneration;
+  let probe = null;
+  probe = (async () => {
+    let active = "x264";
+    let reason = "";
+    if (configured === "nvenc" || configured === "auto") {
+      reason = await probeEncoder("nvenc");
+      if (!reason) active = "nvenc";
+      else if (configured === "nvenc") reason = "已回退 libx264：" + reason;
+    }
+    if (active === "x264" && (configured === "qsv" || configured === "auto")) {
+      reason = await probeEncoder("qsv");
+      if (!reason) active = "qsv";
+      else if (configured === "qsv") reason = "已回退 libx264：" + reason;
+    }
+    if (active === "x264" && (configured === "vaapi" || configured === "auto")) {
+      const vaapiReason = await probeEncoder("vaapi");
+      if (!vaapiReason) { active = "vaapi"; reason = ""; }
+      else if (configured === "vaapi") reason = "已回退 libx264：" + vaapiReason;
+      else if (!reason) reason = vaapiReason;
+    }
+    const info = { configured, active, hardware: active !== "x264", device: active === "vaapi" ? VAAPI_DEVICE : (active === "qsv" ? "/dev/dri" : (active === "nvenc" ? "nvidia" : "")), reason };
+    if (generation === encoderGeneration) {
+      encoderInfo = info;
+      encoderInfoAt = Date.now();
+    }
+    return info;
+  })();
+  encoderProbe = probe;
+  const cleanup = () => { if (encoderProbe === probe) encoderProbe = null; };
+  probe.then(cleanup, cleanup);
+  return probe;
+}
+
+// 同步兼容入口：x264/未知配置立即得出结果（selftest 依赖）；需要试编的硬编配置只读缓存并触发后台单飞探测。
+export function transcodeEncoderInfo() {
+  const fresh = encoderFresh();
+  if (fresh) return fresh;
+  const configured = transcodeEncoderConfigured();
+  if (configured !== "qsv" && configured !== "vaapi" && configured !== "nvenc" && configured !== "auto") {
+    encoderInfo = staticEncoderInfo(configured);
+    encoderInfoAt = Date.now();
+    return encoderInfo;
+  }
+  ensureTranscodeEncoderInfo().catch(() => {});
+  return { configured, active: "x264", hardware: false, device: "", reason: "编码器探测进行中，暂按 libx264 处理", pending: true };
 }
 
 export function transcodeEncoder() {
@@ -190,8 +299,10 @@ export function transcodeEncoder() {
 
 // 仅供 selftest 在修改 TRANSCODE_ENCODER 后清缓存。
 export function resetTranscodeEncoderCache() {
+  encoderGeneration += 1;
   encoderInfo = null;
   encoderInfoAt = 0;
+  encoderProbe = null;
 }
 
 export function transcodeStats() {
@@ -384,7 +495,7 @@ async function readAll(stream, signal) {
   for (let off = 0; off < total; off += CH) {
     throwIfAborted(signal);
     if (Date.now() - startedAt > READ_TIMEOUT_MS) throw fail("UPSTREAM_TIMEOUT", "拉取该集分片超时，已放弃转码");
-    parts.push(await stream.chunk(off, Math.min(off + CH - 1, total - 1)));
+    parts.push(await stream.chunk(off, Math.min(off + CH - 1, total - 1), { signal }));
     // 超时/无人观看可能在一次分片下载期间发生：不再继续读取剩余分片。
     throwIfAborted(signal);
   }
@@ -466,7 +577,7 @@ export async function stageHevcStream(stream, signal) {
   while (got < total && got < HEAD_MAX) {
     throwIfAborted(signal);
     const end = Math.min(got + CH - 1, total - 1);
-    const part = await stream.chunk(got, end);
+    const part = await stream.chunk(got, end, { signal });
     throwIfAborted(signal);
     parts.push(part);
     got += part.length;
@@ -516,7 +627,7 @@ export async function pumpHevcStream(child, staged, signal) {
     for (let off = staged.headLen; off < staged.total; off += CH) {
       throwIfAborted(signal);
       const end = Math.min(off + CH - 1, staged.total - 1);
-      const part = await staged.stream.chunk(off, end);
+      const part = await staged.stream.chunk(off, end, { signal });
       throwIfAborted(signal);
       await write(part);
     }
@@ -577,19 +688,26 @@ function encoderInputPrefix(enc) {
 function encoderVideoArgs(enc) {
   if (enc === "qsv") {
     return ["-c:v", "h264_qsv", "-preset", "veryfast", "-global_quality", "23",
-      "-maxrate", "2500k", "-bufsize", "5000k"];
+      "-maxrate", VIDEO_MAXRATE, "-bufsize", VIDEO_BUFSIZE];
   }
   if (enc === "vaapi") {
-    return ["-vf", "format=nv12,hwupload", "-c:v", "h264_vaapi", "-qp", "23",
-      "-maxrate", "2500k", "-bufsize", "5000k"];
+    // 显式 VBR：只用 -qp 会强制 CQP，maxrate/bufsize 被静默忽略（issue #45）。
+    return ["-vf", "format=nv12,hwupload", "-c:v", "h264_vaapi", "-rc_mode", "VBR",
+      "-b:v", VAAPI_BITRATE, "-maxrate", VIDEO_MAXRATE, "-bufsize", VIDEO_BUFSIZE];
+  }
+  if (enc === "nvenc") {
+    return ["-c:v", "h264_nvenc", "-preset", NVENC_PRESET, "-tune", "hq",
+      "-rc", "vbr", "-cq", NVENC_CQ, "-b:v", "0",
+      "-maxrate", VIDEO_MAXRATE, "-bufsize", VIDEO_BUFSIZE];
   }
   // 并发 4 路 1080P 时，x264 默认会按机器核数开线程（6C/12T 上约 18 线程/路），
   // 四路合计吃满 CPU 且每路约 770MB 内存。TRANSCODE_THREADS 可给每路限线程：
   // 实测 4 核机器每路 1 线程即可 4 路 1080p25 约 1.6× 实时（总约 3.95 核、1.2GB）。
   // 仅 x264 生效；QSV/VAAPI 的并行度由驱动/硬件决定，不传 -threads。
-  const x264Threads = Math.floor(Number(process.env.TRANSCODE_THREADS || 0)) || 0;
+  const rawThreads = Number(process.env.TRANSCODE_THREADS || 0);
+  const x264Threads = Number.isFinite(rawThreads) && rawThreads > 0 ? Math.min(64, Math.floor(rawThreads)) : 0;
   const args = ["-c:v", "libx264", "-preset", X264_PRESET, "-crf", "23", "-pix_fmt", "yuv420p",
-    "-maxrate", "2500k", "-bufsize", "5000k"];
+    "-maxrate", VIDEO_MAXRATE, "-bufsize", VIDEO_BUFSIZE];
   if (x264Threads > 0) args.push("-threads", String(x264Threads));
   return args;
 }

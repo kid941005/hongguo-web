@@ -1,5 +1,7 @@
-import { randomBytes, scryptSync, timingSafeEqual } from "node:crypto";
+import { randomBytes, scrypt, timingSafeEqual } from "node:crypto";
+import { promisify } from "node:util";
 import { fail } from "./errors.mjs";
+import { hashAuthToken } from "./db.mjs";
 
 const DAY = 24 * 60 * 60 * 1000;
 const TOKEN_TTL = 30 * DAY;
@@ -7,8 +9,38 @@ const USER_RE = /^[A-Za-z0-9_\u4e00-\u9fa5]{3,20}$/;
 // 允许的播放倍速（与前端 RATES 保持一致），服务端只落库这几个合法值。
 const RATES = [0.5, 0.75, 1, 1.25, 1.5, 2];
 
-function hashPassword(pw, salt) {
-  return scryptSync(String(pw), salt, 64).toString("hex");
+const scryptAsync = promisify(scrypt);
+// 异步 scrypt 不再阻塞事件循环；同时限制并行哈希数与排队长度，避免登录/注册洪泛耗尽 CPU。
+const HASH_CONCURRENCY = Math.min(8, Math.max(1, Math.floor(Number(process.env.PASSWORD_HASH_CONCURRENCY) || 2)));
+const HASH_QUEUE_MAX = Math.min(1024, Math.max(1, Math.floor(Number(process.env.PASSWORD_HASH_QUEUE_MAX) || 64)));
+let activeHashes = 0;
+const hashWaiters = [];
+
+function acquireHashSlot() {
+  if (activeHashes < HASH_CONCURRENCY) {
+    activeHashes++;
+    return Promise.resolve();
+  }
+  if (hashWaiters.length >= HASH_QUEUE_MAX) {
+    const error = fail("RATE_LIMITED", "登录/注册请求过多，请稍后再试");
+    error.retryAfter = 1;
+    return Promise.reject(error);
+  }
+  return new Promise((resolve) => hashWaiters.push(resolve));
+}
+function releaseHashSlot() {
+  const next = hashWaiters.shift();
+  if (next) next();
+  else activeHashes = Math.max(0, activeHashes - 1);
+}
+async function hashPassword(pw, salt) {
+  await acquireHashSlot();
+  try {
+    const derived = await scryptAsync(String(pw), salt, 64);
+    return Buffer.from(derived).toString("hex");
+  } finally {
+    releaseHashSlot();
+  }
 }
 function safeEqualHex(a, b) {
   const x = Buffer.from(String(a), "hex");
@@ -30,7 +62,7 @@ export class UserStore {
   }
 
   // ---- 账号 ----
-  register(username, pw) {
+  async register(username, pw) {
     const name = String(username || "").trim();
     const pass = String(pw || "");
     if (!USER_RE.test(name)) throw fail("BAD_INPUT", "用户名需为 3–20 位中文、字母、数字或下划线");
@@ -43,7 +75,7 @@ export class UserStore {
     try {
       info = this.db
         .prepare("INSERT INTO users (username, phash, salt, created_at) VALUES (?, ?, ?, ?)")
-        .run(name, hashPassword(pass, salt), salt, now);
+        .run(name, await hashPassword(pass, salt), salt, now);
     } catch (error) {
       // 并发注册同名用户时，唯一约束会把竞态暴露到这里，统一转成 409。
       if (/unique constraint failed:\s*users\.username/i.test(String((error && error.message) || error)))
@@ -54,15 +86,15 @@ export class UserStore {
     return { token: this.issueToken(user.id), user };
   }
 
-  login(username, pw) {
+  async login(username, pw) {
     const name = String(username || "").trim();
     const row = this.db.prepare("SELECT id, username, phash, salt FROM users WHERE username = ?").get(name);
     if (!row) {
       // 用户不存在时也做一次等价开销的哈希，避免通过响应时间枚举用户名。
-      hashPassword(String(pw || ""), "0".repeat(32));
+      await hashPassword(String(pw || ""), "0".repeat(32));
       throw fail("UNAUTHORIZED", "用户名或密码错误");
     }
-    if (!safeEqualHex(row.phash, hashPassword(String(pw || ""), row.salt)))
+    if (!safeEqualHex(row.phash, await hashPassword(String(pw || ""), row.salt)))
       throw fail("UNAUTHORIZED", "用户名或密码错误");
     const user = { id: Number(row.id), username: row.username };
     return { token: this.issueToken(user.id), user };
@@ -71,20 +103,21 @@ export class UserStore {
   issueToken(userId) {
     const token = randomBytes(32).toString("base64url");
     const now = Date.now();
-    this.db.prepare("INSERT INTO auth_tokens (token, user_id, created_at, expires_at) VALUES (?, ?, ?, ?)")
-      .run(token, userId, now, now + TOKEN_TTL);
+    this.db.prepare("INSERT INTO auth_tokens (token_hash, user_id, created_at, expires_at) VALUES (?, ?, ?, ?)")
+      .run(hashAuthToken(token), userId, now, now + TOKEN_TTL);
     return token;
   }
 
   auth(token) {
     const t = String(token || "").trim();
     if (!t) return null;
+    const tokenHash = hashAuthToken(t);
     const row = this.db
-      .prepare("SELECT u.id, u.username, t.expires_at FROM auth_tokens t JOIN users u ON u.id = t.user_id WHERE t.token = ?")
-      .get(t);
+      .prepare("SELECT u.id, u.username, t.expires_at FROM auth_tokens t JOIN users u ON u.id = t.user_id WHERE t.token_hash = ?")
+      .get(tokenHash);
     if (!row) return null;
     if (Number(row.expires_at) < Date.now()) {
-      this.db.prepare("DELETE FROM auth_tokens WHERE token = ?").run(t);
+      this.db.prepare("DELETE FROM auth_tokens WHERE token_hash = ?").run(tokenHash);
       return null;
     }
     return { id: Number(row.id), username: row.username, token: t };
@@ -92,17 +125,28 @@ export class UserStore {
 
   logout(token) {
     const t = String(token || "").trim();
-    if (t) this.db.prepare("DELETE FROM auth_tokens WHERE token = ?").run(t);
+    if (t) this.db.prepare("DELETE FROM auth_tokens WHERE token_hash = ?").run(hashAuthToken(t));
     return { ok: true };
+  }
+
+  // 健康探针用：确认用户库和令牌表都可读，不返回任何账号数据。
+  healthCheck() {
+    try {
+      this.db.prepare("SELECT 1 FROM users LIMIT 1").get();
+      this.db.prepare("SELECT 1 FROM auth_tokens LIMIT 1").get();
+      return { ok: true };
+    } catch {
+      return { ok: false };
+    }
   }
 
   // 自助删除账号（issue #35）：先校验当前密码，再删除 users 行。
   // auth_tokens/history/favorites/follows/prefs 都是 ON DELETE CASCADE，openDb 已开启 foreign_keys，
   // 一次删除会同时清掉该账号的全部服务端数据，其它账号不受影响。
-  deleteAccount(userId, pw) {
+  async deleteAccount(userId, pw) {
     const row = this.db.prepare("SELECT phash, salt FROM users WHERE id = ?").get(userId);
     if (!row) throw fail("UNAUTHORIZED", "请先登录");
-    if (!safeEqualHex(row.phash, hashPassword(String(pw || ""), row.salt)))
+    if (!safeEqualHex(row.phash, await hashPassword(String(pw || ""), row.salt)))
       throw fail("UNAUTHORIZED", "密码不正确");
     this.db.exec("BEGIN IMMEDIATE");
     try {

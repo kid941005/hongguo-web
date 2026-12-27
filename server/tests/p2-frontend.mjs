@@ -1000,6 +1000,9 @@ function makeSwRuntime({ controller = false } = {}) {
     else if (id === 'swUpdateNotice') e = makeEl('div', 'sw-update hidden');
     else if (id === 'rateMenu') e = makeEl('div', 'p-menu hidden');
     else if (id === 'qualityMenu') e = makeEl('div', 'qmenu hidden');
+    // 所有播放器菜单（sleepMenu 及后续新增的 *Menu）默认都是 hidden：与 index.html 的初始类一致。
+    // 之前漏了 sleepMenu，stub 返回无 hidden 的 div，appUpdateCanReload 误判「定时关闭菜单一直开着」。
+    else if (id === 'sleepMenu' || /Menu$/.test(id)) e = makeEl('div', 'p-menu hidden');
     else if (id === 'pEpisodePanel') e = makeEl('div', 'p-drawer');
     else if (id === 'swUpdateApply' || id === 'swUpdateLater') e = makeEl('button');
     else e = makeEl('div');

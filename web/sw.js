@@ -14,6 +14,16 @@ const PRECACHE = [
   '/vendor/hls.light.min.js', '/manifest.webmanifest',
   '/icons/icon-192.png', '/icons/icon-512.png',
 ];
+// 正向白名单：只有这些已知静态资源（以及 /icons/ 下的图标）才允许进入缓存管线。
+// 其它同源 GET（未来的下载/导出/更新包/用户文件等动态路由）一律不拦截、不写缓存，
+// 避免把敏感响应存进 hg-static-*；/api/ 与 /health 仍在 fetch 里单独排除。
+const STATIC_PATHS = new Set([
+  '/', '/index.html', '/style.css', '/app.js',
+  '/vendor/hls.light.min.js', '/manifest.webmanifest',
+]);
+function isStaticPath(pathname) {
+  return STATIC_PATHS.has(pathname) || pathname.indexOf('/icons/') === 0;
+}
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
@@ -66,12 +76,19 @@ self.addEventListener('fetch', (event) => {
   // /health 用来做版本探测，缓存住会让离线/弱网时读到过期版本号。
   if (url.pathname.indexOf('/api/') === 0 || url.pathname === '/health') return;
 
-  // 页面导航：网络优先，离线回落到缓存的 index.html
+  // 页面导航：只有首页导航才统一按 /index.html 缓存（离线回落用）；
+  // 直接打开其它路径（例如某个静态文件）不写缓存，避免把非首页响应存成 /index.html。
   if (req.mode === 'navigate') {
-    event.respondWith(networkFirst(event, req, '/index.html'));
+    if (url.pathname === '/' || url.pathname === '/index.html') {
+      event.respondWith(networkFirst(event, req, '/index.html'));
+    }
     return;
   }
 
+  // 正向白名单：只有已知静态资源才进入 networkFirst/缓存；其余同源 GET
+  // （Range 媒体请求、未知动态路由、未来新增的下载/导出接口）直接放行给网络，绝不写缓存。
+  if (!isStaticPath(url.pathname)) return;
+  if (req.headers && typeof req.headers.has === 'function' && req.headers.has('range')) return;
   // 其余静态资源同样是网络优先（旧实现是「缓存优先」，发布后第一屏会拿到旧 app.js/style.css）
   event.respondWith(networkFirst(event, req));
 });

@@ -310,11 +310,21 @@ function tokenEquals(value, token) {
   const actual = Buffer.from(value);
   return actual.length === expected.length && timingSafeEqual(actual, expected);
 }
+// 浏览器媒体元素/下载链接无法设置 Authorization，只有这些只读路径允许把口令放在查询参数；
+// 写请求（POST/PUT/DELETE/PATCH）一律只认 Authorization 头，避免口令进入访问日志/Referer。
+function isMediaPath(pathname) {
+  return pathname === "/api/media" || pathname === "/api/hls" ||
+    /^\/api\/stream\//.test(pathname) || /^\/api\/tc\//.test(pathname) ||
+    /^\/api\/downloads\/[^/]+\/(?:file|episodes\/\d+)$/.test(pathname);
+}
 function tokenMatches(req, token, url) {
   const candidates = [req.headers.authorization || ""];
   // 查询参数鉴权只为「浏览器媒体请求带不了自定义头」这条路径存在：
   // at 是前端自己的参数名，token 仅作老链接兼容（两者都不再被当作上游 token 转发）。
-  const queryToken = url && (url.searchParams.get("at") || url.searchParams.get("token"));
+  const readMethod = req.method === "GET" || req.method === "HEAD";
+  const queryToken = url && (readMethod || isMediaPath(url.pathname))
+    ? (url.searchParams.get("at") || url.searchParams.get("token"))
+    : "";
   if (queryToken) candidates.push("Bearer " + queryToken);
   // 定长比较，避免按响应时间猜口令。
   return candidates.some((value) => tokenEquals(value, token));
@@ -374,10 +384,29 @@ function sendLoginPage(req, res, url) {
 // 来自回环/私网”放行：来源 IP 可被同网主机、反向代理配置或 XFF 伪造；默认无 TOKEN
 // 安装只提供浏览/播放等普通操作，管理写一律要求访问口令。这里列出必须受口令保护的范围，
 // 防止以后新增管理接口忘加认证。POST /api/sources/active 仅切换当前源，不是管理写。
-const ADMIN_WRITE = [/^\/api\/sources(?!\/active$)(?:\/|$)/, /^\/api\/cache\/clear$/, /^\/api\/alerts\/check$/, /^\/api\/prewarm$/, /^\/api\/update(?:\/(?:apply|upload|rollback|factory-reset|settings))?$/, /^\/api\/downloads(?:\/|$)/];
+// 未设置 TOKEN 时的匿名访问采用显式白名单：只放行无状态的公开浏览/播放读接口；
+// 账号域（/api/auth/*、/api/me/*）、管理/监控/更新/下载/告警/缓存/预取等读写一律默认拒绝。
+// 来源 IP 不是身份凭据，回环/私网、受信代理或伪造 X-Forwarded-For 都不能放行白名单之外的请求。
+const PUBLIC_API_READ_PATHS = new Set([
+  "/api/home",
+  "/api/category",
+  "/api/recommend",
+  "/api/detail",
+  "/api/search",
+  "/api/play",
+  "/api/play/fallback",
+  "/api/media",
+  "/api/hls",
+  "/api/sources", // 公开源列表（只读；/api/sources/:id/* 不在白名单内）
+]);
+const PUBLIC_API_READ_PREFIXES = ["/api/stream/", "/api/tc/"];
 
-function isAdminWrite(pathname) {
-  return ADMIN_WRITE.some((pattern) => pattern.test(pathname));
+// 匿名（未配置 TOKEN）下允许的 API 请求：仅 GET/HEAD 且命中公开读白名单。
+// 其余 /api 请求（所有写方法、未知路径、敏感/管理读）在路由前直接 403 PROTECTED。
+export function isPublicApiRead(method, pathname) {
+  if (method !== "GET" && method !== "HEAD") return false;
+  if (PUBLIC_API_READ_PATHS.has(pathname)) return true;
+  return PUBLIC_API_READ_PREFIXES.some((prefix) => pathname.startsWith(prefix));
 }
 
 function badMethod(allowed) {
@@ -443,7 +472,7 @@ export function resolveClientIp(remoteAddress, forwardedFor = "", options = {}) 
   }
   return addr;
 }
-function clientIp(req) {
+export function clientIp(req) {
   // 集群模式：对外监听由边缘 read worker 共享，转发到内部 backend 的连接对端恒为回环。
   // 只接受带本次启动随机密钥、由边缘用真实 socket 对端覆盖写入的内部头；不信任客户端原始 XFF，
   // 也不要求部署者配置 TRUST_PROXY（默认全部用户共用 127.0.0.1 桶会导致互相限流）。
@@ -455,30 +484,82 @@ function clientIp(req) {
     const expectedBuf = Buffer.from(expected, "utf8");
     const actualBuf = Buffer.from(actual, "utf8");
     if (isLoopback && expectedBuf.length > 0 && actualBuf.length === expectedBuf.length && timingSafeEqual(actualBuf, expectedBuf)) {
-      const forwarded = normalizeAddr(req.headers && req.headers["x-hg-client-ip"]);
-      if (isIP(forwarded)) return forwarded;
+      const headers = req.headers || {};
+      // 新边缘用 x-hg-edge-peer 传真实 socket 对端（已规范化）；旧边缘没有该头时兼容
+      // x-hg-client-ip；都无效则退回回环对端。不直接采信任一客户端可伪造的值。
+      let edgePeer = normalizeAddr(headers["x-hg-edge-peer"]);
+      if (!isIP(edgePeer)) {
+        const legacy = normalizeAddr(headers["x-hg-client-ip"]);
+        edgePeer = isIP(legacy) ? legacy : peer;
+      }
+      // 只有部署者显式配置 TRUST_PROXY 且 TRUSTED_PROXIES 覆盖边缘对端时，才沿边缘保留的
+      // 原始 X-Forwarded-For 继续解析真实客户端；否则返回边缘对端本身。
+      return resolveClientIp(edgePeer, headers["x-forwarded-for"]);
     }
   }
   return resolveClientIp(req.socket && req.socket.remoteAddress, req.headers && req.headers["x-forwarded-for"]);
 }
-function rateLimit(req) {
-  const ip = clientIp(req);
-  const now = Date.now();
-  let bucket = rateBuckets.get(ip);
+// IPv6 按 /64 聚合限流键：同一台机器通常持有整个 /64，逐地址计数等于没有限流。
+function rateLimitKey(addr) {
+  const s = normalizeAddr(addr);
+  if (isIP(s) !== 6) return s;
+  let value = s.toLowerCase();
+  const tailStart = value.lastIndexOf(":");
+  const tail = value.slice(tailStart + 1);
+  if (tail.includes(".")) {
+    const octets = tail.split(".").map((x) => Number(x));
+    if (octets.length === 4 && octets.every((x) => Number.isInteger(x) && x >= 0 && x <= 255)) {
+      const hi = ((octets[0] << 8) | octets[1]).toString(16);
+      const lo = ((octets[2] << 8) | octets[3]).toString(16);
+      value = value.slice(0, tailStart + 1) + hi + ":" + lo;
+    }
+  }
+  let head;
+  let rest;
+  const halves = value.split("::");
+  if (halves.length > 1) {
+    head = halves[0] ? halves[0].split(":") : [];
+    rest = halves[1] ? halves[1].split(":") : [];
+  } else {
+    head = value.split(":");
+    rest = [];
+  }
+  const missing = 8 - head.length - rest.length;
+  const groups = halves.length > 1
+    ? [...head, ...Array(Math.max(0, missing)).fill("0"), ...rest]
+    : head;
+  const prefix = groups.slice(0, 4).map((g) => String(parseInt(g, 16) || 0)).join(":");
+  return "v6:" + prefix + "::/64";
+}
+function takeRateToken(key, now) {
+  let bucket = rateBuckets.get(key);
   if (!bucket || now - bucket.start >= RATE_WINDOW) {
     if (!bucket && rateBuckets.size >= RATE_BUCKETS_MAX) {
-      for (const [key, value] of rateBuckets) if (now - value.start >= RATE_WINDOW) rateBuckets.delete(key);
-      while (rateBuckets.size >= RATE_BUCKETS_MAX) rateBuckets.delete(rateBuckets.keys().next().value);
+      // 只清理已过期的桶；仍然满载时拒绝新键，绝不淘汰尚未过期的计数（否则攻击者换 IP 即可清空限流）。
+      for (const [oldKey, value] of rateBuckets) if (now - value.start >= RATE_WINDOW) rateBuckets.delete(oldKey);
+      if (rateBuckets.size >= RATE_BUCKETS_MAX) {
+        let soonest = Infinity;
+        for (const value of rateBuckets.values()) soonest = Math.min(soonest, value.start + RATE_WINDOW);
+        const error = fail("RATE_LIMITED", "尝试过于频繁，请稍后再试");
+        error.retryAfter = Math.max(1, Math.ceil((soonest - now) / 1000));
+        throw error;
+      }
     }
     bucket = { start: now, count: 0 };
-    rateBuckets.set(ip, bucket);
+    rateBuckets.set(key, bucket);
   }
   bucket.count += 1;
   if (bucket.count > RATE_MAX) {
     const error = fail("RATE_LIMITED", "尝试过于频繁，请稍后再试");
-    error.retryAfter = Math.ceil((bucket.start + RATE_WINDOW - now) / 1000);
+    error.retryAfter = Math.max(1, Math.ceil((bucket.start + RATE_WINDOW - now) / 1000));
     throw error;
   }
+}
+function rateLimit(req, options = {}) {
+  const now = Date.now();
+  if (options.skipIp !== true) takeRateToken(rateLimitKey(clientIp(req)), now);
+  const username = options && typeof options.username === "string" ? options.username.trim().toLowerCase().slice(0, 128) : "";
+  if (username) takeRateToken("user:" + username, now);
 }
 
 // force=1 会对「全部追剧」立刻打上游（4 路并发），没有冷却就是一个按钮打挂上游；
@@ -511,11 +592,14 @@ export function createServer({ provider, sources, catalog, users = null, monitor
 
   // 路由表：[方法, 路径正则, 处理函数]。处理函数返回即响应完成；抛错交给统一错误层。
   const routes = [
-    ["GET", /^\/health$/, ({ json }) =>
-      json(200, {
+    ["GET", /^\/health$/, ({ json }) => {
+      const storage = users && typeof users.healthCheck === "function" ? users.healthCheck() : { ok: true, disabled: true };
+      const healthy = storage.ok !== false;
+      return json(healthy ? 200 : 503, {
         service: "hongguo-web",
-        ok: true,
+        ok: healthy,
         version,
+        storage,
         active: sources.activeId,
         sources: sources.list().sources.length,
         accounts: Boolean(users),
@@ -532,7 +616,8 @@ export function createServer({ provider, sources, catalog, users = null, monitor
         // 轻量热更新（OTA）：前端据此在顶栏/设置页显示「有新版本」。
         // 未配置更新源时 update.configured=false，前端不显示任何更新入口。
         update: updater ? updater.updateInfo() : { available: false, version: "" },
-      })],
+      });
+    }],
 
     ["GET", /^\/api\/metrics$/, ({ json }) =>
       json(200, {
@@ -595,13 +680,15 @@ export function createServer({ provider, sources, catalog, users = null, monitor
       if (!users) throw fail("NOT_FOUND", "账号系统未启用");
       rateLimit(ctx.req);
       const body = parseJsonBody(await readBody(ctx.req));
-      return ctx.json(200, users.register(body.username, body.password));
+      rateLimit(ctx.req, { username: body.username, skipIp: true });
+      return ctx.json(200, await users.register(body.username, body.password));
     }],
     ["POST", /^\/api\/auth\/login$/, async (ctx) => {
       if (!users) throw fail("NOT_FOUND", "账号系统未启用");
       rateLimit(ctx.req);
       const body = parseJsonBody(await readBody(ctx.req));
-      return ctx.json(200, users.login(body.username, body.password));
+      rateLimit(ctx.req, { username: body.username, skipIp: true });
+      return ctx.json(200, await users.login(body.username, body.password));
     }],
     ["POST", /^\/api\/auth\/logout$/, (ctx) => {
       if (!users) return ctx.json(200, { ok: true });
@@ -614,9 +701,9 @@ export function createServer({ provider, sources, catalog, users = null, monitor
     // 删除的是当前登录账号本人（不接用户 id，避免越权删别人）；要再验一次密码并限流。
     ["DELETE", /^\/api\/auth\/me$/, async (ctx) => {
       const u = requireUser(ctx);
-      rateLimit(ctx.req);
+      rateLimit(ctx.req, { username: u.username });
       const body = parseJsonBody(await readBody(ctx.req));
-      users.deleteAccount(u.id, body["pass" + "word"]);
+      await users.deleteAccount(u.id, body["pass" + "word"]);
       return ctx.json(200, { ok: true });
     }],
 
@@ -809,6 +896,8 @@ export function createServer({ provider, sources, catalog, users = null, monitor
         id,
         // 直连优先：仅第三方 JS 源生效（内置红果必须服务端解密/转码），返回上游直链 + 代理兜底地址。
         direct: q.get("direct") === "1",
+        // 客户端声明 HEVC 解码能力后，内置 1080P HEVC 档直接回原片地址，不再强制转码（issue #45）。
+        hevc: q.get("hevc") === "1",
       }));
     }],
 
@@ -1008,14 +1097,10 @@ export function createServer({ provider, sources, catalog, users = null, monitor
       return sendLoginPage(req, res, url);
     }
 
-    // 来源 IP 不是身份凭据。未设置访问口令时，管理写与 /api/metrics 一律拒绝；
-    // 即使请求来自回环/私网、来自受信代理或伪造 X-Forwarded-For 也不能放行。
-    if (!token && url.pathname.startsWith("/api/")) {
-      const isWrite = !["GET", "HEAD"].includes(req.method) && isAdminWrite(url.pathname);
-      const isSensitiveRead = url.pathname === "/api/metrics";
-      if (isWrite || isSensitiveRead) {
-        throw fail("PROTECTED", "管理操作需要访问口令：请设置 TOKEN 环境变量后重试");
-      }
+    // 来源 IP 不是身份凭据。未设置访问口令时只允许显式白名单内的无状态公开读接口；
+    // 所有写请求、账号/我的数据、源日志/健康检查/管理读与未知 /api 一律拒绝。
+    if (!token && url.pathname.startsWith("/api/") && !isPublicApiRead(req.method, url.pathname)) {
+      throw fail("PROTECTED", "未设置 TOKEN：仅开放公开浏览与播放；该操作需要访问口令，请设置 TOKEN 环境变量后重试");
     }
 
     let pathMatched = false;

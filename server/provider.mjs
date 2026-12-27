@@ -180,6 +180,30 @@ function __hgDestroyBody(body) {
     try { if (body && typeof body.destroy === 'function' && !body.destroyed) body.destroy(); } catch (error) { /* 已中止 */ }
 }
 
+function __hgAbortError() {
+    var error = new Error('媒体请求已取消');
+    error.name = 'AbortError';
+    error.code = 'ABORTED';
+    return error;
+}
+
+function __hgRangeTimeoutError(message) {
+    var error = new Error(message || '媒体 Range 读取超时');
+    error.name = 'TimeoutError';
+    error.code = 'TIMEOUT';
+    return error;
+}
+
+function __hgIsAbortError(error) {
+    if (!error) return false;
+    return error.name === 'AbortError' || error.name === 'CanceledError' || error.code === 'ERR_CANCELED' || error.code === 'ABORT_ERR' || error.code === 'ABORTED';
+}
+
+function __hgPositiveMs(value, fallback) {
+    var number = Number(value);
+    return Number.isFinite(number) && number > 0 ? number : fallback;
+}
+
 function __hgHeader(headers, name) {
     if (!headers || typeof headers !== 'object') return undefined;
     var wanted = String(name).toLowerCase();
@@ -207,24 +231,45 @@ function __hgHeaderInt(raw) {
 
 // 只读取响应体的前 wanted 字节；够数立刻摘除监听并 destroy，剩余响应不再进入内存。
 // strict=true（206）时响应体必须恰好 wanted 字节；false（200 回退）时允许更长但只读 wanted。
-function __hgReadPrefix(body, wanted, strict) {
+// options.signal 取消时 destroy 响应体并抛 AbortError；空闲超时/整体超时会 destroy 响应体并抛 TimeoutError。
+function __hgReadPrefix(body, wanted, strict, options) {
+    options = options || {};
+    var signal = options.signal || null;
     return new Promise(function (resolve, reject) {
         var binary = null;
         if (Buffer.isBuffer(body)) binary = body;
         else if (body instanceof ArrayBuffer) binary = Buffer.from(new Uint8Array(body));
         else if (ArrayBuffer.isView(body)) binary = Buffer.from(body.buffer, body.byteOffset, body.byteLength);
         if (binary) {
+            if (signal && signal.aborted) { reject(__hgAbortError()); return; }
             if (strict && binary.length !== wanted) { reject(new Error('媒体 Range 长度异常')); return; }
             if (binary.length < wanted) { reject(new Error('媒体 Range 响应不完整')); return; }
             resolve(Buffer.from(binary.subarray(0, wanted)));
             return;
         }
         if (!body || typeof body.on !== 'function') { reject(new Error('媒体 Range 响应体异常')); return; }
+        if (signal && signal.aborted) { __hgDestroyBody(body); reject(__hgAbortError()); return; }
         var chunks = []; var got = 0; var done = false;
         var noop = function () {};
+        var idleMs = __hgPositiveMs(options.idleTimeoutMs, 20000);
+        var totalMs = __hgPositiveMs(options.timeoutMs, 300000);
+        var idleTimer = null; var totalTimer = null;
+        var clearTimers = function () {
+            if (idleTimer) { clearTimeout(idleTimer); idleTimer = null; }
+            if (totalTimer) { clearTimeout(totalTimer); totalTimer = null; }
+        };
+        var onAbort = function () { finish(__hgAbortError()); };
+        var armIdle = function () {
+            if (done) return;
+            if (idleTimer) clearTimeout(idleTimer);
+            idleTimer = setTimeout(function () { finish(__hgRangeTimeoutError('媒体 Range 响应体读取超时')); }, idleMs);
+            if (idleTimer.unref) idleTimer.unref();
+        };
         var finish = function (error, data) {
             if (done) return;
             done = true;
+            clearTimers();
+            if (signal) { try { signal.removeEventListener('abort', onAbort); } catch (e) { /* 已移除 */ } }
             body.removeListener('data', onData);
             body.removeListener('end', onEnd);
             body.removeListener('close', onClose);
@@ -243,6 +288,7 @@ function __hgReadPrefix(body, wanted, strict) {
                 else buf = Buffer.from(String(chunk));
             } catch (error) { finish(new Error('媒体 Range 响应体异常')); return; }
             if (!buf.length) return;
+            armIdle();
             var room = wanted - got;
             if (buf.length > room) {
                 if (strict) { finish(new Error('媒体 Range 长度异常')); return; }
@@ -266,16 +312,26 @@ function __hgReadPrefix(body, wanted, strict) {
             if (got === wanted) finish(null, Buffer.concat(chunks, wanted));
             else finish(new Error('媒体 Range 响应不完整'));
         };
-        var onError = function () { finish(new Error('媒体 Range 响应读取失败')); };
+        var onError = function (error) {
+            if ((signal && signal.aborted) || __hgIsAbortError(error)) { finish(__hgAbortError()); return; }
+            finish(new Error('媒体 Range 响应读取失败'));
+        };
         if (body.errored) { finish(new Error('媒体 Range 响应读取失败')); return; }
         body.on('data', onData);
         body.on('end', onEnd);
         body.on('close', onClose);
         body.on('error', onError);
+        if (signal) signal.addEventListener('abort', onAbort, { once: true });
+        armIdle();
+        totalTimer = setTimeout(function () { finish(__hgRangeTimeoutError('媒体 Range 响应体读取超时')); }, totalMs);
+        if (totalTimer.unref) totalTimer.unref();
     });
 }
 
-remoteRange = async function remoteRange(stream, start, end) {
+remoteRange = async function remoteRange(stream, start, end, options) {
+    options = options || {};
+    var signal = options.signal || null;
+    if (signal && signal.aborted) throw __hgAbortError();
     if (!stream || typeof stream !== 'object' || typeof stream.url !== 'string' || !stream.url) throw new Error('媒体 Range 请求参数无效');
     if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || end < start) throw new Error('媒体 Range 参数非法');
     var expected = end - start + 1;
@@ -284,13 +340,16 @@ remoteRange = async function remoteRange(stream, start, end) {
     try {
         resp = await axios(stream.url, {
             headers: { 'User-Agent': stream.ua || VIDEO_UA, Referer: stream.referer || 'https://novel.snssdk.com/', Range: 'bytes=' + start + '-' + end },
-            timeout: 30000, responseType: 'stream', maxContentLength: -1, maxBodyLength: -1,
+            timeout: __hgPositiveMs(options.requestTimeoutMs, 30000), signal: signal || undefined,
+            responseType: 'stream', maxContentLength: -1, maxBodyLength: -1,
             validateStatus: function () { return true; },
         });
     } catch (error) {
+        if ((signal && signal.aborted) || __hgIsAbortError(error)) throw __hgAbortError();
         throw new Error('媒体 Range 请求失败');
     }
     if (!resp || typeof resp !== 'object') throw new Error('媒体 Range 响应异常');
+    if (signal && signal.aborted) { __hgDestroyBody(resp.data); throw __hgAbortError(); }
     var status = Number(resp.status);
     var headers = resp.headers;
     if (status === 206) {
@@ -309,8 +368,8 @@ remoteRange = async function remoteRange(stream, start, end) {
             throw new Error('媒体 Range 响应长度与 Content-Range 不一致');
         }
         var data206;
-        try { data206 = await __hgReadPrefix(resp.data, expected, true); }
-        catch (error) { throw new Error(error && error.message || '媒体 Range 响应读取失败'); }
+        try { data206 = await __hgReadPrefix(resp.data, expected, true, options); }
+        catch (error) { if (error && (error.name === 'AbortError' || error.name === 'TimeoutError')) throw error; throw new Error(error && error.message || '媒体 Range 响应读取失败'); }
         return { data: data206, total: total };
     }
     if (status === 200) {
@@ -330,8 +389,8 @@ remoteRange = async function remoteRange(stream, start, end) {
             throw new Error('媒体 Range 响应范围不足');
         }
         var prefix;
-        try { prefix = await __hgReadPrefix(resp.data, need, false); }
-        catch (error) { throw new Error(error && error.message || '媒体 Range 响应读取失败'); }
+        try { prefix = await __hgReadPrefix(resp.data, need, false, options); }
+        catch (error) { if (error && (error.name === 'AbortError' || error.name === 'TimeoutError')) throw error; throw new Error(error && error.message || '媒体 Range 响应读取失败'); }
         return { data: prefix.subarray(start, end + 1), total: Number.isSafeInteger(length) ? length : 0 };
     }
     __hgDestroyBody(resp.data);
@@ -385,6 +444,9 @@ export function loadVendor() {
     Buffer,
     URL,
     URLSearchParams,
+    // remoteRange 的响应体空闲/整体超时依赖计时器；vm 上下文不会自动注入 Node 全局，需显式传入。
+    setTimeout,
+    clearTimeout,
     log: () => {},
     sm3Fallback,
     setResult: (value) => value,
@@ -1019,9 +1081,9 @@ export const provider = {
             channel: "official",
             quality: picked.tier.key,
             codec: picked.tier.codec,
-            chunk: async (start, end) =>
+            chunk: async (start, end, options) =>
               api.decryptPartial(
-                (await api.remoteRange(picked.stream, start, end)).data,
+                (await api.remoteRange(picked.stream, start, end, options)).data,
                 start,
                 picked.stream.key,
                 prepared
@@ -1089,9 +1151,9 @@ export const provider = {
         channel: stream.channel || "app",
         quality: "compat",
         codec: "h264",
-        chunk: async (start, end) =>
+        chunk: async (start, end, options) =>
           api.decryptPartial(
-            (await api.remoteRange(stream, start, end)).data,
+            (await api.remoteRange(stream, start, end, options)).data,
             start,
             stream.key,
             prepared

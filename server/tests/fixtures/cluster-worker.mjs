@@ -30,7 +30,23 @@ function authorized(req, url) {
 function proxy(req, res, pathname) {
   if (!backendPort) return json(res, 503, { error: "backend unavailable", code: "UPSTREAM_ERROR" });
   const headers = { ...req.headers };
-  for (const name of ["connection", "keep-alive", "proxy-connection", "transfer-encoding", "upgrade"]) delete headers[name];
+  const connectionTokens = String(headers.connection || "").split(",").map((v) => v.trim().toLowerCase()).filter(Boolean);
+  for (const name of ["connection", "keep-alive", "proxy-connection", "proxy-authenticate", "proxy-authorization", "te", "trailer", "transfer-encoding", "upgrade"]) delete headers[name];
+  for (const name of connectionTokens) delete headers[name];
+  // 与真实 read-worker 相同的新边缘协议：剥离客户端伪造的内部头，按真实 socket 对端重写并追加 XFF。
+  for (const name of ["x-hg-client-ip", "x-hg-edge-token", "x-hg-edge-peer"]) delete headers[name];
+  let peer = String((req.socket && req.socket.remoteAddress) || "").trim();
+  if (peer.startsWith("[") && peer.includes("]")) peer = peer.slice(1, peer.indexOf("]"));
+  if (/^::ffff:/i.test(peer)) peer = peer.slice(7);
+  if (peer) {
+    const originalXff = String(headers["x-forwarded-for"] || "").trim();
+    headers["x-forwarded-for"] = originalXff ? originalXff + ", " + peer : peer;
+    headers["x-hg-edge-peer"] = peer;
+    if (process.env.HG_EDGE_TOKEN) {
+      headers["x-hg-edge-token"] = process.env.HG_EDGE_TOKEN;
+      headers["x-hg-client-ip"] = peer;
+    }
+  }
   const method = String(req.method || "GET").toUpperCase();
   const upstream = http.request({ host: "127.0.0.1", port: backendPort, path: req.url, method: req.method, headers }, (ures) => {
     const status = ures.statusCode || 502;
@@ -50,7 +66,22 @@ function proxy(req, res, pathname) {
   res.on("close", () => { if (!res.writableEnded) upstream.destroy(); });
   req.pipe(upstream);
 }
+let inflight = 0;
+const inflightResponses = new Set();
+let closing = false;
 const server = http.createServer((req, res) => {
+  inflight += 1;
+  inflightResponses.add(res);
+  let done = false;
+  const onDone = () => {
+    if (done) return;
+    done = true;
+    inflight -= 1;
+    inflightResponses.delete(res);
+    if (closing) try { server.closeIdleConnections && server.closeIdleConnections(); } catch {}
+  };
+  res.once("finish", onDone);
+  res.once("close", onDone);
   const url = new URL(req.url || "/", "http://localhost");
   const method = String(req.method || "GET").toUpperCase();
   const pathname = url.pathname;
@@ -95,9 +126,31 @@ process.on("message", (message) => {
   if (message.type === "reload-sources") { state.reloaded += 1; state.reloadAt = Date.now(); }
   if (message.type === "shutdown") shutdown();
 });
+let shutdownPromise = null;
 function shutdown() {
-  try { server.close(); server.closeAllConnections && server.closeAllConnections(); } catch {}
-  setTimeout(() => process.exit(0), 20);
+  if (shutdownPromise) return shutdownPromise;
+  closing = true;
+  const timeoutMs = Number(process.env.HG_READ_SHUTDOWN_TIMEOUT_MS || process.env.HG_SHUTDOWN_TIMEOUT_MS) > 0 ? Number(process.env.HG_READ_SHUTDOWN_TIMEOUT_MS || process.env.HG_SHUTDOWN_TIMEOUT_MS) : 2000;
+  shutdownPromise = new Promise((resolve) => {
+    let finished = false;
+    let serverClosed = false;
+    const finish = () => {
+      if (finished) return;
+      finished = true;
+      clearTimeout(timer);
+      try { for (const res of inflightResponses) res.destroy(); } catch {}
+      try { server.closeAllConnections && server.closeAllConnections(); } catch {}
+      resolve();
+      process.exit(0);
+    };
+    const maybe = () => { if (inflight === 0 && serverClosed) finish(); };
+    const timer = setTimeout(finish, timeoutMs);
+    if (timer.unref) timer.unref();
+    try { server.close(() => { serverClosed = true; maybe(); }); } catch { serverClosed = true; }
+    try { server.closeIdleConnections && server.closeIdleConnections(); } catch {}
+    maybe();
+  });
+  return shutdownPromise;
 }
 process.on("SIGTERM", shutdown);
 process.on("SIGINT", shutdown);

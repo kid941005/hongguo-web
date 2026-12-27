@@ -1,0 +1,25 @@
+# 红果短剧网页版 —— 可选硬件编码 override（Intel QSV / AMD VAAPI）
+#
+# 基础 compose.yaml / compose.host.yaml 默认 x264 软编，不映射任何设备；只有显式叠加本文件才会把
+# 宿主机的 /dev/dri 透传进容器并启用 QSV。没有核显的主机不要使用本文件。
+#
+# 用法（按基础文件二选一）：
+#   bridge 网络： docker compose -f compose.yaml -f compose.gpu.yaml up -d
+#   host 网络：   docker compose -f compose.host.yaml -f compose.gpu.yaml up -d
+#
+# 使用前请直接修改本文件（配置全部直接写在本文件，不使用环境文件，也没有变量插值）：
+#   - group_add 的两个数字是宿主机设备组的 GID，必须按你的宿主机修改：
+#       video  组：getent group video | cut -d: -f3        （Debian/Ubuntu/Synology 常见 44）
+#       render 组：stat -c '%g' /dev/dri/renderD128          （常见 107）
+#   - 非 Intel 核显（AMD/部分老 Intel）可把 TRANSCODE_ENCODER 改成 "vaapi"，不确定用 "auto"（qsv→vaapi→x264）。
+#   - 应用启动后若硬编探测不可用会自动回退 x264；但若宿主机根本没有 /dev/dri，容器会在此处因设备映射失败而无法创建，
+#     此时请不要叠加本文件，直接使用基础 compose。
+services:
+  hongguo-web:
+    devices:
+      - /dev/dri:/dev/dri
+    group_add:
+      - "44"    # video 组 GID：按宿主机 getent group video 的结果修改
+      - "107"   # render 组 GID：按宿主机 stat -c '%g' /dev/dri/renderD128 的结果修改
+    environment:
+      TRANSCODE_ENCODER: "qsv"

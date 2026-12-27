@@ -1,5 +1,5 @@
 import { fail } from "./errors.mjs";
-import { transcodeAvailable, hevcTranscodeEnabled } from "./transcode.mjs";
+import { ensureTranscodeAvailable, hevcTranscodeEnabled } from "./transcode.mjs";
 import { withTimeout, titleKey, titleScore } from "./util.mjs";
 import { arrangeRecommend, normalizeAudience } from "./recommend-audience.mjs";
 import { createHash } from "node:crypto";
@@ -303,7 +303,7 @@ function createBuiltinSearch(provider) {
   return builtinSearch;
 }
 
-export function createCatalog({ provider, sources, cacheDir = "", cacheOptions = {}, version = "" }) {
+export function createCatalog({ provider, sources, cacheDir = "", cacheOptions = {}, version = "", transcodeProbe = ensureTranscodeAvailable }) {
   const builtinSearch = createBuiltinSearch(provider);
   // 持久缓存只保存公开目录数据（home/category），不保存搜索词、用户态或任何播放地址。
   // 未传 cacheDir 的离线测试/嵌入用法保持纯内存；生产入口 index.mjs 显式传入 DATA_DIR 下的目录。
@@ -839,7 +839,7 @@ export function createCatalog({ provider, sources, cacheDir = "", cacheOptions =
     };
   }
 
-  async function play(sourceId, { flag, id, direct = false }) {
+  async function play(sourceId, { flag, id, direct = false, hevc = false }) {
     const entry = entryOf(sourceId);
     if (!id) throw fail("BAD_INPUT", "缺少剧集 id");
     if (entry.type === "builtin") {
@@ -869,7 +869,8 @@ export function createCatalog({ provider, sources, cacheDir = "", cacheOptions =
       const all = info && Array.isArray(info.tiers) && info.tiers.length ? info.tiers : null;
       // 1080P 是 HEVC（设备/浏览器支持时可硬解）；360P–720P 是 H.266/VVC，浏览器一定解不了。
       // 只有服务端装了 7.1+ 的 ffmpeg 时，VVC 档才以「服务端转码成 H.264 HLS 分片」的形式提供（可播放、可拖动）。
-      const canTranscode = transcodeAvailable();
+      // 异步单飞探测（不阻塞事件循环）；/api/play 本身 async，可等待真实结果。
+      const canTranscode = await transcodeProbe();
       // 1080P 档是 HEVC：浏览器多半解不了，但 ffmpeg 能转成 H.264 1080P（HONGGUO_HEVC_TRANSCODE=0 可关）。
       const canHevcTranscode = canTranscode && hevcTranscodeEnabled();
       const vvcCount = all ? all.filter((tier) => tier.codec === "vvc").length : 0;
@@ -881,9 +882,10 @@ export function createCatalog({ provider, sources, cacheDir = "", cacheOptions =
       // VVC 档位走服务端 HLS 转码（/api/tc 清单）：清单能在播放中持续追加分片，
       // 播放器因此拿得到真实总时长、进度条可拖动（旧的管道 fMP4 两样都做不到）。
       const hlsUrl = (key) => "/api/tc/" + id + "/" + encodeURIComponent(key) + "/index.m3u8";
-      // 最高档需要服务端转码的情况：VVC（只能转码）或 HEVC（转成 H.264 才能到处播）。
+      // 最高档需要服务端转码的情况：VVC（只能转码）或 HEVC（客户端明确不支持 HEVC 时才转成 H.264）。
+      // 支持 HEVC 的 Safari/Edge/Chrome 直接播放 1080P 原片，避免无谓的二次编码损失画质（issue #45）。
       const needsTranscode = (tier) =>
-        Boolean(tier && ((tier.codec === "vvc" && canTranscode) || (tier.codec === "hevc" && canHevcTranscode)));
+        Boolean(tier && ((tier.codec === "vvc" && canTranscode) || (tier.codec === "hevc" && canHevcTranscode && !hevc)));
       const topTranscoded = needsTranscode(topTier);
       const options = [
         {
@@ -911,8 +913,10 @@ export function createCatalog({ provider, sources, cacheDir = "", cacheOptions =
         { key: "compat", label: "360P 兼容", height: 360, codec: "h264", transcode: false, hls: false, url: "/api/stream/" + id + "?q=compat" },
       ];
       const noteParts = [];
-      if (canHevcTranscode && hevcCount)
+      if (canHevcTranscode && hevcCount && !hevc)
         noteParts.push("1080P 原片是 HEVC 编码，已由服务端转码成 H.264 的 HLS 分片流（多数浏览器可直接播放）。");
+      else if (tiers && hevcCount && hevc)
+        noteParts.push("已识别本机支持 HEVC，1080P 为原片直连，不经二次转码。");
       else if (tiers && hevcCount)
         noteParts.push("1080P 为 HEVC 编码：设备支持 HEVC 时可硬解，不支持时会自动回落到本机可播的最高档。");
       if (canTranscode && vvcCount)

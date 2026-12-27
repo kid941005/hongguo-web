@@ -45,6 +45,9 @@ async function probe(requests) {
     provider: {},
     sources: { activeId: "p2-test", list: () => ({ sources: [] }) },
     catalog: {},
+    // F06：未设 TOKEN 时未知/管理 API 在读路由前即 403；本专项验证访问日志 key 归一化，
+    // 显式带口令让请求到达原路由层（保持 404/405/日志模板断言不变）。
+    token: "p2-log-probe-token",
     webDir: path.join(os.tmpdir(), "hg-p2-log-no-web-" + process.pid),
   });
   await new Promise((resolve, reject) => {
@@ -55,7 +58,7 @@ async function probe(requests) {
   console.log = (...args) => captured.push(args.map((value) => typeof value === "string" ? value : JSON.stringify(value)).join(" "));
   try {
     for (const item of requests) {
-      await request(port, item.method || "GET", item.path, item.headers || {});
+      await request(port, item.method || "GET", item.path, { authorization: "Bearer p2-log-probe-token", ...(item.headers || {}) });
     }
     await new Promise((resolve) => setTimeout(resolve, 30));
   } finally {

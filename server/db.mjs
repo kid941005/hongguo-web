@@ -1,6 +1,11 @@
 import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import crypto from "node:crypto";
+
+export function hashAuthToken(token) {
+  return crypto.createHash("sha256").update(String(token || "")).digest("hex");
+}
 
 // SQLite 持久化：账号、登录令牌、观看历史、收藏、追剧。
 // 数据文件放在 DATA_DIR（默认 /app/data，容器里挂在命名卷上），重建容器不丢。
@@ -71,8 +76,34 @@ CREATE TABLE IF NOT EXISTS prefs (
 );
 `;
 
+// v2: 登录令牌只保存 SHA-256 摘要，旧库中的明文令牌在迁移时逐一转换。
+function migrateTokenHashes(db) {
+  const columns = db.prepare("PRAGMA table_info(auth_tokens)").all();
+  const hasPlain = columns.some((c) => c.name === "token");
+  const hasHash = columns.some((c) => c.name === "token_hash");
+  if (!hasPlain && hasHash) return;
+  if (!hasPlain) throw new Error("auth_tokens schema is missing token column");
+  db.exec(`
+    CREATE TABLE auth_tokens_v2 (
+      token_hash  TEXT PRIMARY KEY,
+      user_id     INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      created_at  INTEGER NOT NULL,
+      expires_at  INTEGER NOT NULL
+    );
+  `);
+  const rows = db.prepare("SELECT token, user_id, created_at, expires_at FROM auth_tokens").all();
+  const insert = db.prepare("INSERT OR IGNORE INTO auth_tokens_v2(token_hash, user_id, created_at, expires_at) VALUES (?, ?, ?, ?)");
+  for (const row of rows) {
+    if (typeof row.token !== "string" || !row.token) continue;
+    insert.run(hashAuthToken(row.token), row.user_id, row.created_at, row.expires_at);
+  }
+  db.exec("DROP TABLE auth_tokens");
+  db.exec("ALTER TABLE auth_tokens_v2 RENAME TO auth_tokens");
+  db.exec("CREATE INDEX IF NOT EXISTS idx_tokens_user ON auth_tokens(user_id)");
+}
+
 // 版本化迁移：user_version 记录已应用到第几版；新改动只往后追加，别改历史项。
-const MIGRATIONS = [SCHEMA];
+const MIGRATIONS = [SCHEMA, migrateTokenHashes];
 
 function migrate(db) {
   const row = db.prepare("PRAGMA user_version").get();
@@ -80,7 +111,9 @@ function migrate(db) {
   for (let v = current; v < MIGRATIONS.length; v++) {
     db.exec("BEGIN");
     try {
-      db.exec(MIGRATIONS[v]);
+      const step = MIGRATIONS[v];
+      if (typeof step === "function") step(db);
+      else db.exec(step);
       db.exec("PRAGMA user_version = " + (v + 1));
       db.exec("COMMIT");
     } catch (error) {

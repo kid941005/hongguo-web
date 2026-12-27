@@ -431,15 +431,25 @@ export class SourceRuntime {
     let cancelLoad = null;
     const bootPromise = new Promise((resolve, reject) => {
       let settled = false;
+      let monitor = null;
+      let lastBeat = Date.now();
+      const heartbeatMs = positiveIntEnv("SOURCE_WORKER_HEARTBEAT_MS", 1000);
+      const stallMs = Math.max(positiveIntEnv("SOURCE_WORKER_STALL_TIMEOUT_MS", 10000), heartbeatMs * 3);
       const finish = (error) => {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
         if (this.loadCancel === cancelLoad) this.loadCancel = null;
         if (error) {
+          if (monitor) {
+            clearInterval(monitor);
+            if (this.workerMonitor === monitor) this.workerMonitor = null;
+            monitor = null;
+          }
           this.terminateWorker();
           reject(error);
         } else {
+          // 加载成功后看门狗继续运行，覆盖调用期、await 后续微任务与定时器回调中的死循环。
           this.endBootCall(fail("SOURCE_LOAD", "源调用已结束，取消在途请求"));
           this.readyState = "ready";
           resolve();
@@ -451,9 +461,36 @@ export class SourceRuntime {
         finish(fail("SOURCE_LOAD", "源脚本加载超时"));
       }, WORKER_LOAD_TIMEOUT);
 
+      // 心跳看门狗：源脚本（含 await 之后的微任务、setTimeout 回调）如果在 guest 里死循环，
+      // 会阻塞 worker 的事件循环导致心跳停止；这里在有限时间内回收并让在途调用失败。
+      monitor = setInterval(() => {
+        if (this.worker !== worker) {
+          clearInterval(monitor);
+          if (this.workerMonitor === monitor) this.workerMonitor = null;
+          monitor = null;
+          return;
+        }
+        if (Date.now() - lastBeat <= stallMs) return;
+        const fired = monitor;
+        monitor = null;
+        clearInterval(fired);
+        if (this.workerMonitor === fired) this.workerMonitor = null;
+        this.pushLog("源进程心跳超时（" + stallMs + "ms 无响应），已回收");
+        const stalled = fail("TIMEOUT", "源进程无响应，已回收");
+        if (!settled) {
+          finish(stalled);
+          return;
+        }
+        this.terminateWorker();
+        this.failPending(stalled);
+      }, Math.max(25, Math.min(1000, Math.floor(heartbeatMs / 2))));
+      if (monitor.unref) monitor.unref();
+      this.workerMonitor = monitor;
+
       worker.on("message", (message) => {
         if (!message || typeof message !== "object") return;
         if (message.type === "log") { this.pushLog(message.line); return; }
+        if (message.type === "heartbeat") { lastBeat = Date.now(); return; }
         if (message.type === "ready") { finish(); return; }
         if (message.type === "load-error") {
           finish(fail("SOURCE_LOAD", "源脚本执行失败: " + ((message.error && message.error.message) || "未知错误")));
@@ -505,7 +542,13 @@ export class SourceRuntime {
         }
       });
       try {
-        worker.send({ type: "boot", code: this.code, file: this.file }, (error) => {
+        worker.send({
+          type: "boot",
+          code: this.code,
+          file: this.file,
+          heartbeatMs,
+          callbackTimeoutMs: positiveIntEnv("SOURCE_TIMER_CALLBACK_TIMEOUT_MS", 5000),
+        }, (error) => {
           if (error) finish(fail("SOURCE_LOAD", "源脚本加载失败: " + String((error && error.message) || error)));
         });
       } catch (error) {
@@ -679,6 +722,10 @@ export class SourceRuntime {
     const worker = this.worker;
     this.worker = null;
     this.readyState = "dead";
+    if (this.workerMonitor) {
+      clearInterval(this.workerMonitor);
+      this.workerMonitor = null;
+    }
     if (this.bootCall) {
       this.bootCall.ended = true;
       this.bootCall = null;

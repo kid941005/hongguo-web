@@ -5,7 +5,7 @@
 // 拖动会直接回到开头。改成 HLS 后，清单（EVENT 类型）会不断追加分片，播放器知道真实总时长，
 // 也能按分片随机访问，拖动就不再失效。
 import { spawn } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -13,26 +13,35 @@ import { pipeline } from "node:stream/promises";
 import { fileURLToPath } from "node:url";
 import { fail } from "./errors.mjs";
 import { QUALITIES } from "./stream.mjs";
-import { transcodeAvailable, transcodeEncoderInfo, stageVvcInput, stageHevcInput, stageHevcStream, pumpHevcStream, hevcTranscodeEnabled, dropStage, h264Args, shutdownTranscode } from "./transcode.mjs";
+import { transcodeAvailable, ensureTranscodeAvailable, ensureTranscodeEncoderInfo, stageVvcInput, stageHevcInput, stageHevcStream, pumpHevcStream, hevcTranscodeEnabled, dropStage, h264Args, shutdownTranscode } from "./transcode.mjs";
 
 const FFMPEG = process.env.FFMPEG_PATH || "ffmpeg";
 const HERE = path.dirname(fileURLToPath(import.meta.url));
+// 数值型 env 统一校验：非有限值/空值回退默认，并夹到合理区间，避免 Infinity/NaN 让超时或并发上限失效。
+function envNumber(name, fallback, min = 0, max = Number.MAX_SAFE_INTEGER) {
+  const raw = process.env[name];
+  if (raw === undefined || raw === "") return fallback;
+  const value = Number(raw);
+  if (!Number.isFinite(value)) return fallback;
+  return Math.min(max, Math.max(min, value));
+}
 // 2 秒一个分片：转码慢于播放时等待粒度更小，2× 倍速下的卡顿更短、起播也更快。
 const SEGMENT_SEC = 2;
-const MAX_CONCURRENT = Math.max(1, Number(process.env.TRANSCODE_MAX_CONCURRENT || 2) || 2);
+const MAX_CONCURRENT = Math.floor(envNumber("TRANSCODE_MAX_CONCURRENT", 2, 1, 64));
 // 槽位满时先排队等一会儿（默认 8s），而不是立刻 503——同一个人连看/多端同看时
 // 1080P 才不会因为「刚好有 2 个转码在跑」被前端降成 540P。
-const QUEUE_WAIT_MS = Math.max(0, Number(process.env.TRANSCODE_QUEUE_WAIT_MS == null ? 8000 : process.env.TRANSCODE_QUEUE_WAIT_MS) || 0);
+const QUEUE_WAIT_MS = Math.floor(envNumber("TRANSCODE_QUEUE_WAIT_MS", 8000, 0, 120000));
 // P0-2：转码任务若长时间无人取清单/分片（关页面、切走），就主动终止，别让 ffmpeg 白白占槽位与内存。
-const IDLE_MS = Math.max(20, Number(process.env.HLS_TC_IDLE_MS || 60 * 1000) || 60 * 1000);
+// 默认 5 分钟：覆盖常见暂停/缓冲，避免 60s 就回收导致回来播放时裸 404；测试可用 HLS_TC_IDLE_MS 缩短。
+const IDLE_MS = Math.floor(envNumber("HLS_TC_IDLE_MS", 5 * 60 * 1000, 20, 24 * 60 * 60 * 1000));
 // 转码结果留 30 分钟：够同一集被反复起播/拖动，也不会把临时目录撑爆（容器里 /tmp 是 tmpfs）。
-const TTL_MS = Math.max(60 * 1000, Number(process.env.HLS_TC_TTL_MS || 30 * 60 * 1000) || 30 * 60 * 1000);
+const TTL_MS = Math.floor(envNumber("HLS_TC_TTL_MS", 30 * 60 * 1000, 60 * 1000, 24 * 60 * 60 * 1000));
 // 单个转码任务的硬超时：ffmpeg 卡死时若不主动 kill，running 计数永不归零，最终把并发槽位占满导致转码永久不可用。
-const JOB_TIMEOUT_MS = Math.max(60 * 1000, Number(process.env.TRANSCODE_JOB_TIMEOUT_MS || 10 * 60 * 1000) || 10 * 60 * 1000);
+const JOB_TIMEOUT_MS = Math.floor(envNumber("TRANSCODE_JOB_TIMEOUT_MS", 10 * 60 * 1000, 60 * 1000, 24 * 60 * 60 * 1000));
 // 空闲扫描间隔默认 15s；允许用环境变量缩短以做确定性测试。
-const SWEEP_INTERVAL_MS = Math.max(10, Number(process.env.HLS_TC_SWEEP_INTERVAL_MS || 15 * 1000) || 15 * 1000);
+const SWEEP_INTERVAL_MS = Math.floor(envNumber("HLS_TC_SWEEP_INTERVAL_MS", 15 * 1000, 10, 60 * 60 * 1000));
 // 首片等待上限：仅用于测试注入；默认 25s，超时且任务仍存活时返回 BUSY（而非误报 UPSTREAM_ERROR）。
-const FIRST_SEGMENT_WAIT_MS = Math.max(50, Number(process.env.HLS_TC_FIRST_SEGMENT_WAIT_MS || 25000) || 25000);
+const FIRST_SEGMENT_WAIT_MS = Math.floor(envNumber("HLS_TC_FIRST_SEGMENT_WAIT_MS", 25000, 50, 10 * 60 * 1000));
 // 目录按 DATA_DIR 派生实例标识隔离：同机不同实例不会扫描/清理对方的 hg-hls 根目录。
 const INSTANCE_ID = createHash("sha256")
   .update(path.resolve(process.env.DATA_DIR || path.join(HERE, "..", "data")))
@@ -195,6 +204,13 @@ async function createJob({ provider, epId, quality, logger, cache = null, spawnI
     closing.retryAfter = 3;
     throw closing;
   }
+  // 编码器探测异步单飞（不再 execFileSync 阻塞事件循环）；await 之后到 jobs.set 之间仍全部同步，保持原子占位。
+  const encInfo = await ensureTranscodeEncoderInfo();
+  if (shuttingDown) {
+    const closing = fail("BUSY", "服务正在关闭，转码不可用");
+    closing.retryAfter = 3;
+    throw closing;
+  }
   const key = jobKey(epId, quality);
   const existing = jobs.get(key);
   if (existing) {
@@ -217,6 +233,9 @@ async function createJob({ provider, epId, quality, logger, cache = null, spawnI
   const controller = new AbortController();
   const job = {
     key,
+    // F10：每次新建转码任务都生成不可预测的代次，清单里的分片/初始化地址都带 ?gen=。
+    // 旧任务被回收/重建/重启/换编码器后 gen 自然不同，旧 URL 无法命中新任务。
+    gen: randomBytes(18).toString("base64url"),
     epId: String(epId),
     quality: String(quality),
     dir,
@@ -236,7 +255,6 @@ async function createJob({ provider, epId, quality, logger, cache = null, spawnI
     spawnImpl: typeof spawnImpl === "function" ? spawnImpl : null,
     dirRemoved: false,
   };
-  const encInfo = transcodeEncoderInfo();
   job.encoder = encInfo.active;
   if (encInfo.configured !== encInfo.active) STATS.encoderFallbacks += 1;
   // 到此为止全部是同步操作；原子占位后其他请求只会拿到同一个 job。
@@ -306,6 +324,17 @@ async function runJob(job, { provider, logger, cache = null }) {
     await acquireSlot(job);
     throwIfCancelled(job);
     // 解密缓存里已经有完整文件时，转码直接读本地，不再重复取址/解密；没有才回上游。
+    // F02：缓存命中还必须与本次转码请求的编码/真实档位匹配（例如 720p 任务命中的 compat/h264 360p
+    // 回落实体不可转码），不匹配时丢弃缓存并回退 provider.stream 重新取流，而不是直接报上游冷却。
+    const sourceUsable = (candidate) => {
+      if (!candidate) return false;
+      const codec = String(candidate.codec || "").trim().toLowerCase();
+      const actual = String(candidate.quality ?? candidate.actual ?? "").trim().toLowerCase();
+      if (actual !== String(job.quality).toLowerCase()) return false;
+      if (codec === "vvc") return true;
+      if (codec === "hevc" && hevcTranscodeEnabled()) return true;
+      return false;
+    };
     let stream = null;
     if (cache) {
       try {
@@ -314,27 +343,36 @@ async function runJob(job, { provider, logger, cache = null }) {
         if (signal.aborted) throw cancellationError(signal);
         stream = null;
       }
+      if (stream && !sourceUsable(stream)) stream = null;
     }
     if (!stream) {
       stream = await raceAbort(Promise.resolve().then(() => provider.stream(job.epId, { quality: job.quality, signal })), signal);
     }
     throwIfCancelled(job);
-    const codec = String(stream.codec || "").toLowerCase();
+    const codec = String(stream.codec || "").trim().toLowerCase();
+    const actualQuality = String(stream.quality ?? stream.actual ?? "").trim().toLowerCase();
     // 官方高清通道不可用（限流/熔断）时，provider 会静默回落成 360P 的 H.264 兼容流。
     // 那不是 VVC/HEVC，硬拿去转码只会在 mp4 解析处报「找不到视频轨」，对用户毫无意义；
     // 这里直接给出可读原因，让前端提示「稍后重试 / 选 360P」。
+    if (!sourceUsable(stream)) {
+      if (codec === "vvc" || (codec === "hevc" && hevcTranscodeEnabled())) {
+        throw fail(
+          "UPSTREAM_COOLDOWN",
+          "上游实际返回 " + (actualQuality || "未知档位") + "（" + codec + "），与请求的 " + job.quality + " 档不一致，无法提供 " + job.quality + " 转码；请稍后重试，或改选其它档位"
+        );
+      }
+      throw fail(
+        "UPSTREAM_COOLDOWN",
+        "官方高清通道暂时不可用（当前已回落 " + (actualQuality || "360P") + "），无法提供 " + job.quality + " 转码；请稍后重试，或直接选择 360P 兼容线路"
+      );
+    }
     if (codec === "vvc") {
       staged = await raceStage(() => stageVvcInput(stream, signal), signal);
-    } else if (codec === "hevc" && hevcTranscodeEnabled()) {
+    } else {
       // P0-1：先试「边下边转」（只读到 moov 就开转），失败再回落到整集下载。
       staged = await raceStage(() => stageHevcStream(stream, signal), signal);
       throwIfCancelled(job);
       if (!staged) staged = await raceStage(() => stageHevcInput(stream, signal), signal);
-    } else {
-      throw fail(
-        "UPSTREAM_COOLDOWN",
-        "官方高清通道暂时不可用（当前已回落 360P），无法提供 " + job.quality + " 转码；请稍后重试，或直接选择 360P 兼容线路"
-      );
     }
     throwIfCancelled(job);
     job.state = "running";
@@ -411,8 +449,8 @@ function waitForPlaylist(job, timeoutMs) {
   });
 }
 
-function checkParams(req, quality, transcodeReady = false) {
-  if (!(transcodeReady === true || transcodeAvailable())) {
+function checkParams(req, quality, transcodeReady = false, available = false) {
+  if (!(transcodeReady === true || available === true)) {
     throw fail(
       "CODEC_UNSUPPORTED",
       "该档位是 H.266/VVC 编码，浏览器无法解码，且服务端未安装 ffmpeg（设置 FFMPEG_PATH 后可用转码播放）"
@@ -460,7 +498,9 @@ export async function serveTranscodePlaylist({ provider, epId, quality, req, res
     if (!/^\d{1,30}$/.test(String(epId))) throw fail("BAD_INPUT", "剧集 id 无效");
     return servePlaylistHead({ epId, quality, res });
   }
-  checkParams(req, quality, transcodeReady);
+  // 探测异步单飞且只在这里等待；HEAD 不等待/不探测。
+  const available = transcodeReady === true ? true : await ensureTranscodeAvailable();
+  checkParams(req, quality, transcodeReady, available);
   if (!/^\d{1,30}$/.test(String(epId))) throw fail("BAD_INPUT", "剧集 id 无效");
   const job = await createJob({ provider, epId, quality, logger, cache, spawnImpl });
   touchJob(job);
@@ -484,16 +524,17 @@ export async function serveTranscodePlaylist({ provider, epId, quality, req, res
   // 分片/初始化段必须写成绝对路径：hls.js 按「清单所在目录」解析相对地址时会丢掉 at 口令，
   // 带访问口令的部署下所有分片都会 401。
   const base = "/api/tc/" + encodeURIComponent(job.epId) + "/" + encodeURIComponent(job.quality);
+  const query = mediaQuery(job.gen, authSuffix);
   const text = raw
     .split(/\r?\n/)
     .map((line) => {
       const trimmed = line.trim();
       if (!trimmed) return line;
       if (trimmed.indexOf("#EXT-X-MAP:") === 0) {
-        return trimmed.replace(/URI="([^"]*)"/, (_m, uri) => 'URI="' + base + "/" + String(uri).split(/[\\/]/).pop() + authSuffix + '"');
+        return trimmed.replace(/URI="([^"]*)"/, (_m, uri) => 'URI="' + base + "/" + String(uri).split(/[\\/]/).pop() + query + '"');
       }
       if (trimmed.charAt(0) === "#") return line;
-      return base + "/" + String(trimmed).split(/[\\/]/).pop() + authSuffix;
+      return base + "/" + String(trimmed).split(/[\\/]/).pop() + query;
     })
     .join("\n");
   res.writeHead(200, { ...playlistHeaders(job), "content-length": Buffer.byteLength(text) });
@@ -501,11 +542,31 @@ export async function serveTranscodePlaylist({ provider, epId, quality, req, res
 }
 
 // 已完成分片/初始化段一旦原子落盘即不可变：允许浏览器私有缓存长期复用；带 at 口令也只进私有缓存。
+// 仅对带当前任务代次 gen 的 URL 下发（见 serveTranscodeFile 的 gen 校验）；无/旧/错 gen 一律 404 no-store。
 const IMMUTABLE_CACHE = "private, max-age=31536000, immutable";
 
-// 导出纯函数便于单测：ETag 由「分片文件名 + 字节数 + mtime」构成，文件被重写（新目录/新任务）时必然变化。
-export function transcodeFileEtag(name, stat) {
-  return '"' + String(name) + "-" + Number(stat.size).toString(16) + "-" + Math.floor(Number(stat.mtimeMs)).toString(16) + '"';
+// 清单里的分片/初始化地址查询串：gen 必带，访问口令 authSuffix（'?at=x' 或 '&at=x' 或 ''）统一拼成 &at=...
+function mediaQuery(gen, authSuffix) {
+  const extra = String(authSuffix || "").replace(/^[?&]+/, "").replace(/[?&]+$/, "");
+  return "?gen=" + encodeURIComponent(gen) + (extra ? "&" + extra : "");
+}
+
+// 分片/初始化请求的 gen 从原始 URL 查询串解析（http.mjs 只传 req，不传 gen）。
+function genFromRequest(req) {
+  const raw = req && typeof req.url === "string" ? req.url : "";
+  if (!raw) return "";
+  try {
+    return new URL(raw, "http://localhost").searchParams.get("gen") || "";
+  } catch {
+    return "";
+  }
+}
+
+// 导出纯函数便于单测：ETag 由「任务代次（可选）+ 分片文件名 + 字节数 + mtime」构成；
+// 文件被重写或新任务同尺寸同 mtime 的巧合下，gen 不同也保证 ETag 不同。
+export function transcodeFileEtag(name, stat, gen = "") {
+  const prefix = gen ? String(gen) + "-" : "";
+  return '"' + prefix + String(name) + "-" + Number(stat.size).toString(16) + "-" + Math.floor(Number(stat.mtimeMs)).toString(16) + '"';
 }
 
 export function etagMatches(header, etag) {
@@ -528,18 +589,43 @@ async function pipeFile(target, res, options) {
   }
 }
 
-// GET /api/tc/:epId/:q/<segment> —— 按 Range 发分片；还没转出来的分片回 404，hls.js 会自己重试。
+// GET /api/tc/:epId/:q/<segment>?gen=... —— 按 Range 发分片；只服务「已存在且 gen 匹配」的任务。
+// F01：这里绝不凭历史请求上下文自动 createJob / 调 provider / spawn ffmpeg——任意 epId/档位/分片名
+// 都不能触发转码资源创建；无任务 404，空闲回收的旧任务可重试 BUSY，客户端应重新请求清单拿新 gen。
 export async function serveTranscodeFile({ epId, quality, file, req, res, logger }) {
   if (!["GET", "HEAD"].includes(req.method)) throw fail("BAD_METHOD", "只支持 GET / HEAD");
   const name = String(file || "");
   if (name !== INIT_NAME && !SEGMENT_RE.test(name)) throw fail("BAD_INPUT", "分片名无效");
+  if (!QUALITIES.has(String(quality))) throw fail("BAD_INPUT", "清晰度参数无效");
+  if (!/^\d{1,30}$/.test(String(epId))) throw fail("BAD_INPUT", "剧集 id 无效");
   const job = jobs.get(jobKey(epId, quality));
-  if (!job) throw fail("NOT_FOUND", "转码任务不存在（清单需先请求）");
+  if (!job) throw fail("NOT_FOUND", "转码任务不存在（请先请求清单）");
+  // F10：URL 必须携带当前任务代次且完全一致；缺失/旧代次/错误代次与任务不存在同语义（404，不泄露状态）。
+  const gen = genFromRequest(req);
+  if (!job.gen || !gen || gen !== job.gen) {
+    throw fail("NOT_FOUND", "转码地址已失效或缺少任务代次，请重新请求清单");
+  }
+  if (job.state === "failed") {
+    // 空闲回收的任务已释放槽位/清理目录：给可重试 BUSY（retryAfter=1），让播放器重新请求清单拿新任务与新 gen。
+    if (job.cancelKind === "idle" || job.failureCode === "BUSY") {
+      const busy = fail("BUSY", job.cancelKind === "idle" ? "转码任务因空闲已回收，请重新请求清单后重试" : (job.error || "同时转码数已达上限，请稍后重试"));
+      busy.retryAfter = job.cancelKind === "idle" ? 1 : 3;
+      throw busy;
+    }
+    throw fail("NOT_FOUND", "转码失败：" + (job.error || "未知错误"));
+  }
   const target = path.join(job.dir, name);
   if (!fs.existsSync(target)) {
     // 播放器常常比转码快一步：短暂等一会儿（最多 10 秒），还不行就让它重试。
     const waited = await waitForFile(target, job, 10000);
-    if (!waited) throw fail("NOT_FOUND", job.state === "failed" ? "转码失败：" + (job.error || "未知错误") : "分片尚未生成");
+    if (!waited) {
+      if (job.state === "failed" && job.failureCode === "BUSY") {
+        const busy = fail("BUSY", job.error || "同时转码数已达上限，请稍后重试");
+        busy.retryAfter = 3;
+        throw busy;
+      }
+      throw fail("NOT_FOUND", job.state === "failed" ? "转码失败：" + (job.error || "未知错误") : "分片尚未生成");
+    }
   }
   const stat = fs.statSync(target);
   // 只有确认分片真实存在后才续活跃：反复请求不存在/越界分片的 404 或等待超时不能替卡住的任务续命，
@@ -547,7 +633,7 @@ export async function serveTranscodeFile({ epId, quality, file, req, res, logger
   touchJob(job);
   const size = stat.size;
   const type = name === INIT_NAME ? "video/mp4" : "video/iso.segment";
-  const etag = transcodeFileEtag(name, stat);
+  const etag = transcodeFileEtag(name, stat, job.gen);
   const common = {
     "content-type": type,
     "accept-ranges": "bytes",
