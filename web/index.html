@@ -66,6 +66,7 @@
           <button id="btnHistory" class="menuitem" type="button" title="在看：观看历史与续播">🕘 在看</button>
           <button id="btnFavs" class="menuitem" type="button" title="我的收藏">☆ 收藏</button>
           <button id="btnFollows" class="menuitem" type="button" title="追剧提醒">🔔 追剧<span id="followBadge" class="badge hidden"></span></button>
+          <button id="btnSubscriptions" class="menuitem" type="button" title="订阅新季上线提醒">📬 订阅<span id="subBadge" class="badge hidden"></span></button>
           <button id="btnDownloads" class="menuitem" type="button" title="下载到 NAS：查看进度与管理">⬇ 下载</button>
         </div>
       </div>
@@ -170,6 +171,7 @@
         <div id="dActions" class="dacts">
           <button id="dFav" class="btn ghost mini">☆ 收藏</button>
           <button id="dFollow" class="btn ghost mini">🔔 追更</button>
+          <button id="dSubscribe" class="btn ghost mini" type="button" title="订阅新季上线站内提醒">📬 订阅新季</button>
           <button id="dDownload" class="btn ghost mini" type="button" title="下载到服务端 NAS">⬇ 下载</button>
         </div>
       </div>
@@ -400,7 +402,7 @@
                 <button id="btnQuality" class="p-pill" type="button" title="清晰度 / 当前分辨率"><svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><rect x="3" y="5" width="18" height="14" rx="2" fill="none" stroke="currentColor" stroke-width="2"/><path d="M7 15l3-3 2 2 2-2 3 3" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg><span class="q-label">自动</span></button>
                 <div id="qualityMenu" class="qmenu hidden"></div>
               </div>
-              <button id="btnAutoNext" class="p-pill" type="button" aria-pressed="true" title="自动连播：开启时一集播完自动接下一集，关闭后播完停在当前集（会记住你的选择）"><svg class="p-an-ico" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M17 3l3.5 3.5L17 10M3.5 11V9a3 3 0 013-3h13.5M7 21l-3.5-3.5L7 14M20.5 13v2a3 3 0 01-3 3H4" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg><span class="an-word">连播</span></button>
+              <button id="btnAutoNext" class="p-pill" type="button" aria-pressed="true" title="自动连播：开启时一集播完自动接下一集，当前季播完自动接下一季；关闭后播完停在当前集（会记住你的选择）"><svg class="p-an-ico" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M17 3l3.5 3.5L17 10M3.5 11V9a3 3 0 013-3h13.5M7 21l-3.5-3.5L7 14M20.5 13v2a3 3 0 01-3 3H4" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg><span class="an-word">连播</span></button>
               <div class="sleepwrap">
                 <button id="btnSleep" class="p-pill" type="button" title="定时关闭（默认 30 分钟，最短 5 分钟）" aria-label="定时关闭"><svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="2"/><path d="M12 7v5l3.2 2" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg><span class="sleep-label">定时</span></button>
                 <div id="sleepMenu" class="p-menu sleep-menu hidden" role="dialog" aria-label="定时关闭">
@@ -579,6 +581,18 @@
       </div>
     </div>
     <div id="followList" class="histlist"></div>
+  </div>
+</div>
+
+<div id="subModal" class="modal hidden">
+  <div class="modal-box wide">
+    <h3>新季订阅</h3>
+    <p class="hint">订阅后，当该系列出现新的可播季时会在本页站内提示（打开页面、回到前台、每隔 10 分钟自动检查，也可手动检查）。当前为站内提醒，不发送浏览器推送或邮件。</p>
+    <div class="modal-actions">
+      <button id="btnSubCheck" class="btn ghost" type="button">立即检查新季</button>
+      <button id="btnSubClose" class="btn ghost" type="button">关闭</button>
+    </div>
+    <div id="subList" class="histlist"></div>
   </div>
 </div>
 

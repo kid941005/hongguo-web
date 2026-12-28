@@ -102,8 +102,44 @@ function migrateTokenHashes(db) {
   db.exec("CREATE INDEX IF NOT EXISTS idx_tokens_user ON auth_tokens(user_id)");
 }
 
+// v3（issue #49）：跨季订阅与新一季站内提醒。
+// series_key 是系列内最低可播季 id，用作跨季稳定锚点；anchor_id 保存订阅时拿到的同一锚点，
+// 后续检查始终从锚点拉完整季表，避免用户在某季详情页订阅后丢掉其它季。
+const SUBSCRIPTIONS_SCHEMA = `
+CREATE TABLE IF NOT EXISTS subscriptions (
+  user_id        INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  source         TEXT NOT NULL DEFAULT '',
+  series_key     TEXT NOT NULL,
+  anchor_id      TEXT NOT NULL,
+  title          TEXT NOT NULL DEFAULT '',
+  cover          TEXT NOT NULL DEFAULT '',
+  last_season    INTEGER NOT NULL DEFAULT 1,
+  last_season_id TEXT NOT NULL DEFAULT '',
+  last_checked   INTEGER NOT NULL DEFAULT 0,
+  created_at     INTEGER NOT NULL,
+  PRIMARY KEY (user_id, source, series_key)
+);
+CREATE INDEX IF NOT EXISTS idx_subscriptions_user ON subscriptions(user_id, created_at DESC);
+CREATE TABLE IF NOT EXISTS subscription_notices (
+  id           INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id      INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  source       TEXT NOT NULL DEFAULT '',
+  series_key   TEXT NOT NULL,
+  title        TEXT NOT NULL DEFAULT '',
+  cover        TEXT NOT NULL DEFAULT '',
+  season       INTEGER NOT NULL,
+  season_id    TEXT NOT NULL DEFAULT '',
+  season_title TEXT NOT NULL DEFAULT '',
+  episodes     INTEGER NOT NULL DEFAULT 0,
+  created_at   INTEGER NOT NULL,
+  read_at      INTEGER NOT NULL DEFAULT 0,
+  UNIQUE (user_id, source, series_key, season)
+);
+CREATE INDEX IF NOT EXISTS idx_subscription_notices_user ON subscription_notices(user_id, created_at DESC);
+`;
+
 // 版本化迁移：user_version 记录已应用到第几版；新改动只往后追加，别改历史项。
-const MIGRATIONS = [SCHEMA, migrateTokenHashes];
+const MIGRATIONS = [SCHEMA, migrateTokenHashes, SUBSCRIPTIONS_SCHEMA];
 
 function migrate(db) {
   const row = db.prepare("PRAGMA user_version").get();

@@ -385,6 +385,10 @@ html.player-open,html.player-open body{overflow:hidden;overscroll-behavior:none}
 .histtrack{height:4px;border-radius:2px;background:var(--track-bg);margin-top:8px;overflow:hidden}
 .histfill{height:100%;background:var(--accent);border-radius:2px}
 .histacts{display:flex;gap:8px;flex:0 0 auto}
+/* 订阅新季：通知与订阅列表复用历史行卡片 */
+.sub-section-title{font-size:12px;font-weight:700;color:var(--muted);letter-spacing:.04em;margin:12px 0 2px}
+.sub-section-title:first-child{margin-top:4px}
+.histrow.subnotice{border-left:3px solid var(--brand)}
 
 /* ================= 播放器：清晰度菜单 / 错误 / 提示 ================= */
 .qwrap{position:relative;display:inline-flex}
