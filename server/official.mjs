@@ -80,8 +80,8 @@ const CURRENT_APP_HOSTS = [
 const CURRENT_APP_PATH = "/novel/player/video_model/v1/";
 
 // 取址计划（纯函数，便于 selftest 钉住顺序与冷却语义）：
-//   默认：preload → SDK → currentApp → 旧签名链
-//   first：currentApp → preload → SDK → 旧签名链
+//   默认：video_tab(1080P) → preload → SDK → currentApp(720P) → 旧签名链
+//   first：currentApp → preload → SDK → video_tab → 旧签名链
 //   冷却：跳过 currentApp 与旧签名链，只保留 preload / SDK。
 export function officialFetchPlan({ currentAppMode = "1", sdkAvailable = false, cooling = false } = {}) {
   const mode = String(currentAppMode == null ? "" : currentAppMode).trim().toLowerCase();
@@ -92,10 +92,12 @@ export function officialFetchPlan({ currentAppMode = "1", sdkAvailable = false, 
   // video_tab GET 与单集 POST 共用 currentApp 开关与冷却：前者能取 1080P，后者通常只有 720P。
   const currentAppTab = currentApp;
   const order = [];
+  // 实测（2026-12）video_tab 是同画质里最快且唯一稳定的取址通道（约 0.5s，直接给 1080P），
+  // 先试它可避免每次起播先白等 preload 空响应与 SDK 失败（合计约 3.3s）。
+  if (!first && currentAppTab) order.push("currentAppTab");
   if (first && currentApp) order.push("currentApp");
   order.push("preload");
   if (sdkAvailable) order.push("sdk");
-  if (!first && currentAppTab) order.push("currentAppTab");
   if (!first && currentApp) order.push("currentApp");
   if (first && currentAppTab) order.push("currentAppTab");
   if (!coolingNow) order.push("signed");
@@ -411,6 +413,8 @@ export function createOfficial({ register, deriveContentKey, devices, sdk } = {}
     currentAppTabOk: 0,
     currentAppTabFailed: 0,
     lastCurrentAppTabError: "",
+    // 最近一次取址的通道耗时（毫秒），只用于观测起播瓶颈；不含任何上游原文。
+    lastFetch: null,
   };
   // 空响应后的全局冷却截止时间（见 EMPTY_COOLDOWN）。
   let quietUntil = 0;
@@ -1088,13 +1092,25 @@ export function createOfficial({ register, deriveContentKey, devices, sdk } = {}
     return entry.task;
   }
 
-  // 取址顺序（v0.14.31 起）：preload → SDK（1080P）→ currentApp（720P 兜底）→ 旧签名链。
+  // 取址顺序（默认）：video_tab（1080P）→ preload → SDK → currentApp（720P 兜底）→ 旧签名链。
   // 冷却只约束 currentApp 与旧签名链；空正文/403/429 进入全局冷却，避免把 IP 打进惩罚窗。
   // 并发合并：/api/play 和 /api/stream 常同时要同一集的 model，合并成一次上游请求，
   // 也避免「play 侧超时放弃、stream 侧又看到失败缓存」直接掉到 360P。
   async function runFetch(key, options = {}) {
     const token = options.token || null;
     const signal = options.signal;
+    const fetchStartedAt = Date.now();
+    const fetchStageMs = { preloadMs: -1, sdkMs: -1, currentAppTabMs: -1, currentAppMs: -1 };
+    const finishFetch = (winner) => {
+      stats.lastFetch = {
+        at: Date.now(),
+        // 分集 id 超出 Number 安全整数范围，必须保留字符串，否则监控里尾数会被舍入。
+        id: /^\d+$/.test(String(key)) ? String(key) : "",
+        totalMs: Date.now() - fetchStartedAt,
+        ...fetchStageMs,
+        winner,
+      };
+    };
     const remember = (target, entry) => {
       throwIfAborted(signal);
       if (!_remember(target, entry, token)) throw abortError(signal ? signal.reason : "取址已被新请求取代");
@@ -1103,9 +1119,8 @@ export function createOfficial({ register, deriveContentKey, devices, sdk } = {}
     const unsigned = String(process.env.HONGGUO_OFFICIAL_UNSIGNED || "") === "1";
     let lastError = null;
     // 0.16.30 单集 video_model（currentApp 协议）。
-    // v0.14.31 起默认顺序改为 preload → SDK（1080P）→ currentApp（720P 兜底）→ 旧签名链，
-    // 避免 currentApp 先成功把 SDK 的 1080P 永久挡在 10 分钟缓存之外。
-    // HONGGUO_CURRENT_APP=first 时仍可把 currentApp 提到最前；=0/off 关闭。
+    // 默认顺序：video_tab（1080P，同画质最快）→ preload → SDK → 单集 currentApp（通常 720P）→ 旧签名链。
+    // HONGGUO_CURRENT_APP=first 时仍可把单集 currentApp 提到最前；=0/off 关闭。
     const currentAppMode = String(process.env.HONGGUO_CURRENT_APP || "1").trim().toLowerCase();
     const plan = officialFetchPlan({
       currentAppMode,
@@ -1120,13 +1135,16 @@ export function createOfficial({ register, deriveContentKey, devices, sdk } = {}
       }
       if (currentAppTried) return null;
       currentAppTried = true;
+      const stageStart = Date.now();
       try {
         const model = await currentAppFetch({ epId: key, options });
+        fetchStageMs.currentAppMs = Date.now() - stageStart;
         throwIfAborted(signal);
         if (!model) return null;
         stats.currentAppOk = (stats.currentAppOk || 0) + 1;
         return model;
       } catch (error) {
+        fetchStageMs.currentAppMs = Date.now() - stageStart;
         throwIfAborted(signal);
         lastError = error;
         stats.currentAppFailed = (stats.currentAppFailed || 0) + 1;
@@ -1140,13 +1158,16 @@ export function createOfficial({ register, deriveContentKey, devices, sdk } = {}
     const tryCurrentAppTab = async () => {
       if (!plan.currentAppTab || currentAppTabTried) return null;
       currentAppTabTried = true;
+      const stageStart = Date.now();
       try {
         const model = await currentAppTabFetch({ epId: key, options });
+        fetchStageMs.currentAppTabMs = Date.now() - stageStart;
         throwIfAborted(signal);
         if (!model) return null;
         stats.currentAppTabOk = (stats.currentAppTabOk || 0) + 1;
         return model;
       } catch (error) {
+        fetchStageMs.currentAppTabMs = Date.now() - stageStart;
         throwIfAborted(signal);
         stats.currentAppTabFailed = (stats.currentAppTabFailed || 0) + 1;
         stats.lastCurrentAppTabError = String((error && error.message) || error).slice(0, 300);
@@ -1159,19 +1180,36 @@ export function createOfficial({ register, deriveContentKey, devices, sdk } = {}
         quietUntil = 0;
         remember(key, { time: Date.now(), value: model });
         stats.ok += 1;
+        finishFetch("currentApp");
+        return model;
+      }
+    }
+    // 默认计划首选 video_tab GET：同一设备身份下直接返回 1080P 全档，且不需要起 Python SDK。
+    // 先于 preload/SDK 执行，失败时才继续后面的兜底通道（冷却/关闭时 plan.currentAppTab 为 false）。
+    if (!plan.firstCurrentApp && plan.currentAppTab) {
+      const model = await tryCurrentAppTab();
+      if (model) {
+        quietUntil = 0;
+        remember(key, { time: Date.now(), value: model });
+        stats.ok += 1;
+        finishFetch("currentAppTab");
         return model;
       }
     }
     // 0) 首选 preload 通道：无需签名/设备注册，直接返回完整 video_model（全档 HEVC + CENC）。
     //    2026-12-01 起这是唯一稳定可用的取址入口，失败才继续 SDK / currentApp / 旧签名链。
+    const preloadStartedAt = Date.now();
     try {
       const model = await preloadFetch(key, options);
+      fetchStageMs.preloadMs = Date.now() - preloadStartedAt;
       throwIfAborted(signal);
       quietUntil = 0;
       remember(key, { time: Date.now(), value: model });
       stats.ok += 1;
+      finishFetch("preload");
       return model;
     } catch (error) {
+      fetchStageMs.preloadMs = Date.now() - preloadStartedAt;
       throwIfAborted(signal);
       lastError = error;
       stats.preloadFailed = (stats.preloadFailed || 0) + 1;
@@ -1180,15 +1218,19 @@ export function createOfficial({ register, deriveContentKey, devices, sdk } = {}
     // 1) SDK v5 通道：能拿 1080P/720P 全档与 CENC 密钥。失败（含未安装 Python）时才走 currentApp/旧链。
     // 注意：旧链的「空正文冷却」不影响 SDK 通道——冷却只说明纯 HTTP 签名已失效，SDK 仍可能成功。
     if (plan.sdk && sdkPlayback) {
+      const sdkStartedAt = Date.now();
       try {
         // SDK 子进程接口不接受 signal：停止等待并禁止回填，晚到的结果会被丢弃。
         const model = await raceAbort(Promise.resolve().then(() => sdkPlayback.resolve(key)), signal);
+        fetchStageMs.sdkMs = Date.now() - sdkStartedAt;
         throwIfAborted(signal);
         quietUntil = 0;
         remember(key, { time: Date.now(), value: model });
         stats.ok += 1;
+        finishFetch("sdk");
         return model;
       } catch (error) {
+        fetchStageMs.sdkMs = Date.now() - sdkStartedAt;
         throwIfAborted(signal);
         lastError = error;
         stats.sdkFailed = (stats.sdkFailed || 0) + 1;
@@ -1196,13 +1238,14 @@ export function createOfficial({ register, deriveContentKey, devices, sdk } = {}
         stats.lastSdkErrorAt = Date.now();
       }
     }
-    // 1.5) currentApp 协议的 video_tab GET：同一身份下通常有 1080P，优先于单集 POST。
+    // 1.5) first 模式的 video_tab 兜底（默认模式已在最前面试过，tried 标志保证不会重复请求）。
     {
       const model = await tryCurrentAppTab();
       if (model) {
         quietUntil = 0;
         remember(key, { time: Date.now(), value: model });
         stats.ok += 1;
+        finishFetch("currentAppTab");
         return model;
       }
     }
@@ -1214,6 +1257,7 @@ export function createOfficial({ register, deriveContentKey, devices, sdk } = {}
         quietUntil = 0;
         remember(key, { time: Date.now(), value: model });
         stats.ok += 1;
+        finishFetch("currentApp");
         return model;
       }
     }
@@ -1231,6 +1275,7 @@ export function createOfficial({ register, deriveContentKey, devices, sdk } = {}
           const model = await attempt();
           remember(key, { time: Date.now(), value: model });
           stats.ok += 1;
+          finishFetch("unsigned");
           return model;
         } catch (error) {
           throwIfAborted(signal);
@@ -1255,6 +1300,7 @@ export function createOfficial({ register, deriveContentKey, devices, sdk } = {}
           quietUntil = 0; // 成功即解除冷却（上一发空正文可能只是单发失败）
           remember(key, { time: Date.now(), value: model });
           stats.ok += 1;
+          finishFetch("signed");
           return model;
         } catch (error) {
           throwIfAborted(signal);
@@ -1269,6 +1315,7 @@ export function createOfficial({ register, deriveContentKey, devices, sdk } = {}
     throwIfAborted(signal);
     if (!lastError) lastError = new Error("官方取址失败");
     remember(key, { time: Date.now(), error: lastError });
+    finishFetch("failed");
     markError(lastError);
     throw lastError;
   }

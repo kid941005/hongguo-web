@@ -55,7 +55,9 @@ export async function runCluster({ root, dataDir, concurrency, workerExec = "" }
   // 统一使用 Node cluster 原生 round-robin：Linux 默认即 RR；Windows 默认 SCHED_NONE 会把共享 handle 的连接几乎全交给一个 worker，必须显式指定。
   cluster.schedulingPolicy = cluster.SCHED_RR;
   // 仅测试注入：用轻量替身 worker 验证共享端口路由/故障切换/广播，不需要真实外部源。
-  if (workerExec) cluster.setupPrimary({ exec: path.resolve(workerExec), args: [], stdio: ["ignore", "pipe", "pipe", "ipc"] });
+  // windowsHide 避免 Windows 下 fork 出的 worker 弹出控制台黑窗；cluster 会把 settings.windowsHide 传给 fork。
+  if (workerExec) cluster.setupPrimary({ exec: path.resolve(workerExec), args: [], stdio: ["ignore", "pipe", "pipe", "ipc"], windowsHide: true });
+  else cluster.setupPrimary({ windowsHide: true });
   const publicPort = Number(env.PORT || 8787);
   const publicHost = env.HOST || "0.0.0.0";
   // WEB_CONCURRENCY = 对外只读边缘 worker 数；另有 1 个内部 backend 进程。

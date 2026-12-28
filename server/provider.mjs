@@ -644,12 +644,22 @@ async function seriesSeasons(rawId) {
 const WEB_EP_TTL = 30 * 60 * 1000;
 const webEpisodeIds = new Map(); // 纯数字分集 id -> { vid, seriesId, number, at }
 const webSeriesCache = new Map(); // seriesId -> { vidList, at }
-async function rememberWebEpisodes(seriesId, episodes) {
+async function rememberWebEpisodes(seriesId, episodes, seriesDetail = null) {
   try {
     const key = String(seriesId);
     let rec = webSeriesCache.get(key);
     if (!rec || Date.now() - rec.at > WEB_EP_TTL) {
-      const info = await api.webSeriesVidList(key);
+      // 详情流程已用 routerData 取到同一张官网详情页的 seriesDetail，直接复用其中的 vid_list，
+      // 不再走 webSeriesVidList 二次抓官网（实测省约 1.2s）。拿不到 seriesDetail 时才回退单独请求。
+      let info;
+      if (seriesDetail && typeof seriesDetail === "object" && Array.isArray(seriesDetail.vid_list)) {
+        const vidList = seriesDetail.vid_list
+          .map((v) => (v == null ? "" : String(v)).trim())
+          .filter((v) => /^v1_[A-Za-z0-9_-]{20,40}$/.test(v));
+        info = { vidList };
+      } else {
+        info = await api.webSeriesVidList(key);
+      }
       rec = { vidList: info.vidList, at: Date.now() };
       webSeriesCache.set(key, rec);
       while (webSeriesCache.size > 200) webSeriesCache.delete(webSeriesCache.keys().next().value);
@@ -825,6 +835,53 @@ async function buildRecommendPool() {
   return list;
 }
 
+// ---- 官方流头部（moov/样本表）单飞缓存 ----
+// official.stream 每次返回新的 stream 对象；prepareHeader 需要 Range 取 256KB 头并解密样本表（实测约 0.3s）。
+// 按「分集 + 地址 + 密钥 + 编码」做键：上游换签名/换密钥后键不同，不会误用旧头；仅存内存，上限 48 条。
+const PREPARED_STREAM_MAX = 48;
+const preparedStreams = new Map(); // key -> { promise, value, at }
+function preparedStreamKey(id, stream) {
+  return [String(id), String((stream && stream.url) || ""), String((stream && stream.key) || ""), String((stream && stream.codec) || "")].join("\n");
+}
+function prepareOfficialStream(id, picked) {
+  const stream = picked && picked.stream;
+  const key = preparedStreamKey(id, stream);
+  const existing = preparedStreams.get(key);
+  if (existing) {
+    // LRU：命中后移到队尾，淘汰时先丢最久未用的条目。
+    preparedStreams.delete(key);
+    preparedStreams.set(key, existing);
+    return { promise: existing.promise, hit: true };
+  }
+  const entry = { at: Date.now(), value: null, promise: null };
+  entry.promise = Promise.resolve()
+    .then(() => api.prepareHeader({ ...stream }))
+    .then(
+      (prepared) => {
+        entry.value = prepared;
+        return prepared;
+      },
+      (error) => {
+        // 失败不缓存，下一次起播重新取头；不清其它分集的条目。
+        if (preparedStreams.get(key) === entry) preparedStreams.delete(key);
+        throw error;
+      }
+    );
+  preparedStreams.set(key, entry);
+  while (preparedStreams.size > PREPARED_STREAM_MAX) {
+    const oldest = preparedStreams.keys().next().value;
+    if (oldest === key) break;
+    preparedStreams.delete(oldest);
+  }
+  return { promise: entry.promise, hit: false };
+}
+function dropPreparedFor(id) {
+  const prefix = String(id) + "\n";
+  for (const key of preparedStreams.keys()) {
+    if (key.startsWith(prefix)) preparedStreams.delete(key);
+  }
+}
+
 export const provider = {
   async home(page = 1) {
     const data = await api.categoryPage("tab=1&sort_type=1", page);
@@ -967,7 +1024,7 @@ export const provider = {
     // 第一优先：App 浏览态完整目录（普通签名，不依赖播放设备；返回完整纯数字 id）。
     if (directoryIds && directoryIds.length) {
       const episodes = checkEpisodes(buildEpisodes(directoryIds));
-      await rememberWebEpisodes(sid, episodes);
+      await rememberWebEpisodes(sid, episodes, series);
       if (websiteCard) return withCardMeta({ ...websiteCard, id: sid, episodes });
       return withCardMeta({
         id: sid,
@@ -990,7 +1047,7 @@ export const provider = {
           number: Number(ep.number) || index + 1,
         }));
         checkEpisodes(episodes);
-        await rememberWebEpisodes(sid, episodes);
+        await rememberWebEpisodes(sid, episodes, series);
         const total = Number(appDetail.episode_count) || episodes.length;
         return withCardMeta({
           id: sid,
@@ -1073,8 +1130,20 @@ export const provider = {
         METRICS.officialSkipped += 1;
       } else {
         try {
+          const streamStartedAt = Date.now();
           const picked = await official.stream(id, wanted);
-          const prepared = await api.prepareHeader(picked.stream);
+          const pickedAt = Date.now();
+          const { promise: preparePromise, hit: preparedHit } = prepareOfficialStream(id, picked);
+          const prepared = await preparePromise;
+          const preparedAt = Date.now();
+          METRICS.lastStream = {
+            at: preparedAt,
+            officialMs: pickedAt - streamStartedAt,
+            prepareMs: preparedAt - pickedAt,
+            totalMs: preparedAt - streamStartedAt,
+            bytes: Number(prepared.total) || 0,
+            preparedHit,
+          };
           reportOk(BREAKERS.official);
           return {
             total: prepared.total,
@@ -1221,6 +1290,17 @@ export const provider = {
         try {
           const info = await withTimeout(official.info(String(id)), budget, "清晰度查询超时");
           reportOk(BREAKERS.official);
+          // 详情页预热或 /api/play 拿到档位后，后台把最高档的流头部也准备好（不阻塞本次响应）。
+          // HLS 转码任务随后调用 provider.stream 时若键一致会合并到同一在途 Promise，不重复下载。
+          const topTier = info.tiers && info.tiers[0];
+          if (topTier && topTier.key) {
+            Promise.resolve()
+              .then(async () => {
+                const picked = await official.stream(String(id), topTier.key);
+                await prepareOfficialStream(String(id), picked).promise;
+              })
+              .catch(() => {});
+          }
           return {
             tiers: info.tiers.map((tier) => ({
               key: tier.key,
@@ -1273,6 +1353,7 @@ export const provider = {
     const key = String(id);
     api.streamCache.delete(`${key}|auto`);
     api.videoInfoCache.delete(key);
+    dropPreparedFor(key);
     if (typeof official.invalidate === "function") official.invalidate(key);
     METRICS.invalidations += 1;
     METRICS.lastInvalidationAt = Date.now();
@@ -1290,6 +1371,8 @@ export const provider = {
     }
     cleared.series = seriesCache.size;
     seriesCache.clear();
+    cleared.prepared = preparedStreams.size;
+    preparedStreams.clear();
     cleared.official = typeof official.clearCache === "function" ? official.clearCache() : 0;
     cleared.recommend = recommendPool ? recommendPool.length : 0;
     recommendPool = null;
@@ -1338,6 +1421,7 @@ export const provider = {
         cooldownHits: METRICS.cooldownHits,
         officialSkipped: METRICS.officialSkipped,
         qualityRetries: METRICS.qualityRetries,
+        lastStream: METRICS.lastStream,
       },
       // official.stats 由另一模块维护，里面有多处原始 last*Error 文本；这里白名单重建，绝不直接回传。
       official: sanitizeOfficialStats(official.stats),
@@ -1464,6 +1548,18 @@ export function sanitizeOfficialStats(stats) {
       safe.device = sanitizeDeviceStats(value);
       continue;
     }
+    if (key === "lastFetch" && value && typeof value === "object") {
+      // 仅白名单数值与稳定通道名，便于定位起播慢在哪个取址通道。
+      const out = {};
+      for (const field of ["at", "totalMs", "preloadMs", "sdkMs", "currentAppTabMs", "currentAppMs"]) {
+        if (typeof value[field] === "number" && Number.isFinite(value[field])) out[field] = value[field];
+      }
+      // 分集 id 是超出 Number 安全范围的纯数字串：按字符串原样透出，不能转成数值丢尾数。
+      if (typeof value.id === "string" && /^\d{1,30}$/.test(value.id)) out.id = value.id;
+      if (typeof value.winner === "string" && /^[A-Za-z]{1,24}$/.test(value.winner)) out.winner = value.winner;
+      safe.lastFetch = out;
+      continue;
+    }
     // 其余字符串/对象不原样出站。
   }
   return safe;
@@ -1533,6 +1629,8 @@ const METRICS = {
   officialSkipped: 0,
   // 清晰度查询二次等待的次数：增长说明上游经常在 6–8s 才返回（而不是真的不可用）。
   qualityRetries: 0,
+  // 最近一次官方取流（模型 → 头部解析）耗时；只含数值、档位名与布尔命中标记。
+  lastStream: null,
 };
 
 const CACHE_MAX = 100;

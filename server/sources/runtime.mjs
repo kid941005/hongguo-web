@@ -413,6 +413,7 @@ export class SourceRuntime {
         ],
         env: workerEnv(),
         serialization: "advanced",
+        windowsHide: true,
         stdio: ["ignore", "ignore", "ignore", "ipc"],
       });
     } catch (error) {

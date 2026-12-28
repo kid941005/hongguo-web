@@ -203,6 +203,7 @@ export function createSdkPlayback(options = {}) {
         stats.spawned += 1;
         child = spawnImpl(python, args, {
           cwd: HERE,
+          windowsHide: true,
           env: { ...process.env, PYTHONUNBUFFERED: "1", PYTHONDONTWRITEBYTECODE: "1" },
           stdio: ["ignore", "pipe", "pipe"],
         });

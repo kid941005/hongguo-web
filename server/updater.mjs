@@ -396,7 +396,7 @@ function validateStagedSyntax(stagingRoot, files) {
   for (const item of files) {
     const full = path.join(stagingRoot, item.path.split("/").join(path.sep));
     if (/\.(?:mjs|cjs|js)$/i.test(item.path)) {
-      const result = spawnSync(process.execPath, ["--check", full], { timeout: 15000, encoding: "utf8" });
+      const result = spawnSync(process.execPath, ["--check", full], { timeout: 15000, encoding: "utf8", windowsHide: true });
       if (result.status !== 0) {
         const detail = String((result.stderr || result.error && result.error.message || "")).trim().slice(0, 500);
         throw err("UPDATE_BAD_PATCH", "补丁文件语法检查失败：" + item.path + (detail ? "（" + detail + "）" : ""));

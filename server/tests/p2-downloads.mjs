@@ -416,6 +416,49 @@ scenario('P2-11 保存磁盘失败可感知且不破坏旧状态', async () => {
   });
 });
 
+scenario('P2-11 状态文件替换遇短暂 EPERM 自动重试并落盘', async () => {
+  const kit = makeSpawnKit();
+  const catalog = catalogOf({ s4: { title: '重试落盘剧', episodes: [{ id: 'e1', name: '第一集' }] } });
+  const provider = successProvider({ e1: mp4Data('ONE') });
+  await withManager({ catalog, provider, kit }, async ({ manager, dir }) => {
+    const downloadsDir = path.join(dir, 'downloads');
+    const stateFile = path.join(downloadsDir, 'tasks.json');
+    const original = fsp.rename;
+    let transientLeft = 3;
+    let transientSeen = 0;
+    fsp.rename = async function patchedRename(from, to) {
+      if (String(to) === stateFile && transientLeft > 0) {
+        transientLeft -= 1;
+        transientSeen += 1;
+        const error = new Error('模拟 Windows 并发读取占用 EPERM');
+        error.code = 'EPERM';
+        throw error;
+      }
+      return original.call(this, from, to);
+    };
+    try {
+      const task = await manager.create({ source: 'hongguo', id: 's4', mode: 'episodes', episodes: [0], quality: 'auto' });
+      await waitUntil(() => manager.get(task.id).status === 'done', '重试后任务完成');
+      await waitUntil(async () => {
+        try {
+          const snapshot = JSON.parse(await fsp.readFile(stateFile, 'utf8'));
+          const onDisk = snapshot.tasks.find((item) => item.id === task.id);
+          return !!onDisk && onDisk.status === 'done';
+        } catch {
+          return false;
+        }
+      }, 'EPERM 重试后 done 最终状态写入 tasks.json');
+      check(transientSeen === 3, '应经历 3 次 EPERM 重试，实际 ' + transientSeen);
+      const saveError = manager.list().saveError;
+      check(!saveError, '重试成功后不应暴露保存告警，实际 ' + JSON.stringify(saveError));
+      const names = await fsp.readdir(downloadsDir);
+      check(!names.some((name) => name.endsWith('.tmp')), '重试成功后不应残留 .tmp：' + names.join(','));
+    } finally {
+      fsp.rename = original;
+    }
+  });
+});
+
 scenario('P2-11 完成态 retry 拒绝且同 series 活跃时 failed retry 返回 BUSY', async () => {
   const kit = makeSpawnKit();
   const catalog = catalogOf({

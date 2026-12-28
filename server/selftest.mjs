@@ -528,7 +528,7 @@ eq(v5Rejected, true, "V5 缺少 cdid 时拒绝签名");
 section("官方取址计划（officialFetchPlan）");
 
 const planDefault = officialFetchPlan({ currentAppMode: "1", sdkAvailable: true });
-eq(planDefault.order.join(","), "preload,sdk,currentAppTab,currentApp,signed", "默认顺序 preload → SDK → video_tab(1080P) → currentApp(720P) → 旧签名链");
+eq(planDefault.order.join(","), "currentAppTab,preload,sdk,currentApp,signed", "默认顺序 video_tab(1080P 最快) → preload → SDK → currentApp(720P) → 旧签名链");
 eq(planDefault.firstCurrentApp, false, "默认不把 currentApp 提前");
 eq(planDefault.currentApp, true, "默认启用 currentApp");
 eq(planDefault.currentAppTab, true, "默认启用 currentApp 的 video_tab（1080P）");

@@ -30,6 +30,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
     const { spawn } = await import("node:child_process");
     const child = spawn(process.execPath, [path.join(ROOT, "server", "start.mjs"), ...process.argv.slice(2)], {
       stdio: "inherit",
+      windowsHide: true,
       env: process.env,
     });
     for (const signal of ["SIGTERM", "SIGINT", "SIGHUP"]) {

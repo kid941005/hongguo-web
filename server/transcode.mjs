@@ -537,7 +537,10 @@ const HEAD_MAX = 8 * 1024 * 1024;
 
 export async function stageHevcStream(stream, signal) {
   throwIfAborted(signal);
+  // 首块只取 512KB：若 moov + mdat 盒头都在这一块内，比固定读 1MB 更早开始编码；
+  // 若 moov 超出首块，后续仍按 1MB 读，最多多一次 Range 请求。
   const CH = 1024 * 1024;
+  const FIRST_CH = 512 * 1024;
   const total = Number(stream.total) || 0;
   if (!total) throw new Error("分片总长为 0");
   if (total > MAX_INPUT) throw fail("SOURCE_OOM", "该集文件过大，超出转码上限（" + MAX_INPUT + " 字节）");
@@ -576,7 +579,7 @@ export async function stageHevcStream(stream, signal) {
   };
   while (got < total && got < HEAD_MAX) {
     throwIfAborted(signal);
-    const end = Math.min(got + CH - 1, total - 1);
+    const end = Math.min(got + (got === 0 ? FIRST_CH : CH) - 1, total - 1);
     const part = await stream.chunk(got, end, { signal });
     throwIfAborted(signal);
     parts.push(part);

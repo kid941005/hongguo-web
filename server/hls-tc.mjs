@@ -52,11 +52,23 @@ const ROOT = process.env.HLS_TC_ROOT
   : path.join(os.tmpdir(), "hg-hls", INSTANCE_ID);
 const SEGMENT_RE = /^seg_\d{5}\.m4s$/;
 const INIT_NAME = "init.mp4";
+// 跨重启的转码结果磁盘缓存：独立于 ROOT 下的临时任务目录，stopAll/shutdown 不会删除，
+// 新进程启动后同一 epId+quality 可直接复用已完成的 HLS 文件（新 gen），无需重新取流/转码。
+// 可用 HLS_TC_CACHE_DIR 指定目录；HLS_TC_CACHE_TTL_MS 控制有效期；HLS_TC_CACHE_MAX_BYTES=0 可关闭。
+const DISK_CACHE_VERSION = 1;
+const DISK_CACHE_DIR = process.env.HLS_TC_CACHE_DIR
+  ? path.resolve(String(process.env.HLS_TC_CACHE_DIR))
+  : path.join(path.resolve(process.env.DATA_DIR || path.join(HERE, "..", "data")), "hls-cache");
+const DISK_CACHE_TTL_MS = Math.floor(envNumber("HLS_TC_CACHE_TTL_MS", 24 * 60 * 60 * 1000, 60 * 1000, 30 * 24 * 60 * 60 * 1000));
+const DISK_CACHE_MAX_BYTES = Math.floor(envNumber("HLS_TC_CACHE_MAX_BYTES", 2 * 1024 * 1024 * 1024, 0, 1024 * 1024 * 1024 * 1024));
+const DISK_STATS = { hits: 0, misses: 0, publishes: 0, errors: 0, expired: 0, evictions: 0 };
 const jobs = new Map();
 let running = 0;
 let shuttingDown = false;
 let sweeper = null;
 const STATS = { started: 0, done: 0, failed: 0, cancelled: 0, encoderFallbacks: 0, lastError: "", lastAt: 0 };
+// 最近一个任务的阶段耗时（毫秒），用于定位起播瓶颈；只保留数值与档位名。
+let lastTimings = null;
 
 export function hlsTranscodeRoot() {
   return ROOT;
@@ -102,11 +114,30 @@ export function hlsTranscodeStats() {
     const child = job.child;
     if (child && child.pid && child.exitCode === null && child.signalCode === null) livePids.push(child.pid);
   }
-  return { available: transcodeAvailable(), active: running, jobs: jobs.size, queued: Array.from(jobs.values()).filter((job) => job.state === "preparing" && !job.slotHeld).length, limit: MAX_CONCURRENT, queueWaitMs: QUEUE_WAIT_MS, ttlMs: TTL_MS, jobTimeoutMs: JOB_TIMEOUT_MS, idleMs: IDLE_MS, shuttingDown, livePids, ...STATS };
+  return { available: transcodeAvailable(), active: running, jobs: jobs.size, queued: Array.from(jobs.values()).filter((job) => job.state === "preparing" && !job.slotHeld).length, limit: MAX_CONCURRENT, queueWaitMs: QUEUE_WAIT_MS, ttlMs: TTL_MS, jobTimeoutMs: JOB_TIMEOUT_MS, idleMs: IDLE_MS, shuttingDown, livePids, ...STATS, diskCache: { ...DISK_STATS, ttlMs: DISK_CACHE_TTL_MS, maxBytes: DISK_CACHE_MAX_BYTES }, lastTimings };
+}
+
+// 磁盘缓存目录统计（按需扫描，不放进高频 hlsTranscodeStats 热路径）。
+export function hlsDiskCacheStats() {
+  const out = { dir: DISK_CACHE_DIR, version: DISK_CACHE_VERSION, ttlMs: DISK_CACHE_TTL_MS, maxBytes: DISK_CACHE_MAX_BYTES, entries: 0, bytes: 0, ...DISK_STATS };
+  let entries = [];
+  try { entries = fs.readdirSync(DISK_CACHE_DIR, { withFileTypes: true }); } catch { return out; }
+  for (const entry of entries) {
+    if (!entry.isDirectory() || entry.name.startsWith(".tmp-")) continue;
+    try {
+      const meta = JSON.parse(fs.readFileSync(path.join(DISK_CACHE_DIR, entry.name, "meta.json"), "utf8"));
+      if (meta && meta.version === DISK_CACHE_VERSION) { out.entries += 1; out.bytes += Number(meta.bytes) || 0; }
+    } catch { /* 损坏目录由 sweep 清理 */ }
+  }
+  return out;
 }
 
 function jobKey(epId, quality) {
   return String(epId) + "-" + String(quality);
+}
+
+function safeJobKey(key) {
+  return key.replace(/[^A-Za-z0-9_.-]/g, "_");
 }
 
 // 访问刷新：HEAD 清单、GET 清单与分片都算活跃，同时推进 lastAccess 与 touched，供 idle 与 TTL 使用；失败任务不再续命。
@@ -193,12 +224,206 @@ function releaseSlot(job) {
   job.touched = Date.now();
 }
 
+function timingSnapshot(job, phase) {
+  const t = job.timings || {};
+  const base = job.startedAt;
+  const span = (from, to) => (Number.isFinite(t[from]) && Number.isFinite(t[to]) ? t[to] - t[from] : -1);
+  return {
+    phase,
+    at: Date.now(),
+    epId: /^\d{1,30}$/.test(String(job.epId)) ? job.epId : "",
+    quality: String(job.quality || ""),
+    cacheHit: Boolean(t.cacheHit),
+    diskCacheHit: Boolean(job.diskCacheHit),
+    slotWaitMs: Number.isFinite(t.slotAt) ? t.slotAt - base : -1,
+    streamMs: span("slotAt", "streamAt"),
+    stageMs: span("streamAt", "stageAt"),
+    spawnMs: span("stageAt", "spawnAt"),
+    firstSegmentMs: span("spawnAt", "firstSegmentAt"),
+    firstSegmentTotalMs: Number.isFinite(t.firstSegmentAt) ? t.firstSegmentAt - base : -1,
+    doneMs: Number.isFinite(t.doneAt) ? t.doneAt - base : -1,
+    headBytes: Number.isFinite(t.headBytes) ? t.headBytes : -1,
+  };
+}
+
+function markFirstSegment(job) {
+  if (!job || Number.isFinite(job.timings && job.timings.firstSegmentAt)) return;
+  if (!job.timings) job.timings = {};
+  job.timings.firstSegmentAt = Date.now();
+  lastTimings = timingSnapshot(job, "first-segment");
+  logJob(job.logger, { event: "hls_first_segment", ...lastTimings });
+}
+
 function logJob(logger, payload) {
   if (typeof logger !== "function") return;
   try { logger(payload); } catch { /* 日志回调不能影响槽位释放 */ }
 }
 
-async function createJob({ provider, epId, quality, logger, cache = null, spawnImpl = null }) {
+// 注入 spawnImpl 的测试默认不读写持久缓存（避免假的转码输出污染真实缓存，也不改变既有“重建必须 spawn”的断言）；
+// 传 diskCache:true 可显式启用，用于验证跨实例复用。
+function diskCacheAllowed(diskCache, spawnImpl) {
+  if (DISK_CACHE_MAX_BYTES <= 0) return false;
+  if (diskCache === false) return false;
+  if (diskCache === true) return true;
+  return typeof spawnImpl !== "function";
+}
+
+// 读取并严格校验一个缓存条目：版本/分片时长/剧集/档位必须匹配，清单与它引用的全部分片及 init 必须存在且非空。
+function readDiskCacheEntry(epId, quality) {
+  const key = safeJobKey(jobKey(epId, quality));
+  const dir = path.join(DISK_CACHE_DIR, key);
+  try {
+    const meta = JSON.parse(fs.readFileSync(path.join(dir, "meta.json"), "utf8"));
+    if (!meta || meta.version !== DISK_CACHE_VERSION || meta.segmentSec !== SEGMENT_SEC) return null;
+    if (String(meta.epId) !== String(epId) || String(meta.quality) !== String(quality)) return null;
+    if (!Number.isFinite(meta.completedAt) || !Number.isFinite(meta.lastAccess)) return null;
+    const initStat = fs.statSync(path.join(dir, INIT_NAME));
+    if (!initStat.isFile() || initStat.size <= 0) return null;
+    const playlist = fs.readFileSync(path.join(dir, "index.m3u8"), "utf8");
+    const lines = playlist.split(/\r?\n/).map((line) => line.trim()).filter((line) => line && line.charAt(0) !== "#");
+    if (!lines.length) return null;
+    for (const line of lines) {
+      // 清单只允许纯分片文件名：带路径/URL 的行一律视为损坏条目，避免把外部地址带进播放列表。
+      if (!SEGMENT_RE.test(line)) return null;
+      const stat = fs.statSync(path.join(dir, line));
+      if (!stat.isFile() || stat.size <= 0) return null;
+    }
+    return { dir, key, meta };
+  } catch {
+    return null;
+  }
+}
+
+function writeMetaAtomic(dir, meta) {
+  const target = path.join(dir, "meta.json");
+  const tmp = target + ".tmp-" + process.pid + "-" + randomBytes(4).toString("hex");
+  try {
+    fs.writeFileSync(tmp, JSON.stringify(meta));
+    fs.renameSync(tmp, target);
+  } catch {
+    try { fs.rmSync(tmp, { force: true }); } catch { /* ignore */ }
+    try { fs.writeFileSync(target, JSON.stringify(meta)); } catch { /* 访问时间更新失败不影响命中 */ }
+  }
+}
+
+// 发布：把已完成的临时任务文件复制到 CACHE_ROOT/.tmp-*，写 meta 后原子改名成最终条目。
+// 任何失败只记录计数，不影响已完成的转码播放（临时目录仍可用到 TTL/stopAll）。
+async function publishDiskCache(job) {
+  if (!job.diskCacheEnabled || job.persistent || job.state !== "done" || DISK_CACHE_MAX_BYTES <= 0) return;
+  let names = [];
+  try {
+    names = fs.readdirSync(job.dir).filter((name) => name === "index.m3u8" || name === INIT_NAME || SEGMENT_RE.test(name));
+  } catch {
+    return;
+  }
+  if (!names.includes("index.m3u8") || !names.includes(INIT_NAME) || !names.some((name) => SEGMENT_RE.test(name))) return;
+  fs.mkdirSync(DISK_CACHE_DIR, { recursive: true });
+  const key = safeJobKey(job.key);
+  const finalDir = path.join(DISK_CACHE_DIR, key);
+  const tmpDir = path.join(DISK_CACHE_DIR, ".tmp-" + process.pid + "-" + job.gen.slice(0, 16));
+  try {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+    fs.mkdirSync(tmpDir, { recursive: true });
+    let bytes = 0;
+    for (const name of names) {
+      const src = path.join(job.dir, name);
+      const dst = path.join(tmpDir, name);
+      await fs.promises.copyFile(src, dst);
+      bytes += fs.statSync(dst).size;
+    }
+    const now = Date.now();
+    const meta = {
+      version: DISK_CACHE_VERSION,
+      epId: job.epId,
+      quality: job.quality,
+      encoder: job.encoder || "",
+      segmentSec: SEGMENT_SEC,
+      completedAt: now,
+      lastAccess: now,
+      bytes,
+      files: names.length,
+    };
+    writeMetaAtomic(tmpDir, meta);
+    // 期间若已有别的实例发布了有效条目则保留它；损坏/过期条目替换掉。
+    if (readDiskCacheEntry(job.epId, job.quality)) {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+      return;
+    }
+    if (fs.existsSync(finalDir)) fs.rmSync(finalDir, { recursive: true, force: true });
+    fs.renameSync(tmpDir, finalDir);
+    DISK_STATS.publishes += 1;
+    sweepDiskCache();
+  } catch (error) {
+    DISK_STATS.errors += 1;
+    try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch { /* ignore */ }
+  }
+}
+
+// 按有效期与总大小 LRU 回收磁盘缓存；正被内存任务引用的条目（命中后正在播放）不删。
+function sweepDiskCache(now = Date.now()) {
+  if (DISK_CACHE_MAX_BYTES <= 0) return;
+  let entries = [];
+  try { entries = fs.readdirSync(DISK_CACHE_DIR, { withFileTypes: true }); } catch { return; }
+  const referenced = new Set();
+  for (const job of jobs.values()) if (job.persistent && job.dir) referenced.add(path.resolve(job.dir));
+  const kept = [];
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue;
+    const full = path.join(DISK_CACHE_DIR, entry.name);
+    if (entry.name.startsWith(".tmp-")) {
+      try {
+        const st = fs.statSync(full);
+        if (now - st.mtimeMs > 10 * 60 * 1000) fs.rmSync(full, { recursive: true, force: true });
+      } catch { /* ignore */ }
+      continue;
+    }
+    let meta = null;
+    try { meta = JSON.parse(fs.readFileSync(path.join(full, "meta.json"), "utf8")); } catch { /* 损坏 */ }
+    const valid = meta && meta.version === DISK_CACHE_VERSION && meta.segmentSec === SEGMENT_SEC
+      && Number.isFinite(meta.completedAt) && Number.isFinite(meta.lastAccess);
+    if (!valid) {
+      if (!referenced.has(path.resolve(full))) {
+        try { fs.rmSync(full, { recursive: true, force: true }); } catch { /* 下次再清 */ }
+      }
+      continue;
+    }
+    if (now - meta.lastAccess > DISK_CACHE_TTL_MS && !referenced.has(path.resolve(full))) {
+      try { fs.rmSync(full, { recursive: true, force: true }); DISK_STATS.expired += 1; } catch { /* ignore */ }
+      continue;
+    }
+    kept.push({ dir: full, meta });
+  }
+  kept.sort((a, b) => a.meta.lastAccess - b.meta.lastAccess);
+  let total = kept.reduce((sum, item) => sum + (Number(item.meta.bytes) || 0), 0);
+  for (const item of kept) {
+    if (total <= DISK_CACHE_MAX_BYTES) break;
+    if (referenced.has(path.resolve(item.dir))) continue;
+    try {
+      fs.rmSync(item.dir, { recursive: true, force: true });
+      total -= Number(item.meta.bytes) || 0;
+      DISK_STATS.evictions += 1;
+    } catch { /* ignore */ }
+  }
+}
+
+function initDiskCache() {
+  if (DISK_CACHE_MAX_BYTES <= 0) return;
+  try { fs.mkdirSync(DISK_CACHE_DIR, { recursive: true }); } catch { return; }
+  // 启动时只清理超过 10 分钟的 .tmp-* 半成品：同机滚动重启或共享 DATA_DIR 的其它进程可能正在发布，
+  // 不能按名字删掉它们正在写入的目录；更近的残留交给 sweepDiskCache 到期回收。
+  try {
+    for (const entry of fs.readdirSync(DISK_CACHE_DIR, { withFileTypes: true })) {
+      if (!entry.isDirectory() || !entry.name.startsWith(".tmp-")) continue;
+      const full = path.join(DISK_CACHE_DIR, entry.name);
+      try {
+        if (Date.now() - fs.statSync(full).mtimeMs > 10 * 60 * 1000) fs.rmSync(full, { recursive: true, force: true });
+      } catch { /* 另一个实例刚删除或正在使用，忽略 */ }
+    }
+  } catch { /* ignore */ }
+  sweepDiskCache();
+}
+
+async function createJob({ provider, epId, quality, logger, cache = null, spawnImpl = null, diskCache = undefined }) {
   if (shuttingDown) {
     const closing = fail("BUSY", "服务正在关闭，转码不可用");
     closing.retryAfter = 3;
@@ -225,10 +450,59 @@ async function createJob({ provider, epId, quality, logger, cache = null, spawnI
       return existing;
     }
   }
+  const diskAllowed = diskCacheAllowed(diskCache, spawnImpl);
+  if (diskAllowed) {
+    const cached = readDiskCacheEntry(epId, quality);
+    const now = Date.now();
+    if (cached && now - cached.meta.lastAccess <= DISK_CACHE_TTL_MS) {
+      DISK_STATS.hits += 1;
+      writeMetaAtomic(cached.dir, { ...cached.meta, lastAccess: now });
+      const controller = new AbortController();
+      const job = {
+        key,
+        gen: randomBytes(18).toString("base64url"),
+        epId: String(epId),
+        quality: String(quality),
+        dir: cached.dir,
+        playlist: path.join(cached.dir, "index.m3u8"),
+        state: "done",
+        error: "",
+        touched: now,
+        lastAccess: now,
+        startedAt: now,
+        child: null,
+        cancelled: false,
+        cancelKind: "",
+        cancelReason: "",
+        controller,
+        slotHeld: false,
+        released: true,
+        spawnImpl: null,
+        dirRemoved: false,
+        logger: typeof logger === "function" ? logger : null,
+        // firstSegmentAt 留给 waitForPlaylist→markFirstSegment 打点，lastTimings 才能反映这次命中。
+        timings: { doneAt: now },
+        persistent: true,
+        diskCacheHit: true,
+        diskCacheEnabled: true,
+        diskCacheKey: cached.key,
+      };
+      job.encoder = cached.meta.encoder || encInfo.active;
+      if (encInfo.configured !== encInfo.active) STATS.encoderFallbacks += 1;
+      jobs.set(key, job);
+      job.promise = Promise.resolve();
+      return job;
+    }
+    if (cached) {
+      // 超过缓存有效期的条目不再复用，顺手删掉；本轮按 miss 重新转码。
+      try { fs.rmSync(cached.dir, { recursive: true, force: true }); DISK_STATS.expired += 1; } catch { /* ignore */ }
+    }
+    DISK_STATS.misses += 1;
+  }
   fs.mkdirSync(ROOT, { recursive: true });
   // 每个任务独占一个目录：即使旧任务目录还没来得及异步删除，新任务也不会写入/移除别人的分片。
   // 目录名内含创建进程 pid，供下次启动只回收已死亡进程的遗留目录。
-  const safeKey = key.replace(/[^A-Za-z0-9_.-]/g, "_");
+  const safeKey = safeJobKey(key);
   const dir = fs.mkdtempSync(path.join(ROOT, safeKey + "-p" + process.pid + "-"));
   const controller = new AbortController();
   const job = {
@@ -254,6 +528,12 @@ async function createJob({ provider, epId, quality, logger, cache = null, spawnI
     released: false,
     spawnImpl: typeof spawnImpl === "function" ? spawnImpl : null,
     dirRemoved: false,
+    logger: typeof logger === "function" ? logger : null,
+    timings: {},
+    persistent: false,
+    diskCacheHit: false,
+    diskCacheEnabled: diskAllowed,
+    diskCacheKey: safeKey,
   };
   job.encoder = encInfo.active;
   if (encInfo.configured !== encInfo.active) STATS.encoderFallbacks += 1;
@@ -284,7 +564,9 @@ function runFfmpeg(job, args, staged) {
     try {
       const streaming = Boolean(staged && staged.kind === "hevc-stream");
       const spawnFn = typeof job.spawnImpl === "function" ? job.spawnImpl : spawn;
-      child = spawnFn(FFMPEG, args, { cwd: job.dir, stdio: [streaming ? "pipe" : "ignore", "ignore", "pipe"] });
+      child = spawnFn(FFMPEG, args, { cwd: job.dir, windowsHide: true, stdio: [streaming ? "pipe" : "ignore", "ignore", "pipe"] });
+      if (!job.timings) job.timings = {};
+      job.timings.spawnAt = Date.now();
     } catch (error) {
       return finish(false, "转码进程启动失败：" + String((error && error.message) || error));
     }
@@ -322,6 +604,7 @@ async function runJob(job, { provider, logger, cache = null }) {
     }, JOB_TIMEOUT_MS);
     if (deadlineTimer.unref) deadlineTimer.unref();
     await acquireSlot(job);
+    job.timings.slotAt = Date.now();
     throwIfCancelled(job);
     // 解密缓存里已经有完整文件时，转码直接读本地，不再重复取址/解密；没有才回上游。
     // F02：缓存命中还必须与本次转码请求的编码/真实档位匹配（例如 720p 任务命中的 compat/h264 360p
@@ -336,6 +619,7 @@ async function runJob(job, { provider, logger, cache = null }) {
       return false;
     };
     let stream = null;
+    let cacheHit = false;
     if (cache) {
       try {
         stream = await raceAbort(Promise.resolve().then(() => cache.open(job.epId, job.quality)), signal);
@@ -344,10 +628,13 @@ async function runJob(job, { provider, logger, cache = null }) {
         stream = null;
       }
       if (stream && !sourceUsable(stream)) stream = null;
+      if (stream) cacheHit = true;
     }
     if (!stream) {
       stream = await raceAbort(Promise.resolve().then(() => provider.stream(job.epId, { quality: job.quality, signal })), signal);
     }
+    job.timings.streamAt = Date.now();
+    job.timings.cacheHit = cacheHit;
     throwIfCancelled(job);
     const codec = String(stream.codec || "").trim().toLowerCase();
     const actualQuality = String(stream.quality ?? stream.actual ?? "").trim().toLowerCase();
@@ -374,6 +661,8 @@ async function runJob(job, { provider, logger, cache = null }) {
       throwIfCancelled(job);
       if (!staged) staged = await raceStage(() => stageHevcInput(stream, signal), signal);
     }
+    job.timings.stageAt = Date.now();
+    job.timings.headBytes = Number(staged && (staged.headLen || staged.bytesIn)) || 0;
     throwIfCancelled(job);
     job.state = "running";
     // 每 SEGMENT_SEC 秒一个分片，并强制在同样整数倍处插关键帧——否则 x264 默认 GOP 会让分片忽长忽短，
@@ -395,9 +684,15 @@ async function runJob(job, { provider, logger, cache = null }) {
     if (!result.ok) throw new Error(result.message || "转码失败");
     job.state = "done";
     job.error = "";
+    job.timings.doneAt = Date.now();
     STATS.done += 1;
     STATS.lastAt = Date.now();
-    logJob(logger, { event: "hls_transcode_done", epId: job.epId, quality: job.quality, encoder: job.encoder });
+    if (Number.isFinite(job.timings.firstSegmentAt)) lastTimings = timingSnapshot(job, "done");
+    // 先发布持久缓存（最佳努力），再记完成日志；发布失败不影响本次播放，也不改 job.state。
+    if (job.diskCacheEnabled) {
+      try { await publishDiskCache(job); } catch { DISK_STATS.errors += 1; }
+    }
+    logJob(logger, { event: "hls_transcode_done", epId: job.epId, quality: job.quality, encoder: job.encoder, timings: timingSnapshot(job, "done") });
   } catch (error) {
     if (job.cancelKind === "idle" || job.cancelled) {
       job.state = "failed";
@@ -437,13 +732,14 @@ function waitForPlaylist(job, timeoutMs) {
       if (job.state === "failed") return resolve(false);
       try {
         const text = fs.readFileSync(job.playlist, "utf8");
-        if (text.indexOf(".m4s") !== -1) return resolve(true);
+        if (text.indexOf(".m4s") !== -1) { markFirstSegment(job); return resolve(true); }
       } catch {
         /* 清单还没写出来 */
       }
-      if (job.state === "done") return resolve(fs.existsSync(job.playlist));
+      if (job.state === "done") { if (fs.existsSync(job.playlist)) markFirstSegment(job); return resolve(fs.existsSync(job.playlist)); }
       if (Date.now() - started >= timeoutMs) return resolve(false);
-      setTimeout(tick, 120);
+      // 首片落盘到清单响应之间不应再白等一个长轮询周期：30ms 粒度最多多等约 30ms，也压低平均等待。
+      setTimeout(tick, 30);
     };
     tick();
   });
@@ -492,7 +788,7 @@ function servePlaylistHead({ epId, quality, res }) {
 }
 
 // GET /api/tc/:epId/:q/index.m3u8 —— 返回（并在需要时启动）该档位的转码清单。
-export async function serveTranscodePlaylist({ provider, epId, quality, req, res, logger, authSuffix = "", cache = null, spawnImpl = null, transcodeReady = false }) {
+export async function serveTranscodePlaylist({ provider, epId, quality, req, res, logger, authSuffix = "", cache = null, spawnImpl = null, transcodeReady = false, diskCache = undefined }) {
   if (req.method === "HEAD") {
     if (!QUALITIES.has(String(quality))) throw fail("BAD_INPUT", "清晰度参数无效");
     if (!/^\d{1,30}$/.test(String(epId))) throw fail("BAD_INPUT", "剧集 id 无效");
@@ -502,7 +798,7 @@ export async function serveTranscodePlaylist({ provider, epId, quality, req, res
   const available = transcodeReady === true ? true : await ensureTranscodeAvailable();
   checkParams(req, quality, transcodeReady, available);
   if (!/^\d{1,30}$/.test(String(epId))) throw fail("BAD_INPUT", "剧集 id 无效");
-  const job = await createJob({ provider, epId, quality, logger, cache, spawnImpl });
+  const job = await createJob({ provider, epId, quality, logger, cache, spawnImpl, diskCache });
   touchJob(job);
   const ok = await waitForPlaylist(job, job.state === "done" ? 2000 : FIRST_SEGMENT_WAIT_MS);
   if (!ok) {
@@ -719,6 +1015,11 @@ export async function stopAllHlsTranscode(reason = "shutdown") {
   let removedDirs = 0;
   for (const [key, job] of Array.from(jobs)) {
     if (job.state === "preparing" || job.state === "running") continue;
+    if (job.persistent) {
+      // 持久缓存命中任务：只回收内存表项，磁盘缓存目录由自己的 TTL/LRU 管理，stopAll/shutdown 不删。
+      if (jobs.get(key) === job) jobs.delete(key);
+      continue;
+    }
     try {
       fs.rmSync(job.dir, { recursive: true, force: true });
       removedDirs += 1;
@@ -761,11 +1062,19 @@ sweeper = setInterval(() => {
       continue; // 等 runJob finally 归零 running，再按 TTL 清理目录
     }
     if (now - lastSeen < TTL_MS) continue;
+    if (job.persistent) {
+      // 命中磁盘缓存的任务到期只清内存表项；磁盘条目仍按 DISK_CACHE_TTL_MS/LRU 保留，可被下次请求瞬间重新命中。
+      jobs.delete(key);
+      continue;
+    }
     fs.rm(job.dir, { recursive: true, force: true }, () => {});
     jobs.delete(key);
   }
+  sweepDiskCache(now);
 }, SWEEP_INTERVAL_MS);
 if (sweeper.unref) sweeper.unref();
 
 // 启动清理只针对本实例 ROOT 下已死亡进程的任务目录；其他实例根目录/活跃进程目录不动。
 cleanupStaleHlsDirs();
+// 磁盘缓存初始化：清理异常退出留下的 .tmp-* 半成品，并按 TTL/大小回收旧条目。
+initDiskCache();

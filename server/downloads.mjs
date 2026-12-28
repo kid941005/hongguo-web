@@ -59,6 +59,22 @@ function canceledError() {
   return error;
 }
 
+// Windows 上目标文件被并发读取、杀软或索引器短暂占用时，覆盖式 rename 会返回 EPERM/EBUSY/EACCES。
+// 状态文件采用有限退避重试完成原子替换；仍失败则抛给上层，由保存机制暴露错误并保留旧快照。
+const REPLACE_RETRY_CODES = new Set(["EPERM", "EACCES", "EBUSY"]);
+const REPLACE_RETRY_DELAYS_MS = [10, 20, 40, 80, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100];
+async function replaceFileWithRetry(from, to) {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      await fsp.rename(from, to);
+      return;
+    } catch (error) {
+      if (!REPLACE_RETRY_CODES.has(error && error.code) || attempt >= REPLACE_RETRY_DELAYS_MS.length) throw error;
+      await new Promise((resolve) => setTimeout(resolve, REPLACE_RETRY_DELAYS_MS[attempt]));
+    }
+  }
+}
+
 // 解析 ffprobe 的帧率分数（如 "30000/1001"）；无效或 0/0 返回 0。
 function parseFps(video) {
   for (const raw of [video && video.avg_frame_rate, video && video.r_frame_rate]) {
@@ -295,7 +311,7 @@ export function createDownloads({
       } finally {
         await handle.close();
       }
-      await fsp.rename(tmp, settingsFile);
+      await replaceFileWithRetry(tmp, settingsFile);
     } catch (error) {
       await fsp.rm(tmp, { force: true }).catch(() => {});
       reportSaveError("set_settings", error);
@@ -335,7 +351,7 @@ export function createDownloads({
       } finally {
         await handle.close();
       }
-      await fsp.rename(tmp, stateFile);
+      await replaceFileWithRetry(tmp, stateFile);
     } catch (error) {
       await fsp.rm(tmp, { force: true }).catch(() => {});
       throw error;

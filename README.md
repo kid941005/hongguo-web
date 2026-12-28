@@ -97,7 +97,7 @@ curl -s http://localhost:8787/health
 正常返回：
 
 ```json
-{"service":"hongguo-web","ok":true,"version":"0.21.0","active":"hongguo","sources":5,"accounts":true,"tokenRequired":true,"update":{"available":false,"version":""}}
+{"service":"hongguo-web","ok":true,"version":"0.22.0","active":"hongguo","sources":5,"accounts":true,"tokenRequired":true,"update":{"available":false,"version":""}}
 ```
 
 也可以跑仓库自带的冒烟脚本（健康、源列表、首页、猜你喜欢、通道探针，并在未设 `TOKEN` 的只读实例上校验 `/api/metrics` 拒绝未带或伪造 `X-Forwarded-For` 的请求）：
@@ -337,7 +337,7 @@ GitHub 未认证 API 按出口 IP 限 60 次/小时；即使走不消耗 API 配
 | 关闭官方 SDK 取址 | `HONGGUO_SDK_PLAYBACK: "0"` |
 | 允许代理内网媒体 | 同时设 `ALLOW_PRIVATE_MEDIA: "1"` 与 `MEDIA_PRIVATE_ALLOWLIST`（如 `192.168.1.20,media.example.com` 或 `.example.com`）；默认拒绝，只开总开关不配白名单仍全部拒绝（防 SSRF） |
 | 改时区 | `TZ: "Asia/Shanghai"` |
-| 固定版本 | 镜像改成 `:0.21.0` |
+| 固定版本 | 镜像改成 `:0.22.0` |
 | 开启在线热更新 | 设置 → 系统设置；补丁源默认取镜像内 `UPDATE_REPO` 指向的 GitHub Releases |
 
 <details>
@@ -441,8 +441,13 @@ docker compose -f compose.host.yaml -f compose.gpu.yaml up -d
 | HLS_TC_IDLE_MS | 300000 | 无人观看自动取消阈值（默认 5 分钟，最小 20000）；回收后再次请求清单或分片会按需自动重建同一转码任务，不再直接裸 404 |
 | HLS_TC_FIRST_SEGMENT_WAIT_MS | 25000 | 请求清单时等待首个分片就绪的最长毫秒数（最小 50）；超时返回 `BUSY` 与 `retryAfter`，任务继续保留供重试 |
 | HLS_TC_SWEEP_INTERVAL_MS | 15000 | 空闲取消与过期任务清扫间隔（毫秒，最小 10） |
+| HLS_TC_CACHE_DIR | `DATA_DIR/hls-cache` | 已完成转码产物的跨重启持久缓存目录（独立于临时任务目录，停服/重启不删除） |
+| HLS_TC_CACHE_TTL_MS | 86400000 | 持久转码缓存有效期（默认 24 小时，范围 60 秒–30 天）；命中会刷新最近访问时间 |
+| HLS_TC_CACHE_MAX_BYTES | 2147483648 | 持久转码缓存总量上限（默认 2GB，按最近访问时间 LRU 回收；`0` 关闭持久缓存） |
 
 已落盘的初始化段与分片按不可变内容提供，支持 `ETag`/`304`、`Range`/`206`/`416`、`HEAD` 与私有长期缓存；清单请求与真实存在的分片请求才会刷新任务活跃时间，反复请求不存在分片不能绕过无人观看回收。转码任务被空闲回收或产物过期后，只要最近一次清单请求的上下文仍在，再次请求该档位清单或分片会按需自动重建同一任务（无需手动清缓存或重开页面）。
+
+完整转码结束的剧集会原子发布到独立的持久 HLS 缓存（默认 `DATA_DIR/hls-cache/<集id>-<档位>`，单集占用取决于档位与时长，受 `HLS_TC_CACHE_TTL_MS` 与 `HLS_TC_CACHE_MAX_BYTES` 约束）。进程重启或内存任务回收后，同集同档直接复用磁盘上的清单、初始化段与分片，不重新取流、不启动 ffmpeg；每次命中生成新的代次，旧 URL 不复用。缓存键只含集 id 与档位，上游内容替换后如需立即重转请清空该缓存目录；当前实例仍引用的条目不会被 LRU 删除。
 
 ffmpeg 可用性、硬编码器（QSV/VAAPI/NVENC）探测均为异步单飞（并发调用共享同一个探测子进程，不再 `execFileSync` 阻塞事件循环）；`/api/play` 与转码清单请求会 `await` 真实探测结果，`/health` 只读已缓存结果（未完成时标记 pending 并暂报配置值），`HEAD` 不触发转码或探测。
 
@@ -766,7 +771,7 @@ hongguo-web/
 - **上游接口会变**：2026-11 起部分纯 HTTP 签名链路对匿名设备返回 200 空正文。本服务优先走官方 SDK v5，再走 currentApp 的 video_tab / 单集，最后才是旧链。SDK 首次取址需下载约 5.4MB 素材，约多花 3–5 秒。
 - **Windows Docker Desktop**：部分 WSL2 NAT 环境无法完成到 `log.snssdk.com` 的 TLS 握手；v0.14.35 起会自动改走 currentApp video_tab，仍可拿 1080P。
 - **替代源依赖同名剧**：按标题相似度跨源匹配；红果独播剧、译名差异大的剧通常找不到候选。
-- **解密缓存**：只缓存内置红果完整分集，第三方 JS 源与转码产物不进入；默认最多 30 集 / 2GB / 24 小时。
+- **解密缓存**：只缓存内置红果完整分集，第三方 JS 源与转码产物不进入；默认最多 30 集 / 2GB / 24 小时。HLS 转码产物另有独立的持久磁盘缓存（见「服务端转码」的 `HLS_TC_CACHE_*`），两者不要混淆。
 - **账号数据库**：`DATA_DIR/hongguo.db`；备份直接拷这个文件（建议先停容器）。
 - **剧集元数据缓存**：列表/搜索/推荐的卡片标题、封面、简介等按 id 缓存在 `DATA_DIR/card-meta.json`（最多 3000 条，按最近使用淘汰）；详情接口缺元数据时回填。fqnovelpic 的 HEIC 封面统一转为 `p3-novel.byteimg.com` 的可渲染 JPEG。
 - **PWA**：Service Worker 只在 https:// 或 http://localhost 启用；局域网纯 HTTP 可用但没有离线缓存、不能安装。
@@ -783,6 +788,7 @@ hongguo-web/
 
 最新发布见 [Releases](https://github.com/kid941005/hongguo-web/releases)。main 对应 `:edge`；正式版本打 v* 标签并同时推 `:版本号` 与 `:latest`。
 
+- **v0.22.0**：起播速度优化与跨重启 HLS 转码缓存。官方取址默认先走 `currentApp` 的 `video_tab`，不再先等待失败的 preload/SDK；详情复用官网 `seriesDetail.vid_list`，流头准备按集单飞缓存并由清晰度查询后台预热，清单轮询 120ms→30ms；首片读取块由 1MB 降为 512KB（后续仍 1MB），同轮 A/B 首片生成 836–848ms→648–654ms 且首片体积不变。新增独立的持久 HLS 磁盘缓存：完整转码结束后原子发布，默认 `DATA_DIR/hls-cache`、24 小时、2GB LRU，`HLS_TC_CACHE_DIR`/`HLS_TC_CACHE_TTL_MS`/`HLS_TC_CACHE_MAX_BYTES` 可调或关闭；重启后同集同档直接命中（新代次、不取流、不启动 ffmpeg），实测从点播到首片字节约 0.65–0.69s、清单 7–8ms，冷启动从详情到首片字节约 3.5s。Windows 下服务端 fork/spawn 的子进程启用 `windowsHide`，避免弹出控制台黑窗；下载任务状态与设置文件的原子替换遇 Windows 短暂占用（EPERM/EBUSY/EACCES）时有限退避重试，避免偶发保存失败。selftest 1203 assertions；27 套专项回归通过；真实接口实测到 Node 收到首片字节，不含浏览器解码上屏首帧。
 - **v0.21.0**：修复 #45、#47，整合 #48 手机播放器与 NVENC 硬编，并纳入 v0.20.1 后的一轮安全/稳定性审计修复。#45：支持 HEVC 的浏览器自动档/1080P 改为原片直连，不再被 VAAPI 二次转码；VAAPI 改用显式 VBR（目标 5000k、上限 6000k、缓冲 12000k），x264/QSV 上限同步提升，改善 AMD 核显 NAS 的 1080P 画质。#47：下载合并遇到编码/分辨率/像素格式/帧率/SAR/音频参数不一致时默认进入兼容模式，逐集归一化为 H.264 yuv420p + AAC 48k 立体声后拼接并校验成品时长（`DOWNLOAD_MERGE_COMPAT=0` 可关闭）。#48：新增 NVENC 硬编（auto 顺序 nvenc→qsv→vaapi→x264）；手机播放器支持长按临时 2 倍速、更紧凑的触屏工具栏、选集自动定位、点空白关闭工具栏。审计修复包含默认拒绝未设口令的管理接口、compose 占位口令拒绝启动、源子进程沙箱、OTA 签名与发布护栏等。selftest 1193 assertions；24 套专项回归全部通过；#47 另用真实 ffmpeg 9.0.2 端到端验证，实际手机与 AMD/NVIDIA 硬件观感未做真机手测。
 - **v0.20.1**：修复 #43、实现 #44。修复 `/api/home` 预序列化 gzip 多 member 拼接导致 Chromium `fetch` 只解出半截 JSON、首页显示「服务返回了非 JSON 响应（HTTP 200）」的问题，改为单个完整压缩体并新增单 member 回归断言。播放器新增定时关闭（5–720 分钟、默认 30 分钟、快捷档/自定义、播完本剧、倒计时与清理）；自动和手动换集均保持工具栏静默，点按画面或移动鼠标仍可唤出；HLS 清单出现 `ENDLIST` 时提前预热下一集。selftest 1184 assertions；真实 Chrome 端到端 31/31。
 - **v0.20.0**：性能、缓存与转码路径升级（P0–P6 + CDN/持久缓存）。首页预序列化、gzip/Brotli 协商、弱 ETag/304、category/search 单飞与 TTL、provider 跨 realm 缓存治理与按路由指标；可选 `WEB_CONCURRENCY` 共享端口边缘集群，只读副本本地直出目录接口，backend 独占写与媒体，按真实客户端 IP 限流，故障自动重建与优雅退出；目录公共读支持有界分片磁盘缓存、启动按预算淘汰并清理陈旧分片；匿名无口令部署的公共目录下发 CDN 白名单缓存头；HLS 分片不可变、ETag/304/Range/HEAD、首片慢转码 BUSY 重试与无效请求不续命。selftest 1097 assertions。
