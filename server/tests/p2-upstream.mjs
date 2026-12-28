@@ -212,6 +212,13 @@ async function scenarioSecret({ provider, check, captured, setRoute }) {
       check(metricsJson.stream && /^[A-Za-z0-9_.:-]{1,64}$/.test(String(metricsJson.stream.lastErrorId || "")), "/api/metrics 应提供安全错误 ID", JSON.stringify(metricsJson.stream));
       check(metricsJson.breakers && (!metricsJson.breaker || !("lastError" in metricsJson.breaker)), "/api/metrics breaker 兼容字段不得含 lastError 原文");
     }
+    // 自动档没有官网 token 时仍应走「快速失败」闸门：错误脱敏且带安全 errorId；
+    // 显式 compat 已在上面验证仍按旧兼容链解析，不被闸门误拦。
+    let autoError = null;
+    try { await provider.stream("920001", { quality: "auto", track: false }); } catch (error) { autoError = error; }
+    check(Boolean(autoError && autoError.code === "UPSTREAM_ERROR"), "自动档无官网 token 时应快速失败并返回 UPSTREAM_ERROR", String(autoError && autoError.message));
+    check(Boolean(autoError && typeof autoError.errorId === "string" && /^[A-Za-z0-9_.:-]{1,64}$/.test(autoError.errorId)), "自动档快速失败应带安全错误 ID", String(autoError && autoError.errorId));
+    check(!leaks(String(autoError && autoError.message)), "自动档快速失败文案不得泄漏原始上游错误/URL/token", String(autoError && autoError.message));
     const logLeaks = captured.filter(leaks);
     check(logLeaks.length === 0, "服务端日志不得包含原始上游错误/URL/token", logLeaks.slice(0, 2).join(" | ").slice(0, 400));
   } finally {

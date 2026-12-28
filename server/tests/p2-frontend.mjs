@@ -378,7 +378,8 @@ test('P2-13 预取：缓存键/TTL 校验；debug 3 参 warmPrefetchUrl 向后�
 // ---------------- P2-13 回退 ----------------
 function makeFallbackRuntime() {
   const app = read(APP);
-  const code = between(app, '// ---- 播放错误提示、加载超时与一键切源 ----', '// 倍速播放时按倍速放大');
+  // showPlayerError 现在会读 compatOption()（PR #31 兼容档兜底）；把真实 helper 一并注入。
+  const code = between(app, 'function compatOption() {', '// 比当前档低') + '\n' + between(app, '// ---- 播放错误提示、加载超时与一键切源 ----', '// 倍速播放时按倍速放大');
   const clock = makeClock();
   const els = new Map();
   function el(id) {
@@ -990,7 +991,10 @@ test('P3-1 OTA：otaPost 失败时先读回真实状态再把本次错误置顶�
 // ---------------- P3-2 Service Worker / 版本更新提示 ----------------
 function makeSwRuntime({ controller = false } = {}) {
   const app = read(APP);
-  const code = between(app, '// PWA：注册 service worker', '// 版本探测：PWA');
+  // reloadForUpdate 现在先过 allowAutoReload()（PR #31 的 30 秒自动刷新冷却闸）；
+  // 该 helper 定义在 PWA 区块之前，按函数块边界一并注入（不执行 OTA 初始化）。
+  const autoReloadCode = between(app, '// ---- 页面自动刷新保护 ----', '// OTA：启动问一次更新状态');
+  const code = autoReloadCode + '\n' + between(app, '// PWA：注册 service worker', '// 版本探测：PWA');
   const clock = makeClock();
   const els = new Map();
   function el(id) {

@@ -1164,8 +1164,9 @@ await test('P7-FE-18 HLS 转码排队 503/429 重试：2s 定时器登记、重�
   rt.clock.advance(10000);
   assert.equal(hls2.startLoadCalls, loadsBefore);
   assert.equal(rt.calls.showPlayerError.length, 1);
-  assert.ok(rt.calls.showPlayerError[0].includes('HLS 流播放失败'));
-  assert.ok(rt.calls.toast[rt.calls.toast.length - 1].includes('转码线路播放失败'));
+  // PR #31：网络/清单类 HLS 失败统一提示「上游暂时不可用」，不再误报成解码失败或转码线路播放失败。
+  assert.ok(rt.calls.showPlayerError[0].includes('上游暂时不可用'));
+  assert.ok(rt.calls.toast[rt.calls.toast.length - 1].includes('上游暂时不可用'));
 });
 
 await test('P7-FE-19 HLS：MANIFEST_PARSED 重置 busyRetries；非排队致命错误不登记重试定时器；非致命错误忽略', () => {
