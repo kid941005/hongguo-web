@@ -567,8 +567,46 @@ function rateLimit(req, options = {}) {
 const FORCE_COOLDOWN_MS = 60 * 1000;
 const FOLLOW_DUE_MAX = 20;
 
+// 订阅检查用的季表归一化：只认季号 > 0 的条目；当前季的集数以详情实际分集数兜底，
+// 避免官方季表偶发 vod_episodes=0 时把已播季误判成不可播。
+function subscriptionSeasons(detail) {
+  const currentId = detail && detail.id != null ? String(detail.id) : "";
+  const detailEpisodes = detail && Array.isArray(detail.episodes) ? detail.episodes.length : 0;
+  return (Array.isArray(detail && detail.seasons) ? detail.seasons : [])
+    .map((s) => {
+      const id = s && s.id != null ? String(s.id) : "";
+      const season = Number(s && s.season) || 0;
+      const current = Boolean(s && s.current) || (id && currentId && id === currentId);
+      return {
+        id,
+        season,
+        title: String((s && s.title) || ""),
+        cover: String((s && s.cover) || ""),
+        episodes: Math.max(Number(s && s.episodes) || 0, current ? detailEpisodes : 0),
+        playable: !s || s.playable !== false,
+        status: String((s && s.status) || ""),
+        current,
+      };
+    })
+    .filter((s) => s.id && s.season > 0)
+    .sort((a, b) => a.season - b.season);
+}
+
+// 订阅基线：取当前详情里最高可播季；series_key 取最低可播季 id 作为跨季稳定锚点。
+function subscriptionPlan(detail) {
+  const seasons = subscriptionSeasons(detail);
+  const playable = seasons.filter((s) => s.playable && s.episodes > 0);
+  const anchor = playable[0] || seasons.find((s) => s.current) || seasons[0] || null;
+  const key = anchor ? anchor.id : String((detail && detail.id) || "");
+  const current = seasons.find((s) => s.current) || null;
+  const lastSeason = playable.length ? playable[playable.length - 1].season : ((current && current.season) || 1);
+  const lastSeasonId = (playable.find((s) => s.season === lastSeason) || anchor || { id: key }).id;
+  return { key, anchorId: key, lastSeason, lastSeasonId };
+}
+
 export function createServer({ provider, sources, catalog, users = null, monitor = null, recommend = null, webDir, token = "", version = "0.0.0", maxStreams = 6, updater = null, downloads = null }) {
   const forceCheckedAt = new Map();
+  const subscriptionForceCheckedAt = new Map();
   const serveStatic = createStaticHandler(webDir);
   const episodeCache = createEpisodeCache({ provider });
   const serveStream = createStreamHandler({ provider, limit: maxStreams, cache: episodeCache });
@@ -796,6 +834,109 @@ export function createServer({ provider, sources, catalog, users = null, monitor
       };
       await Promise.all(Array.from({ length: Math.min(4, due.length) }, () => worker()));
       return ctx.json(200, { updates, follows: users.listFollows(u.id) });
+    }],
+
+    // ---- 我的数据：新一季订阅（issue #49） ----
+    ["GET", /^\/api\/me\/subscriptions$/, (ctx) => {
+      const u = requireUser(ctx);
+      return ctx.json(200, {
+        items: users.listSubscriptions(u.id),
+        notices: users.listSubscriptionNotices(u.id),
+        unread: users.unreadSubscriptionCount(u.id),
+      });
+    }],
+    ["POST", /^\/api\/me\/subscriptions$/, async (ctx) => {
+      const u = requireUser(ctx);
+      const body = parseJsonBody(await readBody(ctx.req));
+      const id = body && body.id != null ? String(body.id) : "";
+      if (!id) throw fail("BAD_INPUT", "缺少剧集 id");
+      const source = body.source ? String(body.source) : undefined;
+      const d = await catalog.detail(source, id);
+      const plan = subscriptionPlan(d);
+      if (!plan.key) throw fail("BAD_INPUT", "无法识别剧集");
+      const src = String(d.source || source || "");
+      users.addSubscription(u.id, {
+        source: src,
+        key: plan.key,
+        anchorId: plan.anchorId,
+        title: d.title || (body.title || ""),
+        cover: d.cover || (body.cover || ""),
+        lastSeason: plan.lastSeason,
+        lastSeasonId: plan.lastSeasonId,
+      });
+      const item = users.listSubscriptions(u.id).find((s) => s.source === src && s.key === plan.key) || null;
+      return ctx.json(200, { ok: true, item });
+    }],
+    ["DELETE", /^\/api\/me\/subscriptions\/([^/]*)\/([^/]+)$/, (ctx) => {
+      const u = requireUser(ctx);
+      return ctx.json(200, users.removeSubscription(u.id, decode(ctx.params[0]), decode(ctx.params[1])));
+    }],
+    // 新季检查与追更检查使用同一套节流：默认 10 分钟、force=1 60 秒冷却、每次最多 20 个。
+    ["GET", /^\/api\/me\/subscriptions\/updates$/, async (ctx) => {
+      const u = requireUser(ctx);
+      const force = ctx.q.get("force") === "1";
+      const now = Date.now();
+      if (force) {
+        const last = subscriptionForceCheckedAt.get(u.id) || 0;
+        if (now - last < FORCE_COOLDOWN_MS) {
+          const error = fail("RATE_LIMITED", "订阅检查过于频繁，请稍后再试");
+          error.retryAfter = Math.ceil((FORCE_COOLDOWN_MS - (now - last)) / 1000);
+          throw error;
+        }
+        subscriptionForceCheckedAt.set(u.id, now);
+      }
+      const subs = users.listSubscriptions(u.id);
+      const due = subs
+        .filter((s) => force || !s.lastChecked || now - s.lastChecked >= 10 * 60 * 1000)
+        .sort((a, b) => (a.lastChecked || 0) - (b.lastChecked || 0))
+        .slice(0, FOLLOW_DUE_MAX);
+      const updates = [];
+      let cursor = 0;
+      const worker = async () => {
+        while (cursor < due.length) {
+          const sub = due[cursor++];
+          let d = null;
+          try {
+            d = await catalog.detail(sub.source || undefined, sub.anchorId || sub.key);
+          } catch {
+            users.markSubscriptionChecked(u.id, sub.source, sub.key);
+            continue;
+          }
+          const seasons = subscriptionSeasons(d);
+          const playable = seasons.filter((s) => s.playable && s.episodes > 0);
+          if (!playable.length) {
+            users.markSubscriptionChecked(u.id, sub.source, sub.key);
+            continue;
+          }
+          const latest = playable[playable.length - 1];
+          if (latest.season > sub.lastSeason) {
+            const candidates = playable.filter((s) => s.season > sub.lastSeason).map((s) => ({
+              title: d.title || sub.title || "",
+              cover: s.cover || d.cover || sub.cover || "",
+              season: s.season,
+              seasonId: s.id,
+              seasonTitle: s.title,
+              episodes: s.episodes,
+            }));
+            const added = users.recordSubscriptionNotices(u.id, sub.source, sub.key, candidates, latest.season, latest.id);
+            if (added && added.length) updates.push(...added);
+          } else {
+            users.markSubscriptionChecked(u.id, sub.source, sub.key);
+          }
+        }
+      };
+      await Promise.all(Array.from({ length: Math.min(4, due.length) }, () => worker()));
+      return ctx.json(200, {
+        updates,
+        items: users.listSubscriptions(u.id),
+        notices: users.listSubscriptionNotices(u.id),
+        unread: users.unreadSubscriptionCount(u.id),
+      });
+    }],
+    ["POST", /^\/api\/me\/subscriptions\/read$/, (ctx) => {
+      const u = requireUser(ctx);
+      users.markSubscriptionNoticesRead(u.id);
+      return ctx.json(200, { ok: true, unread: 0 });
     }],
 
     // ---- 我的数据：偏好设置（播放倍速，跨设备同步） ----

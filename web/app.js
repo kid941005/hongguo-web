@@ -26,7 +26,7 @@
     directMode: true, directFallback: null,
     fallback: null, fallbackLoading: false,
     iosFs: false, // iOS Safari 原生视频全屏中（iPhone 不支持元素级全屏，只能靠 webkit 事件记录）
-    user: null, favs: [], follows: [],
+    user: null, favs: [], follows: [], subscriptions: [], subNotices: [], followUnread: 0, subUnread: 0,
     // P1(#2)：列表会话内的「上一页 id 签名」，用于识别源忽略 page 参数、反复返回同一批
     lastPageSig: '', searching: false,
     // P2(#5)：最近一次失败的列表动作，网络恢复（online）时自动重试一次
@@ -46,6 +46,8 @@
   // 播放请求独立序号（不复用视图令牌）：连点两集时只让最后一次的响应落地，
   // 又不至于把正在翻页的列表请求判成过期。
   var playSeq = 0;
+  // 跨季自动衔接的请求令牌：关闭播放器、手动切季/切集或再发一次跨季请求时递增，晚到响应直接作废。
+  var seasonSwitchSeq = 0;
   // 列表类请求的超时：源侧挂住时也要让「搜索中…/加载中…」有机会收尾，不能无限转。
   var LIST_TIMEOUT_MS = 15000;
 
@@ -460,6 +462,7 @@
     state.histKey = null;
     state.lastSave = 0;
     state.pendingResume = null;
+    state.subscriptions = []; state.subNotices = [];
     return true;
   }
 
@@ -564,9 +567,10 @@
       renderAccount(); closeAuth(); toast('欢迎，' + r.user.username);
       loadRate(); applyRate(); // 切换到该账号自己的倍速偏好（本地缓存），随后用服务端校正
       refreshHistoryViews(); // 立即用该账号自己的本地分区重建可见历史，不展示上一账号/访客记录
-      return Promise.all([mergeServerHistory(), loadFavs(), loadFollows(), syncRateFromServer()]).then(function () {
+      return Promise.all([mergeServerHistory(), loadFavs(), loadFollows(), loadSubscriptions(), syncRateFromServer()]).then(function () {
         refreshHistoryViews();
         checkUpdates(true, true);
+        checkSubscriptions(false, true);
       });
     }).catch(function (e) {
       if (e && e.code === 'TOKEN_REQUIRED') {
@@ -590,7 +594,7 @@
     setUserToken('');
     switchAccount(null);
     epoch = authEpoch;
-    state.favs = []; state.follows = []; setFollowBadge(0);
+    state.favs = []; state.follows = []; state.subscriptions = []; state.subNotices = []; setFollowBadge(0); setSubBadge(0);
     loadRate(); applyRate(); // 退出后回到访客自己的倍速偏好
     refreshHistoryViews();
     renderAccount(); updateDetailActions();
@@ -622,7 +626,7 @@
       if (epoch !== authEpoch) { closeDeleteAccount(); return; }
       setUserToken('');
       switchAccount(null);
-      state.favs = []; state.follows = []; setFollowBadge(0);
+      state.favs = []; state.follows = []; state.subscriptions = []; state.subNotices = []; setFollowBadge(0); setSubBadge(0);
       closeDeleteAccount();
       loadRate(); applyRate(); renderAccount(); updateDetailActions();
       refreshHistoryViews();
@@ -784,12 +788,28 @@
       if (!silent) toast('已取消追更');
     }).catch(function (e) { toast(e.message); });
   }
+  function syncHistoryDot() {
+    var dot = $('menuHistDot');
+    if (dot) dot.classList.toggle('hidden', !((state.followUnread || 0) > 0 || (state.subUnread || 0) > 0));
+  }
   function setFollowBadge(n) {
-    var b = $('followBadge'); if (!b) return;
-    if (n > 0) { b.textContent = String(n); b.classList.remove('hidden'); }
-    else { b.textContent = ''; b.classList.add('hidden'); }
-    // 「历史」菜单收起时用一个小圆点提示有新集
-    var dot = $('menuHistDot'); if (dot) dot.classList.toggle('hidden', !(n > 0));
+    state.followUnread = Math.max(0, Number(n) || 0);
+    var b = $('followBadge');
+    if (b) {
+      if (state.followUnread > 0) { b.textContent = String(state.followUnread); b.classList.remove('hidden'); }
+      else { b.textContent = ''; b.classList.add('hidden'); }
+    }
+    // 「历史」菜单收起时用一个小圆点提示有新集或新季
+    syncHistoryDot();
+  }
+  function setSubBadge(n) {
+    state.subUnread = Math.max(0, Number(n) || 0);
+    var b = $('subBadge');
+    if (b) {
+      if (state.subUnread > 0) { b.textContent = String(state.subUnread); b.classList.remove('hidden'); }
+      else { b.textContent = ''; b.classList.add('hidden'); }
+    }
+    syncHistoryDot();
   }
   // 两个触发源（定时轮询 + 打开追更面板）可能同时打进来；共用一个在飞 Promise，
   // 避免重复请求上游、也避免两次结果互相覆盖徽标。
@@ -831,14 +851,25 @@
 
   function updateDetailActions() {
     var d = state.detail; if (!d || !$('dFav')) return;
-    var src = state.viewSource, fav = $('dFav'), fo = $('dFollow');
+    var src = state.viewSource, fav = $('dFav'), fo = $('dFollow'), sub = $('dSubscribe');
+    if (sub) {
+      var canSub = d.builtin === true || (Array.isArray(d.seasons) && d.seasons.length > 0);
+      sub.classList.toggle('hidden', !canSub);
+    }
     if (!state.user) {
       fav.textContent = '☆ 收藏'; fo.textContent = '🔔 追更';
-      fav.classList.remove('on'); fo.classList.remove('on'); return;
+      fav.classList.remove('on'); fo.classList.remove('on');
+      if (sub) { sub.textContent = '📬 订阅新季'; sub.classList.remove('on'); }
+      return;
     }
     var isF = isFav(src, d.id), isW = isFollow(src, d.id);
     fav.textContent = isF ? '★ 已收藏' : '☆ 收藏'; fav.classList.toggle('on', isF);
     fo.textContent = isW ? '🔔 追更中' : '🔔 追更'; fo.classList.toggle('on', isW);
+    if (sub) {
+      var isS = isSubscribed(src, d);
+      sub.textContent = isS ? '📬 已订阅' : '📬 订阅新季';
+      sub.classList.toggle('on', isS);
+    }
   }
   function detailItem() {
     var d = state.detail;
@@ -861,6 +892,187 @@
   }
   function closeFollows() { $('followModal').classList.add('hidden'); }
   function renderFollows() { renderMediaList('followList', state.follows || [], 'follow'); }
+
+  // ---- 订阅新季（issue #49）：独立于单季追更，按系列追踪最高可播季 ----
+  function subSeasonsOf(d) {
+    var curId = String((d && d.id) || '');
+    var detailEps = (d && Array.isArray(d.episodes)) ? d.episodes.length : 0;
+    return ((d && Array.isArray(d.seasons)) ? d.seasons : []).map(function (s) {
+      var id = String((s && s.id) || '');
+      var season = Number(s && s.season) || 0;
+      var current = !!(s && s.current) || (id && id === curId);
+      return {
+        id: id, season: season, title: String((s && s.title) || ''), cover: String((s && s.cover) || ''),
+        episodes: Math.max(Number(s && s.episodes) || 0, current ? detailEps : 0),
+        playable: !s || s.playable !== false, current: current
+      };
+    }).filter(function (s) { return s.id && s.season > 0; }).sort(function (a, b) { return a.season - b.season; });
+  }
+  function seriesKeyOfDetail(d) {
+    var seasons = subSeasonsOf(d);
+    var playable = seasons.filter(function (s) { return s.playable && s.episodes > 0; });
+    if (playable.length) return playable[0].id;
+    if (seasons.length) return seasons[0].id;
+    return String((d && d.id) || '');
+  }
+  function findSubscription(source, d) {
+    var src = source || '';
+    var id = String((d && d.id) || '');
+    var key = seriesKeyOfDetail(d);
+    return (state.subscriptions || []).filter(function (s) {
+      return (s.source || '') === src && (s.key === key || s.anchorId === id || s.lastSeasonId === id || s.key === id);
+    })[0] || null;
+  }
+  function isSubscribed(source, d) { return !!findSubscription(source, d); }
+  function loadSubscriptions() {
+    if (!state.user) { state.subscriptions = []; state.subNotices = []; setSubBadge(0); return Promise.resolve([]); }
+    var epoch = authEpoch, uid = accountId(state.user);
+    function stale() { return !state.user || epoch !== authEpoch || uid !== accountId(state.user); }
+    return api('/api/me/subscriptions').then(function (r) {
+      // 账号已切换/退出：丢弃旧账号的订阅数据，不能覆盖当前账号的徽标和列表。
+      if (stale()) return state.subscriptions || [];
+      state.subscriptions = r.items || [];
+      state.subNotices = r.notices || [];
+      setSubBadge(Number(r.unread) || 0);
+      return state.subscriptions;
+    }).catch(function () { return state.subscriptions || []; });
+  }
+  function removeSubscription(sub, silent) {
+    var src = (sub && sub.source) || '';
+    if (!src) { toast('缺少数据源信息，无法取消订阅'); return Promise.resolve(); }
+    return deleteJson('/api/me/subscriptions/' + encodeURIComponent(src) + '/' + encodeURIComponent(sub.key)).then(function () {
+      state.subscriptions = (state.subscriptions || []).filter(function (s) { return !((s.source || '') === src && s.key === sub.key); });
+      state.subNotices = (state.subNotices || []).filter(function (n) { return !((n.source || '') === src && n.key === sub.key); });
+      updateDetailActions();
+      if (!$('subModal').classList.contains('hidden')) renderSubscriptions();
+      if (!silent) toast('已取消订阅新季提醒');
+    }).catch(function (e) { toast((e && e.message) || '取消订阅失败'); });
+  }
+  function toggleSubscribe(d) {
+    if (!d) return Promise.resolve();
+    if (!state.user) { toast('登录后可订阅新季提醒'); openAuth('login'); return Promise.resolve(); }
+    var src = state.viewSource || d.source || '';
+    var existing = findSubscription(src, d);
+    if (existing) return removeSubscription(existing, false);
+    return postJson('/api/me/subscriptions', { source: src, id: d.id, title: d.title, cover: d.cover }).then(function () {
+      return loadSubscriptions().then(function () {
+        updateDetailActions();
+        if (!$('subModal').classList.contains('hidden')) renderSubscriptions();
+        toast('已订阅，新一季上线时会站内提醒');
+      });
+    }).catch(function (e) { toast((e && e.message) || '订阅失败'); });
+  }
+  var subscriptionsInflight = null;
+  function checkSubscriptions(force, silent) {
+    if (!state.user) return Promise.resolve([]);
+    if (subscriptionsInflight) {
+      if (force) return subscriptionsInflight.then(function () { return checkSubscriptions(true, silent); }, function () { return checkSubscriptions(true, silent); });
+      return subscriptionsInflight;
+    }
+    subscriptionsInflight = fetchSubUpdates(force, silent).then(function (ups) {
+      subscriptionsInflight = null;
+      return ups;
+    }, function () {
+      subscriptionsInflight = null;
+      return [];
+    });
+    return subscriptionsInflight;
+  }
+  function fetchSubUpdates(force, silent) {
+    var epoch = authEpoch, uid = state.user ? accountId(state.user) : null;
+    function stale() { return !state.user || epoch !== authEpoch || uid !== accountId(state.user); }
+    return api('/api/me/subscriptions/updates', force ? { force: 1 } : {}).then(function (r) {
+      if (stale()) return [];
+      if (r.items) state.subscriptions = r.items;
+      if (r.notices) state.subNotices = r.notices;
+      setSubBadge(Number(r.unread) || 0);
+      var ups = r.updates || [];
+      if (ups.length) {
+        toast('📬 ' + ups.map(function (u) {
+          return '《' + (u.title || u.key) + '》第 ' + u.season + ' 季已上线' + (u.episodes ? '（' + u.episodes + ' 集）' : '');
+        }).join('；'));
+      } else if (force && !silent) {
+        toast('暂无新一季上线');
+      }
+      if (!$('subModal').classList.contains('hidden')) renderSubscriptions();
+      return ups;
+    }).catch(function (e) {
+      if (stale()) return [];
+      if (force && !silent) toast((e && e.message) || '检查失败');
+      return [];
+    });
+  }
+  function markSubscriptionsRead() {
+    if (!state.user || !(state.subNotices || []).some(function (n) { return !n.readAt; })) return Promise.resolve();
+    var epoch = authEpoch, uid = accountId(state.user);
+    return postJson('/api/me/subscriptions/read', {}).then(function () {
+      if (!state.user || epoch !== authEpoch || uid !== accountId(state.user)) return;
+      var now = Date.now();
+      (state.subNotices || []).forEach(function (n) { if (!n.readAt) n.readAt = now; });
+      setSubBadge(0);
+      if (!$('subModal').classList.contains('hidden')) renderSubscriptions();
+    }).catch(function () {});
+  }
+  function openSubscriptions() {
+    if (!state.user) { toast('登录后可查看订阅'); openAuth('login'); return; }
+    $('subModal').classList.remove('hidden');
+    renderSubscriptions();
+    loadSubscriptions().then(function () { renderSubscriptions(); return checkSubscriptions(false, true); })
+      .then(function () { return markSubscriptionsRead(); }).catch(function (e) { toast((e && e.message) || '加载订阅失败'); });
+  }
+  function closeSubscriptions() { $('subModal').classList.add('hidden'); }
+  function renderSubscriptions() {
+    var box = $('subList'); if (!box) return;
+    box.textContent = '';
+    var notices = state.subNotices || [];
+    var subs = state.subscriptions || [];
+    if (!notices.length && !subs.length) {
+      var em = document.createElement('div'); em.className = 'srcloading';
+      em.textContent = '还没有订阅。打开剧集详情点「📬 订阅新季」，新一季上线时会在这里站内提醒。';
+      box.appendChild(em); return;
+    }
+    if (notices.length) {
+      var nt = document.createElement('div'); nt.className = 'sub-section-title'; nt.textContent = '新一季上线'; box.appendChild(nt);
+      notices.forEach(function (n) {
+        var row = document.createElement('div'); row.className = 'histrow subnotice';
+        row.appendChild(makeCover(n.cover || ''));
+        var info = document.createElement('div'); info.className = 'histinfo';
+        var t = document.createElement('div'); t.className = 'histtitle';
+        t.textContent = (n.title || n.key || '') + ' · 第 ' + (n.season || '') + ' 季已上线';
+        var s = document.createElement('div'); s.className = 'histsub';
+        s.textContent = (n.episodes ? ('共 ' + n.episodes + ' 集 · ') : '') + (n.seasonTitle ? n.seasonTitle + ' · ' : '') + ago(n.at || 0);
+        info.appendChild(t); info.appendChild(s); row.appendChild(info);
+        var acts = document.createElement('div'); acts.className = 'histacts';
+        var go = document.createElement('button'); go.type = 'button'; go.className = 'btn mini'; go.textContent = '查看新季';
+        var open = function () { closeSubscriptions(); if (n.seasonId) openDetail(String(n.seasonId), n.source || ''); };
+        go.addEventListener('click', function (ev) { ev.stopPropagation(); open(); });
+        acts.appendChild(go); row.appendChild(acts);
+        row.addEventListener('click', open);
+        box.appendChild(row);
+      });
+    }
+    if (subs.length) {
+      var st = document.createElement('div'); st.className = 'sub-section-title'; st.textContent = '我的订阅（' + subs.length + '）'; box.appendChild(st);
+      subs.forEach(function (sub) {
+        var row = document.createElement('div'); row.className = 'histrow';
+        row.appendChild(makeCover(sub.cover || ''));
+        var info = document.createElement('div'); info.className = 'histinfo';
+        var t = document.createElement('div'); t.className = 'histtitle'; t.textContent = sub.title || sub.key;
+        var s = document.createElement('div'); s.className = 'histsub';
+        s.textContent = '已看到第 ' + (sub.lastSeason || 1) + ' 季 · ' + (sub.lastChecked ? ('上次检查 ' + ago(sub.lastChecked)) : '等待首次检查');
+        info.appendChild(t); info.appendChild(s); row.appendChild(info);
+        var acts = document.createElement('div'); acts.className = 'histacts';
+        var go = document.createElement('button'); go.type = 'button'; go.className = 'btn mini'; go.textContent = '打开最新季';
+        var open = function () { closeSubscriptions(); openDetail(String(sub.lastSeasonId || sub.anchorId || sub.key), sub.source || ''); };
+        go.addEventListener('click', function (ev) { ev.stopPropagation(); open(); });
+        var del = document.createElement('button'); del.type = 'button'; del.className = 'btn ghost mini danger'; del.textContent = '取消订阅';
+        del.addEventListener('click', function (ev) { ev.stopPropagation(); removeSubscription(sub, false); });
+        acts.appendChild(go); acts.appendChild(del); row.appendChild(acts);
+        row.addEventListener('click', open);
+        box.appendChild(row);
+      });
+    }
+  }
 
   // ================= 下载（服务端落盘到 NAS） =================
   // 下载任务由服务端队列推进，前端只负责创建 + 轮询进度。轮询只在弹窗打开时进行，
@@ -1081,6 +1293,8 @@
     applyLibraryView(name);
   }
   function closeVisibleLibraryModal() {
+    var subModal = $('subModal');
+    if (subModal && !subModal.classList.contains('hidden')) { closeSubscriptions(); return true; }
     if (!$('downloadsModal').classList.contains('hidden')) { closeDownloads(); return true; }
     if (!$('followModal').classList.contains('hidden')) { closeFollows(); return true; }
     if (!$('favModal').classList.contains('hidden')) { closeFavs(); return true; }
@@ -2570,9 +2784,38 @@
     bd.style.backgroundImage = src ? 'url("' + String(src).replace(/"/g, '%22') + '")' : 'none';
   }
 
+  // 把详情数据落到页面与 state（openDetail 和自动跨季共用；后者在播放器里静默更新，不滚动页面）。
+  function applyDetail(d, keepScroll) {
+    state.detail = d; state.line = 0;
+    if (d.source) state.viewSource = d.source;
+    $('dSource').textContent = sourceLabel(state.viewSource);
+    $('dTitle').textContent = d.title || '未命名';
+    $('dMeta').textContent = d.remarks || '';
+    renderTagEls($('dTags'), d.tags, 'dtag');
+    $('dDesc').textContent = d.desc || '';
+    updateDescMore(d);
+    var cover = d.cover || '';
+    $('dCover').src = posterUrl(cover);
+    setDetailBackdrop(posterUrl(cover));
+    $('dCover').onerror = function () {
+      if (cover && $('dCover').src.indexOf('/api/media') === -1) {
+        $('dCover').src = authUrl('/api/media?u=' + encodeURIComponent(cover));
+        setDetailBackdrop($('dCover').src);
+      } else {
+        $('dCover').src = PLACEHOLDER;
+        setDetailBackdrop(PLACEHOLDER);
+      }
+    };
+    renderSeasons(d); renderLines(d); renderEps(d, 0);
+    updateResumeBar(d); updateDetailActions(); updateDownloadBtn();
+    if (!keepScroll) window.scrollTo(0, 0);
+  }
+
   function openDetail(id, src) {
     // 取视图令牌：连点两部剧时，慢响应晚到会被判过期丢弃，避免「点 A 显示 B」。
     var seq = nextReq();
+    seasonSwitchSeq++;
+    state.autoNextLatch = false; state.epSwitching = false; state.buffering = false;
     state.viewSource = src || (state.source === '__all' ? '' : cur());
     state.detail = null;
     updateDownloadBtn();
@@ -2588,33 +2831,11 @@
     $('dEpCount').textContent = '0';
     api('/api/detail', { source: state.viewSource, id: id }).then(function (d) {
       if (!isCurrent(seq)) return;
-      state.detail = d; state.line = 0;
-      if (d.source) state.viewSource = d.source;
-      $('dSource').textContent = sourceLabel(state.viewSource);
-      $('dTitle').textContent = d.title || '未命名';
-      $('dMeta').textContent = d.remarks || '';
-      renderTagEls($('dTags'), d.tags, 'dtag');
-      $('dDesc').textContent = d.desc || '';
-      updateDescMore(d);
-      var cover = d.cover || '';
-      $('dCover').src = posterUrl(cover);
-      setDetailBackdrop(posterUrl(cover));
-      $('dCover').onerror = function () {
-        if (cover && $('dCover').src.indexOf('/api/media') === -1) {
-          $('dCover').src = authUrl('/api/media?u=' + encodeURIComponent(cover));
-          setDetailBackdrop($('dCover').src);
-        } else {
-          $('dCover').src = PLACEHOLDER;
-          setDetailBackdrop(PLACEHOLDER);
-        }
-      };
-      renderSeasons(d); renderLines(d); renderEps(d, 0);
-      updateResumeBar(d); updateDetailActions(); updateDownloadBtn();
+      applyDetail(d, false);
       var pr = state.pendingResume; state.pendingResume = null;
       if (pr && pr.id === d.id) playEpisode(pr.lineIdx || 0, pr.epIdx || 0, pr.pos || 0);
       var pp = state.pendingPlay; state.pendingPlay = null;
       if (pp !== null && pp !== undefined && !(pr && pr.id === d.id)) playEpisode(0, pp, 0);
-      window.scrollTo(0, 0);
     }).catch(function (e) {
       if (!isCurrent(seq)) return;
       state.pendingResume = null; state.pendingPlay = null;
@@ -2731,6 +2952,7 @@
   function playEpisode(lineIdx, epIdx, startAt, auto, recovering) {
     var autoNext = auto === true;
     var d = state.detail; if (!d) return;
+    seasonSwitchSeq++; // 手动切集/重播时取消尚未落地的跨季加载
     var line = d.lines[lineIdx]; if (!line) return;
     var ep = line.episodes[epIdx]; if (!ep) return;
     // quietPlayerUiForAutoNext 已放宽为「只要播放器原本已打开，换集就静默」（自动/手动都算）
@@ -3938,10 +4160,68 @@
     if (pos > 0) histUpdate(pos, dur);
   }
 
-  function canAutoNext() {
-    var d = state.detail; if (!d) return false;
-    var line = d.lines[state.line]; if (!line) return false;
-    return (state.epIdx || 0) + 1 < line.episodes.length;
+  // 跨季目标：从详情季表里找当前季之后的下一个可播季；只有一季、无当前标记或无下一可播季时返回 null。
+  function nextSeasonOf(d) {
+    var seasons = (d && Array.isArray(d.seasons)) ? d.seasons : [];
+    if (seasons.length <= 1) return null;
+    var cur = 0;
+    for (var i = 0; i < seasons.length; i++) {
+      var s = seasons[i];
+      if (!s || !s.id) continue;
+      if (s.current || String(s.id) === String(d.id)) { cur = Number(s.season) || 0; break; }
+    }
+    if (cur <= 0) return null;
+    // 下一季必须明确可播且已有分集；只有季号/条目但尚未上线（集数为 0 或 playable=false）不算可衔接目标。
+    var candidates = seasons.filter(function (s) {
+      return s && s.id && (Number(s.season) || 0) > cur && s.playable !== false && (Number(s.episodes) || 0) > 0;
+    }).sort(function (a, b) { return (Number(a.season) || 0) - (Number(b.season) || 0); });
+    return candidates[0] || null;
+  }
+  function nextAutoTarget() {
+    var d = state.detail; if (!d) return null;
+    var line = d.lines && d.lines[state.line]; if (!line) return null;
+    if ((state.epIdx || 0) + 1 < line.episodes.length) return { kind: 'episode' };
+    var season = nextSeasonOf(d);
+    return season ? { kind: 'season', season: season } : null;
+  }
+  function canAutoNext() { return !!nextAutoTarget(); }
+
+  // 自动跨季：先拉下一季详情，成功后沿用同一播放器静默从第 1 集起播；令牌失效（关播放器/手动切集/切季）则丢弃晚到响应。
+  function startNextSeason(season) {
+    var d = state.detail; if (!d || !season || !season.id) return false;
+    var source = state.viewSource;
+    var token = ++seasonSwitchSeq;
+    state.autoNextLatch = true;
+    state.epSwitching = true;
+    state.buffering = true;
+    api('/api/detail', { source: source, id: String(season.id) }).then(function (nd) {
+      if (token !== seasonSwitchSeq || state.detail !== d || $('player').classList.contains('hidden')) return;
+      if (!autoNextAllowed()) {
+        var v0 = $('video'); if (v0) finishEpisode(v0);
+        else { state.autoNextLatch = false; state.epSwitching = false; state.buffering = false; }
+        return;
+      }
+      var nextLine = nd && nd.lines && nd.lines[0];
+      if (!nextLine || !Array.isArray(nextLine.episodes) || !nextLine.episodes.length) {
+        // 季表说已上线但详情实际没有可播分集：不落入空白详情，保留当前集结束状态并提示。
+        state.epSwitching = false; state.buffering = false;
+        var vEmpty = $('video');
+        if (vEmpty) finishEpisode(vEmpty); else state.autoNextLatch = false;
+        wakePlayerUi(true);
+        toast('下一季加载失败：该季暂无可播放剧集');
+        return;
+      }
+      applyDetail(nd, true);
+      playEpisode(0, 0, 0, true);
+    }).catch(function (e) {
+      if (token !== seasonSwitchSeq || state.detail !== d) return;
+      state.epSwitching = false; state.buffering = false;
+      var v = $('video');
+      if (v) finishEpisode(v); else state.autoNextLatch = false;
+      wakePlayerUi(true);
+      toast('下一季加载失败：' + ((e && e.message) || '未知错误'));
+    });
+    return true;
   }
 
   // ---- 自动连播开关（语义对齐糖葫芦 playback_preferences.autoAdvance：默认开、可关、本地持久化）----
@@ -3969,7 +4249,7 @@
     state.autoNextLatch = false;
     if (state.autoNext) {
       toast('自动连播已开启');
-      // 开关是在片尾停住后才打开的：补一次连播（末集仍然不切）
+      // 开关是在片尾停住后才打开的：补一次连播（末集可自动衔接下一季）
       var v = $('video');
       if (v && v.ended && canAutoNext() && autoNextAllowed()) scheduleAutoNext();
     } else {
@@ -4041,7 +4321,7 @@
       (state.autoNextLatch || v.ended || realEnd(v)));
   }
 
-  // 末集播完 / 开关关闭 / 后台：只暂停 + 落盘，绝不跨季（季切换是手动功能，这里不引入任何季级跳转）。
+  // 末集播完且没有下一可播季 / 开关关闭 / 后台：只暂停 + 落盘（有下一季时由 scheduleAutoNext 衔接）。
   function finishEpisode(v) {
     state.autoNextLatch = true;
     // 停在末集/关闭连播时要把控制层放出来（暂停态本来就是常显），不能被静默换集标志压住。
@@ -4064,27 +4344,38 @@
   }
 
   // 片尾自动连播：ended 事件在某些浏览器/HLS 场景不稳定，timeupdate 临近片尾作为兜底。
+  // 当前季末集自然播完后，若季表存在下一可播季，自动加载该季并从第 1 集续播（issue #49 / #28 统一路径）。
   function scheduleAutoNext() {
-    if (state.epSwitching) return;   // 正在切集：旧 video 的片尾事件不能重复触发下一集
+    if (state.epSwitching) return;   // 正在切集/跨季加载：旧 video 的片尾事件不能重复触发
     if (state.autoNextLatch) return;
     var v = $('video');
     if (!v) return;
-    if (!autoNextAllowed()) return;           // 开关关闭 / 后台 / 弹层打开：不切集
-    if (!canAutoNext()) {
-      // 末集：本来只暂停 + 落盘；如果设置了「播完本剧」，播完这一集就关闭播放器
+    if (!autoNextAllowed()) return;           // 开关关闭 / 后台 / 弹层打开：不切集也不跨季
+    var target = nextAutoTarget();
+    if (!target) {
+      // 没有下一集也没有下一可播季：只暂停 + 落盘；如果设置了「播完本剧」，播完这一集就关闭播放器
       finishEpisode(v);
       if (state.sleepMode === 'series') { closePlayer(); toast('定时关闭：已播完本剧'); }
+      else toast('已播完最后一季');
       return;
     }
-    var key = String(state.line) + ':' + String(state.epIdx);
+    // 「播完本剧」定时关闭保持既有语义：当前季最后一集结束即关播放器，不自动跨季。
+    if (target.kind === 'season' && state.sleepMode === 'series') {
+      finishEpisode(v);
+      closePlayer();
+      toast('定时关闭：已播完本剧');
+      return;
+    }
+    var baseDetail = state.detail, baseLine = state.line, baseEp = state.epIdx;
     state.autoNextLatch = true;
     setTimeout(function () {
       if ($('player').classList.contains('hidden') || !autoNextAllowed() ||
-          String(state.line) + ':' + String(state.epIdx) !== key) {
+          state.detail !== baseDetail || state.line !== baseLine || state.epIdx !== baseEp) {
         state.autoNextLatch = false;
         return;
       }
-      nextEpisode({ auto: true });
+      if (target.kind === 'season') startNextSeason(target.season);
+      else nextEpisode({ auto: true });
     }, 300);
   }
 
@@ -5239,6 +5530,7 @@
     if (v.webkitDisplayingFullscreen && v.webkitExitFullscreen) { try { v.webkitExitFullscreen(); } catch (e) {} }
     // 关掉播放器后，仍在路上的 /api/play 响应不应再把播放器打开。
     playSeq++;
+    seasonSwitchSeq++;
     // P2(W-09)：让起播后 1.2s 的「后台补档」定时器失效，避免关闭后仍重新取流、写回 ?quality=。
     state.playToken = (state.playToken || 0) + 1;
     closeQualityMenu();
@@ -5716,6 +6008,7 @@
       if (t.id === 'histModal') { closeHistory(); return; }
       if (t.id === 'favModal') { closeFavs(); return; }
       if (t.id === 'followModal') { closeFollows(); return; }
+      if (t.id === 'subModal') { closeSubscriptions(); return; }
       if (t.id === 'downloadsModal') { closeDownloads(); return; }
     }
     if (t && t.closest) {
@@ -5821,6 +6114,7 @@
   $('btnDeleteAccount').addEventListener('click', openDeleteAccount);
   $('btnFavs').addEventListener('click', openFavs);
   $('btnFollows').addEventListener('click', openFollows);
+  $('btnSubscriptions').addEventListener('click', openSubscriptions);
   $('btnDownloads').addEventListener('click', openDownloads);
   $('dDownload').addEventListener('click', openDownloadModal);
   $('dlScopeAll').addEventListener('click', function () { setDlScope('all'); });
@@ -5833,6 +6127,7 @@
   $('btnDlClose').addEventListener('click', closeDownloads);
   $('btnFavClose').addEventListener('click', closeFavs);
   $('btnFollowClose').addEventListener('click', closeFollows);
+  $('btnSubClose').addEventListener('click', closeSubscriptions);
   Array.prototype.forEach.call(document.querySelectorAll('.library-view-btn'), function (btn) {
     btn.addEventListener('click', function (ev) {
       ev.stopPropagation();
@@ -5840,6 +6135,7 @@
     });
   });
   $('btnFollowCheck').addEventListener('click', function () { checkUpdates(true, false).then(renderFollows); });
+  $('btnSubCheck').addEventListener('click', function () { checkSubscriptions(true, false).then(renderSubscriptions); });
   $('tabLogin').addEventListener('click', function () { setAuthMode('login'); });
   $('tabRegister').addEventListener('click', function () { setAuthMode('register'); });
   $('btnAccessToken').addEventListener('click', function () { closeMenus(); closeMobileMenu(); showGate(); });
@@ -5855,8 +6151,9 @@
   $('authPass').addEventListener('keydown', function (e) { if (e.key === 'Enter') doAuth(); });
   $('dFav').addEventListener('click', function () { if (state.detail) toggleFav(detailItem()); });
   $('dFollow').addEventListener('click', function () { if (state.detail) toggleFollow(detailItem()); });
-  document.addEventListener('visibilitychange', function () { if (!document.hidden && state.user) checkUpdates(false, true); });
-  setInterval(function () { if (state.user) checkUpdates(false, true); }, 10 * 60 * 1000);
+  $('dSubscribe').addEventListener('click', function () { if (state.detail) toggleSubscribe(state.detail); });
+  document.addEventListener('visibilitychange', function () { if (!document.hidden && state.user) { checkUpdates(false, true); checkSubscriptions(false, true); } });
+  setInterval(function () { if (state.user) { checkUpdates(false, true); checkSubscriptions(false, true); } }, 10 * 60 * 1000);
   $('btnImpCancel').addEventListener('click', closeImport);
   $('btnImpOk').addEventListener('click', submitImport);
   $('brand').addEventListener('click', function () { setView('home'); loadHome(); });
@@ -6173,7 +6470,9 @@
     return refreshMe().then(function () {
       if (!state.user) return null;
       loadRate(); applyRate(); // 已登录：先套用该账号本地缓存的倍速
-      return Promise.all([loadFavs(), loadFollows(), mergeServerHistory(), syncRateFromServer()]).then(function () { return checkUpdates(false, true); });
+      return Promise.all([loadFavs(), loadFollows(), loadSubscriptions(), mergeServerHistory(), syncRateFromServer()]).then(function () {
+        checkUpdates(false, true); checkSubscriptions(false, true);
+      });
     });
     }).catch(function (e) { showError(e); });
   });

@@ -2539,15 +2539,17 @@ section("定时关闭与 HLS 完成预取（issue #44）");
   const schedTo = appSource.indexOf("  // ---- 播放失败三级阶梯", schedFrom);
   ok(schedFrom > 0 && schedTo > schedFrom, "app.js 能找到 scheduleAutoNext");
   const schedSlice = appSource.slice(schedFrom, schedTo);
-  const makeSched = (sleepMode, hasNext, allowed = true) => {
-    const st = { epSwitching: false, autoNextLatch: false, sleepMode, line: 0, epIdx: 0 };
-    const calls = { finished: 0, closed: 0, toast: [], next: [], timers: [] };
+  const makeSched = (sleepMode, hasNext, allowed = true, target) => {
+    const st = { epSwitching: false, autoNextLatch: false, sleepMode, line: 0, epIdx: 0, detail: { id: "season-1" } };
+    const calls = { finished: 0, closed: 0, toast: [], next: [], seasons: [], timers: [] };
     const player = { classList: { contains: () => false } };
-    const fn = new Function("state", "$", "autoNextAllowed", "canAutoNext", "finishEpisode", "closePlayer", "toast", "nextEpisode", "setTimeout",
+    const resolved = target !== undefined ? target : (hasNext ? { kind: "episode" } : null);
+    const fn = new Function("state", "$", "autoNextAllowed", "nextAutoTarget", "finishEpisode", "closePlayer", "toast", "nextEpisode", "startNextSeason", "setTimeout",
       schedSlice + "\n return scheduleAutoNext;")(
-      st, (id) => id === "player" ? player : {}, () => allowed, () => hasNext,
+      st, (id) => id === "player" ? player : {}, () => allowed, () => resolved,
       () => { calls.finished += 1; }, () => { calls.closed += 1; }, (m) => calls.toast.push(m),
-      (opts) => calls.next.push(opts), (f, ms) => { calls.timers.push({ f, ms }); return calls.timers.length; });
+      (opts) => calls.next.push(opts), (season) => calls.seasons.push(season),
+      (f, ms) => { calls.timers.push({ f, ms }); return calls.timers.length; });
     return { st, calls, fn };
   };
   const lastSeries = makeSched("series", false);
@@ -2569,6 +2571,26 @@ section("定时关闭与 HLS 完成预取（issue #44）");
   eq(midSeries.calls.next.length, 1, "300ms 后切到下一集");
   eq(midSeries.calls.next[0].auto, true, "非末集以自动方式续播");
   ok(appSource.includes("if (state.sleepMode === 'series' && !canAutoNext()) {"), "ended 监听同样处理末集 + 播完本剧");
+
+  // #49：当前季末集结束后统一走同一 scheduleAutoNext；有下一可播季则自动加载下一季第 1 集。
+  const season2 = { id: "season-2", season: 2, playable: true };
+  const nextSeason = makeSched("off", true, true, { kind: "season", season: season2 });
+  nextSeason.fn();
+  eq(nextSeason.calls.timers.length, 1, "跨季自动连播沿用 300ms 延迟");
+  nextSeason.calls.timers[0].f();
+  eq(nextSeason.calls.seasons.length, 1, "300ms 后加载下一季");
+  eq(nextSeason.calls.seasons[0].id, "season-2", "传入的是下一可播季");
+  eq(nextSeason.calls.next.length, 0, "跨季时不误调用下一集");
+  const nextSeasonSeries = makeSched("series", true, true, { kind: "season", season: season2 });
+  nextSeasonSeries.fn();
+  eq(nextSeasonSeries.calls.finished, 1, "播完本剧 + 跨季目标：先落盘暂停");
+  eq(nextSeasonSeries.calls.closed, 1, "播完本剧 + 跨季目标：保持原行为关闭播放器");
+  eq(nextSeasonSeries.calls.timers.length, 0, "播完本剧不自动跨季");
+  eq(nextSeasonSeries.calls.seasons.length, 0, "播完本剧不加载下一季");
+  const lastOffSeason = makeSched("off", false);
+  lastOffSeason.fn();
+  eq(lastOffSeason.calls.toast[lastOffSeason.calls.toast.length - 1], "已播完最后一季", "无下一季时提示已播完最后一季");
+  eq(lastOffSeason.calls.timers.length, 0, "无下一季时不排任何自动切换");
 
   // HLS：只有 live → VOD（ENDLIST）那一刻触发一次 prefetchNext，重复的 VOD 更新不重复预取。
   const liveFrom = appSource.indexOf("      function syncLive(d) {");

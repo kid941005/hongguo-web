@@ -282,6 +282,109 @@ export class UserStore {
       .run(Date.now(), userId, str(source, 64), str(vodId, 128));
   }
 
+  // ---- 订阅新季（issue #49） ----
+  listSubscriptions(userId) {
+    return this.db.prepare("SELECT * FROM subscriptions WHERE user_id = ? ORDER BY created_at DESC").all(userId).map((r) => ({
+      source: r.source, key: r.series_key, anchorId: r.anchor_id, title: r.title, cover: r.cover,
+      lastSeason: Number(r.last_season), lastSeasonId: r.last_season_id,
+      lastChecked: Number(r.last_checked), at: r.created_at,
+    }));
+  }
+
+  addSubscription(userId, item) {
+    const source = str(item.source, 64);
+    const key = str(item.key || item.seriesKey, 128);
+    if (!key) throw fail("BAD_INPUT", "缺少订阅标识");
+    const anchorId = str(item.anchorId || key, 128);
+    const lastSeason = Math.max(1, Math.floor(num(item.lastSeason, 1)));
+    const lastSeasonId = str(item.lastSeasonId || anchorId, 128);
+    this.db.prepare(
+      `INSERT INTO subscriptions (user_id, source, series_key, anchor_id, title, cover, last_season, last_season_id, last_checked, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
+       ON CONFLICT(user_id, source, series_key) DO UPDATE SET
+         anchor_id=excluded.anchor_id, title=excluded.title, cover=excluded.cover,
+         last_season=MAX(subscriptions.last_season, excluded.last_season),
+         last_season_id=CASE WHEN excluded.last_season > subscriptions.last_season THEN excluded.last_season_id ELSE subscriptions.last_season_id END`,
+    ).run(userId, source, key, anchorId, str(item.title), str(item.cover, 500), lastSeason, lastSeasonId, Date.now());
+    return { ok: true };
+  }
+
+  removeSubscription(userId, source, seriesKey) {
+    const src = str(source, 64);
+    const key = str(seriesKey, 128);
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      this.db.prepare("DELETE FROM subscription_notices WHERE user_id = ? AND source = ? AND series_key = ?").run(userId, src, key);
+      this.db.prepare("DELETE FROM subscriptions WHERE user_id = ? AND source = ? AND series_key = ?").run(userId, src, key);
+      this.db.exec("COMMIT");
+    } catch (error) {
+      try { this.db.exec("ROLLBACK"); } catch { /* 事务已经结束 */ }
+      throw error;
+    }
+    return { ok: true };
+  }
+
+  // 检查发现新季时：先写去重通知，再把基线推进到本次最高可播季；两步同一事务，避免通知重复或基线丢失。
+  recordSubscriptionNotices(userId, source, seriesKey, updates, lastSeason, lastSeasonId) {
+    const src = str(source, 64);
+    const key = str(seriesKey, 128);
+    const now = Date.now();
+    const inserted = [];
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      for (const u of updates || []) {
+        const season = Math.max(1, Math.floor(num(u.season, 1)));
+        const info = this.db.prepare(
+          `INSERT OR IGNORE INTO subscription_notices
+           (user_id, source, series_key, title, cover, season, season_id, season_title, episodes, created_at, read_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)`,
+        ).run(userId, src, key, str(u.title), str(u.cover, 500), season, str(u.seasonId, 128), str(u.seasonTitle), Math.max(0, Math.floor(num(u.episodes))), now);
+        if (Number(info.changes) > 0) {
+          inserted.push({ id: Number(info.lastInsertRowid), source: src, key, title: str(u.title), cover: str(u.cover, 500), season, seasonId: str(u.seasonId, 128), seasonTitle: str(u.seasonTitle), episodes: Math.max(0, Math.floor(num(u.episodes))), at: now, readAt: 0 });
+        }
+      }
+      const topSeason = Math.max(1, Math.floor(num(lastSeason, 1)));
+      this.db.prepare(
+        `UPDATE subscriptions SET
+           last_season = MAX(last_season, ?),
+           last_season_id = CASE WHEN ? > last_season THEN ? ELSE last_season_id END,
+           last_checked = ?
+         WHERE user_id = ? AND source = ? AND series_key = ?`,
+      ).run(topSeason, topSeason, str(lastSeasonId, 128), now, userId, src, key);
+      this.db.exec("COMMIT");
+    } catch (error) {
+      try { this.db.exec("ROLLBACK"); } catch { /* 事务已经结束 */ }
+      throw error;
+    }
+    return inserted;
+  }
+
+  markSubscriptionChecked(userId, source, seriesKey) {
+    this.db.prepare("UPDATE subscriptions SET last_checked = ? WHERE user_id = ? AND source = ? AND series_key = ?")
+      .run(Date.now(), userId, str(source, 64), str(seriesKey, 128));
+    return { ok: true };
+  }
+
+  listSubscriptionNotices(userId, limit = 50) {
+    const rows = this.db.prepare("SELECT * FROM subscription_notices WHERE user_id = ? ORDER BY created_at DESC, id DESC LIMIT ?")
+      .all(userId, Math.min(200, Math.max(1, Math.floor(Number(limit) || 50))));
+    return rows.map((r) => ({
+      id: Number(r.id), source: r.source, key: r.series_key, title: r.title, cover: r.cover,
+      season: Number(r.season), seasonId: r.season_id, seasonTitle: r.season_title,
+      episodes: Number(r.episodes), at: r.created_at, readAt: Number(r.read_at),
+    }));
+  }
+
+  unreadSubscriptionCount(userId) {
+    const row = this.db.prepare("SELECT COUNT(*) AS n FROM subscription_notices WHERE user_id = ? AND read_at = 0").get(userId);
+    return Number(row && row.n) || 0;
+  }
+
+  markSubscriptionNoticesRead(userId) {
+    this.db.prepare("UPDATE subscription_notices SET read_at = ? WHERE user_id = ? AND read_at = 0").run(Date.now(), userId);
+    return { ok: true };
+  }
+
   // ---- 偏好设置（播放倍速，跨设备同步） ----
   // 返回 { rate, updatedAt }；没有记录时 rate 为 null（前端据此回落到 1.0×）。
   getPrefs(userId) {
