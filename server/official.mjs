@@ -80,9 +80,10 @@ const CURRENT_APP_HOSTS = [
 const CURRENT_APP_PATH = "/novel/player/video_model/v1/";
 
 // 取址计划（纯函数，便于 selftest 钉住顺序与冷却语义）：
-//   默认：preload → SDK → currentApp → 旧签名链
-//   first：currentApp → preload → SDK → 旧签名链
-//   冷却：跳过 currentApp 与旧签名链，只保留 preload / SDK。
+//   合并后的真实顺序：playerTab（player 签名 GET video_tab）
+//                      → signed（V5/旧签名链）→ preload → sdk → currentAppTab → currentApp
+//   first：currentApp 提到最前；off：完全移除 currentApp 两条；
+//   冷却：跳过 currentApp 与旧签名链，只保留 playerTab / preload / SDK。
 export function officialFetchPlan({ currentAppMode = "1", sdkAvailable = false, cooling = false } = {}) {
   const mode = String(currentAppMode == null ? "" : currentAppMode).trim().toLowerCase();
   const off = mode === "0" || mode === "off" || mode === "false";
@@ -92,13 +93,18 @@ export function officialFetchPlan({ currentAppMode = "1", sdkAvailable = false, 
   // video_tab GET 与单集 POST 共用 currentApp 开关与冷却：前者能取 1080P，后者通常只有 720P。
   const currentAppTab = currentApp;
   const order = [];
-  if (first && currentApp) order.push("currentApp");
+  if (first && currentApp) {
+    order.push("currentApp");
+    if (currentAppTab) order.push("currentAppTab");
+  }
+  // player 签名 GET video_tab：2026-12-19 实测唯一稳定返回 360P–1080P 全档的通道
+  // （上游拒绝 video_tab 的 V5/Medusa 签名，回 200 空正文）。
+  order.push("playerTab");
+  if (!coolingNow) order.push("signed");
   order.push("preload");
   if (sdkAvailable) order.push("sdk");
   if (!first && currentAppTab) order.push("currentAppTab");
   if (!first && currentApp) order.push("currentApp");
-  if (first && currentAppTab) order.push("currentAppTab");
-  if (!coolingNow) order.push("signed");
   return {
     mode,
     off,
@@ -147,6 +153,11 @@ const signPlaybackV5 = v5.signPlaybackV5;
 
 // 空响应后的全局冷却：这段时间内不再打上游，直接让调用方回落 360P 兼容通道。
 const EMPTY_COOLDOWN = 90 * 1000;
+
+// SDK 会话交换（mssdk get_token）被上游按 IP 限流后的冷却。
+// 上游按 IP 限流，冷却窗口至少几十秒；这段时间里反复重试只会把窗口越拖越长。
+// 冷却期内官方通道直接走旧签名链（仍然能给 1080P 全档）。
+const SDK_QUIET_MS = 60 * 1000;
 
 // 参考实现的设备基座（红果 7.1.3.32 / Redmi 25053RT47C 匿名档）。
 // 注意：video_tab 用 73932 播放器版本、旧 POST 链路用 74332，两处版本不同，不能混用。
@@ -217,8 +228,26 @@ const BIZ_PARAM = {
 
 const MODEL_TTL = 10 * 60 * 1000; // 模型缓存 10 分钟（签名 URL 有效期约 6 小时）
 const MODEL_FAIL_TTL = 10 * 1000; // 失败缓存 10 秒，避免反复打上游风控
-const DEVICE_TTL = 6 * 60 * 60 * 1000;
+// 风控/限流类失败的缓存要短：上游很快恢复，缓存 10 秒会让用户「再点一次」
+// 直接吃到旧错误，表现成「怎么都看不了」。确定性失败（集不存在等）仍按 10 秒缓存。
+const MODEL_FAIL_TTL_TRANSIENT = 2 * 1000;
 const MODEL_TIMEOUT = 12000;
+
+// 上游「瞬态」失败的共同特征：SDK 会话交换被限流/风控、空正文、网络抖动。
+// 这类失败隔几百毫秒重试通常就恢复，必须与「确定性失败」分开处理。
+//
+// 「playback model unavailable」是 SDK 通道最常见的瞬态形态：会话交换本身成功，
+// 但上游在限流窗口里不吐 video_model（实测连续解析不同集时约 1/3 概率）。
+// 它的报文里既没有「空响应」也没有「限流」字样，早先漏在这里 → 一次失败就
+// 直接降级成 360P 兼容档，用户看到的是「没有高清档、也播不了」。
+const TRANSIENT_UPSTREAM =
+  /sdk-response-empty|sdk-exchange-refused|sdk-session-status|playback model unavailable|空响应|限流|风控|冷却中|timeout|ETIMEDOUT|ECONN|EAI_AGAIN|socket hang up/i;
+export function isTransientUpstreamError(error) {
+  const text = String(
+    (error && (error.code ? error.code + " " : "") + ((error && error.message) || error)) || ""
+  );
+  return TRANSIENT_UPSTREAM.test(text);
+}
 
 // 质量档位：按分辨率从高到低，前端清晰度菜单直接用。
 
@@ -311,6 +340,75 @@ export function signPlaybackRequest({ epId, identity, ts, ticket, randField, lad
     body,
     headers,
   };
+}
+
+// 红果官方档位的编码：bytevc1 = H.265/HEVC，bytevc2 = H.266/VVC。
+// VVC 目前没有任何浏览器能解，必须单独标出来，否则会被误当成 HEVC 去试。
+function codecOf(raw) {
+  const s = String(raw || "").toLowerCase();
+  if (/bytevc2|vvc|h266/.test(s)) return "vvc";
+  if (/bytevc1|hevc|hev|hvc|h265/.test(s)) return "hevc";
+  if (/avc|h264/.test(s)) return "h264";
+  return "unknown";
+}
+
+// 把上游播放模型（video_list）归一成内部档位列表。
+// 导出到模块级是为了让 selftest 能离线校验「主/备 URL 都保留」这条不变量 ——
+// CDN 节点降级（main 403 → backup）依赖它。
+export function tiersOfModel(model, deriveContentKey) {
+  const list = Array.isArray(model.video_list) ? model.video_list : [];
+  const tiers = [];
+  for (const item of list) {
+    if (!item || typeof item !== "object") continue;
+    const meta = item.video_meta || {};
+    const mainUrl = String(item.main_url || "").trim();
+    const backupUrl = String(item.backup_url || "").trim();
+    // 主/备 URL 都是签名地址：上游每次解析会随机挑 CDN 节点，其中约 1/6 的节点
+    // 会返回失效签名（实测 v5-bd-daily-reading-video 恒 403，其余节点 206）。
+    // 两个地址都要留住 —— 主节点 403 时可以立刻换备用节点，不必重新解析模型。
+    const url = mainUrl || backupUrl;
+    if (!/^https?:\/\//i.test(url)) continue;
+    const pixelHeight = Number(meta.vheight) || 0;
+    const pixelWidth = Number(meta.vwidth) || 0;
+    if (!pixelHeight) continue;
+    const definition = String(meta.definition || "").trim().toLowerCase();
+    // definition 是「1080p」这类档位名；vwidth/vheight 是竖屏像素（1080x1920）。
+    // 菜单里按习惯用档位名（1080P/720P），像素尺寸单独保留。
+    const matched = /^(\d{3,4})p$/.exec(definition);
+    const nominal = matched ? Number(matched[1]) : pixelHeight;
+    const key = nominal + "p";
+    const spade = item.spade_a || (item.encrypt_info && item.encrypt_info.spade_a) || "";
+    let contentKey = null;
+    if (spade) {
+      try {
+        contentKey = deriveContentKey(spade);
+      } catch {
+        contentKey = null; // 派生失败说明该档不是 CENC，按明文处理
+      }
+    }
+    const codec = codecOf(meta.codec_type);
+    tiers.push({
+      key,
+      label: nominal + "P",
+      height: nominal,
+      width: pixelWidth,
+      pixelWidth,
+      pixelHeight,
+      codec,
+      bitrate: Number(meta.bitrate) || 0,
+      size: Number(meta.size) || 0,
+      url,
+      backupUrl: url === mainUrl ? backupUrl : "",
+      contentKey,
+    });
+  }
+  // 去重（同一 definition 只留码率最高的一条），按高度降序。
+  const best = new Map();
+  for (const tier of tiers) {
+    const prev = best.get(tier.key);
+    if (!prev || tier.bitrate > prev.bitrate) best.set(tier.key, tier);
+  }
+  return Array.from(best.values()).sort((a, b) => b.height - a.height);
 }
 
 export function createOfficial({ register, deriveContentKey, devices, sdk } = {}) {
@@ -414,7 +512,11 @@ export function createOfficial({ register, deriveContentKey, devices, sdk } = {}
   };
   // 空响应后的全局冷却截止时间（见 EMPTY_COOLDOWN）。
   let quietUntil = 0;
-  // 播放取址用的设备身份（含 cdid）。60 秒内复用，只有业务错误才换号。
+  // SDK 通道的限流冷却：上游按 IP 限流 get_token 时，连打三次只是把窗口拖长。
+  // 冷却期内直接跳过 SDK、立刻走主链（play 延迟从 13s 降到 1s 上下）。
+  let sdkQuietUntil = 0;
+  // 播放取址用的「一次性设备身份」（含 cdid）。60 秒内复用，避免每发都注册把注册接口打成风控。
+  // （只有业务错误才换号。）
   let playIdentity = null;
   let playIdentityAt = 0;
   // 设备身份现状随 /api/metrics 一起暴露（source / 轮换次数 / 被节流次数），只含脱敏设备号。
@@ -458,6 +560,18 @@ export function createOfficial({ register, deriveContentKey, devices, sdk } = {}
     playIdentity = identity;
     playIdentityAt = Date.now();
     return identity;
+  }
+
+  // 丢掉当前播放身份：上游对「设备身份」是一次性的 —— 同一份身份再取一次址
+  // 会回 200 空正文。空正文的含义是「这份身份废了」，不是「整个上游限流」，
+  // 所以正确的处置是换一份新身份重试，而不是把整条官方通道冻住。
+  //
+  // 2026-12-17 实测踩过的坑：第 11 集取址遇到一次空正文 → 旧逻辑置 90 秒全局
+  // 冷却 → 这一集和别的集全部 502，用户看到的是「这集卡住/剧坏了」。
+  function invalidatePlayIdentity() {
+    playIdentity = null;
+    playIdentityAt = 0;
+    stats.identityInvalidated = (stats.identityInvalidated || 0) + 1;
   }
 
   // 非签名兜底路径统一走持久化身份仓库（旧行为，只在 HONGGUO_OFFICIAL_UNSIGNED=1 时用）。
@@ -618,8 +732,12 @@ export function createOfficial({ register, deriveContentKey, devices, sdk } = {}
     }
     if (!text.trim()) {
       stats.empty += 1;
-      quietUntil = Date.now() + EMPTY_COOLDOWN;
-      const error = new Error(label + " 空响应（上游限流）");
+      // 空正文 = 这份身份/签名被上游拒了，不是出口 IP 被限流。
+      // 2026-12-19 实测：V5 签名的 currentApp / currentAppTab 一律回 200 + 0 字节。
+      // 这里绝不能写全局冷却 —— 那会把唯一还能用的 player 签名通道一起冻住 90 秒。
+      // 按本地惯例：丢掉这份身份、换新的重试。
+      invalidatePlayIdentity();
+      const error = new Error(label + " 空响应（身份失效，换身份重试）");
       error.code = "CURRENT_APP_EMPTY";
       throw error;
     }
@@ -731,8 +849,10 @@ export function createOfficial({ register, deriveContentKey, devices, sdk } = {}
     if (resp.status !== 200) throw new Error(label + " HTTP " + resp.status);
     if (!text.trim()) {
       stats.empty += 1;
-      quietUntil = Date.now() + EMPTY_COOLDOWN;
-      throw new Error(label + " 空响应（上游限流）");
+      // 空正文 = 这份设备身份废了（上游对身份一次性），不是全局限流。
+      // 换一份新身份重试，不要把整条官方通道冻住 90 秒。
+      invalidatePlayIdentity();
+      throw new Error(label + " 空响应（身份失效，换身份重试）");
     }
     return parsePlayerModel(text, epId);
   }
@@ -788,8 +908,10 @@ export function createOfficial({ register, deriveContentKey, devices, sdk } = {}
     if (resp.status !== 200) throw new Error("video_tab(v5) HTTP " + resp.status);
     if (!text.trim()) {
       stats.empty += 1;
-      quietUntil = Date.now() + EMPTY_COOLDOWN;
-      throw new Error("video_tab(v5) 空响应（上游限流）");
+      // 空正文 = 这份设备身份废了（上游对身份一次性），不是全局限流。
+      // 换一份新身份重试，不要把整条官方通道冻住 90 秒。
+      invalidatePlayIdentity();
+      throw new Error("video_tab(v5) 空响应（身份失效，换身份重试）");
     }
     return parseTabModel(text, epId);
   }
@@ -923,9 +1045,10 @@ export function createOfficial({ register, deriveContentKey, devices, sdk } = {}
     if (resp.status !== 200) throw new Error(label + " HTTP " + resp.status);
     if (!text.trim()) {
       stats.empty += 1;
-      // 空正文 = 出口 IP 已被限流。设全局冷却，避免把惩罚窗越拖越长。
-      quietUntil = Date.now() + EMPTY_COOLDOWN;
-      throw new Error(label + " 空响应（上游限流）");
+      // 空正文 = 这份身份废了（上游对身份一次性），不是全局限流。
+      // 丢身份、换新的重试，不要把整条官方通道冻住 90 秒。
+      invalidatePlayIdentity();
+      throw new Error(label + " 空响应（身份失效，换身份重试）");
     }
     return legacy ? parseModel(text, epId) : parseTabModel(text, epId);
   }
@@ -1066,7 +1189,12 @@ export function createOfficial({ register, deriveContentKey, devices, sdk } = {}
       const cached = cache.get(key);
       if (cached) {
         if (cached.value && Date.now() - cached.time < MODEL_TTL) return cached.value;
-        if (cached.error && Date.now() - cached.time < MODEL_FAIL_TTL) throw cached.error;
+        if (cached.error) {
+          const ttl = isTransientUpstreamError(cached.error)
+            ? MODEL_FAIL_TTL_TRANSIENT
+            : MODEL_FAIL_TTL;
+          if (Date.now() - cached.time < ttl) throw cached.error;
+        }
         cache.delete(key); // 已过期：顺手删掉，别把内存当垃圾场
       }
       const running = inflight.get(key);
@@ -1102,10 +1230,18 @@ export function createOfficial({ register, deriveContentKey, devices, sdk } = {}
     throwIfAborted(signal);
     const unsigned = String(process.env.HONGGUO_OFFICIAL_UNSIGNED || "") === "1";
     let lastError = null;
-    // 0.16.30 单集 video_model（currentApp 协议）。
-    // v0.14.31 起默认顺序改为 preload → SDK（1080P）→ currentApp（720P 兜底）→ 旧签名链，
-    // 避免 currentApp 先成功把 SDK 的 1080P 永久挡在 10 分钟缓存之外。
-    // HONGGUO_CURRENT_APP=first 时仍可把 currentApp 提到最前；=0/off 关闭。
+    // SDK 通道失败的原因：其它通道兜底也失败时要一起报出来，否则用户只看到
+    // 「主链失败」，看不到真正卡住的是 SDK 限流。
+    // 声明必须在函数作用域 —— 放块内会在块外访问时抛
+    // ReferenceError: legacyFallbackError is not defined，把真实原因盖掉。
+    let legacyFallbackError = null;
+    // 冷却期的报错要保留在最终消息里：否则冷却时先试的兜底通道会把「冷却」这个
+    // 真正的根因盖掉，用户只看到一个无关的上游错误。
+    let coolingError = null;
+    // 取址计划（上游 0.17.4 引入，纯函数，selftest 钉住顺序与冷却语义）：
+    //   playerTab（player 签名 GET video_tab）→ signed（V5/旧签名链）
+    //   → preload（免签）→ sdk → currentAppTab → currentApp（单集 POST）
+    // HONGGUO_CURRENT_APP=first 把 currentApp 提到最前；=0/off 关闭 currentApp 两条。
     const currentAppMode = String(process.env.HONGGUO_CURRENT_APP || "1").trim().toLowerCase();
     const plan = officialFetchPlan({
       currentAppMode,
@@ -1138,7 +1274,11 @@ export function createOfficial({ register, deriveContentKey, devices, sdk } = {}
     // currentApp 协议的 video_tab GET：同一设备身份下可取 1080P，优先于只有 720P 的单集 POST。
     let currentAppTabTried = false;
     const tryCurrentAppTab = async () => {
-      if (!plan.currentAppTab || currentAppTabTried) return null;
+      if (!plan.currentAppTab) {
+        if (plan.cooling) stats.currentAppTabSkipped = (stats.currentAppTabSkipped || 0) + 1;
+        return null;
+      }
+      if (currentAppTabTried) return null;
       currentAppTabTried = true;
       try {
         const model = await currentAppTabFetch({ epId: key, options });
@@ -1153,74 +1293,46 @@ export function createOfficial({ register, deriveContentKey, devices, sdk } = {}
         return null;
       }
     };
+    // first 模式：currentApp 两条最先试（上游的「currentApp 优先」开关）。
     if (plan.firstCurrentApp) {
-      const model = await tryCurrentApp();
-      if (model) {
+      const first = (await tryCurrentAppTab()) || (await tryCurrentApp());
+      if (first) {
         quietUntil = 0;
-        remember(key, { time: Date.now(), value: model });
+        remember(key, { time: Date.now(), value: first });
         stats.ok += 1;
-        return model;
+        return first;
       }
     }
-    // 0) 首选 preload 通道：无需签名/设备注册，直接返回完整 video_model（全档 HEVC + CENC）。
-    //    2026-12-01 起这是唯一稳定可用的取址入口，失败才继续 SDK / currentApp / 旧签名链。
-    try {
-      const model = await preloadFetch(key, options);
-      throwIfAborted(signal);
-      quietUntil = 0;
-      remember(key, { time: Date.now(), value: model });
-      stats.ok += 1;
-      return model;
-    } catch (error) {
-      throwIfAborted(signal);
-      lastError = error;
-      stats.preloadFailed = (stats.preloadFailed || 0) + 1;
-      stats.lastPreloadError = String((error && error.message) || error).slice(0, 300);
-    }
-    // 1) SDK v5 通道：能拿 1080P/720P 全档与 CENC 密钥。失败（含未安装 Python）时才走 currentApp/旧链。
-    // 注意：旧链的「空正文冷却」不影响 SDK 通道——冷却只说明纯 HTTP 签名已失效，SDK 仍可能成功。
-    if (plan.sdk && sdkPlayback) {
-      try {
-        // SDK 子进程接口不接受 signal：停止等待并禁止回填，晚到的结果会被丢弃。
-        const model = await raceAbort(Promise.resolve().then(() => sdkPlayback.resolve(key)), signal);
-        throwIfAborted(signal);
-        quietUntil = 0;
-        remember(key, { time: Date.now(), value: model });
-        stats.ok += 1;
-        return model;
-      } catch (error) {
-        throwIfAborted(signal);
-        lastError = error;
-        stats.sdkFailed = (stats.sdkFailed || 0) + 1;
-        stats.lastSdkError = String((error && error.message) || error).slice(0, 300);
-        stats.lastSdkErrorAt = Date.now();
-      }
-    }
-    // 1.5) currentApp 协议的 video_tab GET：同一身份下通常有 1080P，优先于单集 POST。
-    {
-      const model = await tryCurrentAppTab();
-      if (model) {
-        quietUntil = 0;
-        remember(key, { time: Date.now(), value: model });
-        stats.ok += 1;
-        return model;
-      }
-    }
-    // 2) 单集 video_model：只作为 SDK 之后的高优先级兜底（通常 720P，低于 SDK 的 1080P）。
-    //    同一次 runFetch 最多试一次；first 模式已在前面试过，这里不会重复。
-    {
-      const model = await tryCurrentApp();
-      if (model) {
-        quietUntil = 0;
-        remember(key, { time: Date.now(), value: model });
-        stats.ok += 1;
-        return model;
-      }
-    }
-    if (Date.now() < quietUntil) throw new Error("官方通道冷却中（上次空正文，稍后自动恢复）");
+    // 上游 v0.19 把 preload / SDK / currentApp 放在最前面（它们的签名链路当时还有效）。
+    // 2026-12-19 实测：preload（免签）与 currentApp/currentAppTab（V5 签名）全部回 200 空正文，
+    // 上游已拒绝 V5/Medusa 签名；唯一还活着的是 player 签名的 GET video_tab。
+    // 因此主链固定走 player 签名（见下），上游这三条降级为兜底，放在主链之后。
+
     // 可重试判据：空正文 / 业务错误码 / 缺条目。网络错误、403/429 直接放弃，别白打上游。
     const retriable = /空响应|错误码|缺少条目|没有 video_model|video_list/;
-    if (unsigned) {
+    // ── 主链：player 签名 GET video_tab → V5 GET video_tab → V5 POST 主/备 → 旧 model POST ──
+    //
+    // 为什么把 player 签名放最前：上游现在**拒绝 video_tab 的 V5/Medusa 签名**
+    // （回 200 + 0 字节），但**player 签名（x-argus/x-ladon）的同一个 GET 正常**，
+    // 实测直接拿到 22KB 正文 + 1080P 全档（360p/480p/540p/720p/1080p，全 HEVC）。
+    // 上游参考实现（jackotom/hongguo-drama）也是这么做的：源码注释明写
+    // 「video_tab 属于 player 家族，离线 V5/Medusa 签名会被空正文拒绝」，
+    // 并把该路由的 auth 从 v5 降级成 player。
+    //
+    // 身份一次性：player 签名回空正文 = 这份身份废了 → 丢弃身份、换新的重试一次。
+    //
+    // 2026-12-19 实测：上游的 preload（免签）与 currentApp/currentAppTab（V5 签名）
+    // 全部回 200 空正文，整条上游旧链已经不可用；因此主链固定走 player 签名，
+    // 上游那三条通道降级为兜底（放在主链与 SDK 之后），只在主链也失败时才试。
+    if (options.skipLegacy) {
+      // 调用方告知旧链已熔断：不再白等 12s，直接跳到后面的兜底通道。
+      lastError = new Error("旧签名链路处于冷却中（官方 SDK 通道不可用），请稍后重试");
+    } else if (Date.now() < quietUntil) {
+      // 冷却只由 403/429 触发（出口 IP 真被风控）：空正文不再进冷却，
+      // 否则会把唯一还能用的 player 签名通道一起冻住 90 秒。
+      coolingError = new Error("官方通道冷却中（上次空正文，稍后自动恢复）");
+      lastError = coolingError;
+    } else if (unsigned) {
       const attempts = [
         () => requestTabUnsigned(key, options),
         () => requestTabUnsigned(key, { ...options, freshIdentity: true }),
@@ -1240,15 +1352,17 @@ export function createOfficial({ register, deriveContentKey, devices, sdk } = {}
         }
       }
     } else {
-      // 主链路：V5 无正文 GET video_tab → V5 POST 主/备 host → 旧 video_tab → 旧 POST。
-      // 2026-11-20 起上游对 V5 POST 与旧 x-argus 链路一律回 200 空正文，GET video_tab 才是可用通道。
       const chain = [
+        () => signedFetch({ epId: key, legacy: false, options }),
+        () => signedFetch({ epId: key, legacy: false, options: { ...options, freshIdentity: true } }),
         () => v5TabFetch({ epId: key, options }),
+        () => v5TabFetch({ epId: key, options: { ...options, freshIdentity: true } }),
         () => v5Fetch({ epId: key, options }),
         () => v5Fetch({ epId: key, alternate: true, options }),
-        () => signedFetch({ epId: key, legacy: false, options: { ...options, freshIdentity: true } }),
         () => signedFetch({ epId: key, legacy: true, options: { ...options, freshIdentity: true } }),
       ];
+      // 空正文最多容忍 4 发（够覆盖「换身份重试 + 换签名家族」），再多就是自己制造风控。
+      let emptyTries = 0;
       for (let idx = 0; idx < chain.length; idx += 1) {
         try {
           const model = await chain[idx]();
@@ -1261,10 +1375,113 @@ export function createOfficial({ register, deriveContentKey, devices, sdk } = {}
           lastError = error;
           const message = String((error && error.message) || error);
           if (/风控|HTTP 403|HTTP 429/.test(message)) break;
+          if (/空响应/.test(message)) {
+            // 空正文 = 这份身份废了（已在取址函数里把身份丢掉）；
+            // 链子里下一发会用新身份。够试几发就停，别连打上游。
+            emptyTries += 1;
+            if (emptyTries >= 4) break;
+            continue;
+          }
           if (!retriable.test(message)) break;
           if (Date.now() < quietUntil) break; // 一进入冷却就停，别继续换身份/接口把惩罚窗拖长
         }
       }
+    }
+    // ── 兜底 1：上游 preload（免签 POST）────────────────────────────────────────
+    if (plan.preload) {
+      try {
+        const model = await preloadFetch(key, options);
+        throwIfAborted(signal);
+        quietUntil = 0;
+        remember(key, { time: Date.now(), value: model });
+        stats.ok += 1;
+        return model;
+      } catch (error) {
+        throwIfAborted(signal);
+        lastError = error;
+        stats.preloadFailed = (stats.preloadFailed || 0) + 1;
+        stats.lastPreloadError = String((error && error.message) || error).slice(0, 300);
+      }
+    }
+    // ── 兜底 2：官方 SDK 通道（能给 CENC 密钥）──────────────────────────────────
+    // SDK 只先试一次，失败立刻走下一条（实测 0.2–0.5s）：
+    // 上游把 SDK 的播放 POST 闸住时（2026-12-17 实测），退避 1+3+8s 会把
+    // /api/play 的 10s 预算整个吃掉，后面的通道根本没机会跑。
+    const trySdk = async () => {
+      try {
+        // SDK 子进程接口不接受 signal：停止等待并禁止回填，晚到的结果会被丢弃。
+        const model = await raceAbort(Promise.resolve().then(() => sdkPlayback.resolve(key)), signal);
+        throwIfAborted(signal);
+        quietUntil = 0;
+        sdkQuietUntil = 0;
+        remember(key, { time: Date.now(), value: model });
+        stats.ok += 1;
+        return { ok: true, model };
+      } catch (error) {
+        throwIfAborted(signal);
+        stats.sdkFailed = (stats.sdkFailed || 0) + 1;
+        stats.lastSdkError = String((error && error.message) || error).slice(0, 300);
+        stats.lastSdkErrorAt = Date.now();
+        if (error) error.sdkChannel = true;
+        // 限流类失败：拉闸一段时间，别再连打上游把惩罚窗拖长。
+        // 冷却期内请求直接走别的通道，延迟从 13s 降到 1s 上下。
+        if (isTransientUpstreamError(error)) {
+          sdkQuietUntil = Date.now() + SDK_QUIET_MS;
+          stats.sdkQuietUntil = sdkQuietUntil;
+        }
+        return { ok: false, error };
+      }
+    };
+    if (plan.sdk && sdkPlayback && sdkPlayback.available) {
+      if (Date.now() < sdkQuietUntil) {
+        // 限流冷却中：不再白打上游，直接走后面的通道。
+        stats.sdkSkipped = (stats.sdkSkipped || 0) + 1;
+        const waitSec = Math.ceil((sdkQuietUntil - Date.now()) / 1000);
+        legacyFallbackError = new Error("官方 SDK 通道限流冷却中（还有 " + waitSec + "s）");
+      } else {
+        const sdk = await trySdk();
+        if (sdk.ok) return sdk.model;
+        legacyFallbackError = sdk.error;
+      }
+    }
+    // ── 兜底 3：上游 currentAppTab（video_tab GET，V5 签名）────────────────────────
+    // 冷却期/关闭时由 helper 内部跳过（并计入 skipped），这里照常调用，
+    // 否则「冷却期跳过了 currentApp」这条状态就永远记不上。
+    {
+      const model = await tryCurrentAppTab();
+      if (model) {
+        quietUntil = 0;
+        remember(key, { time: Date.now(), value: model });
+        stats.ok += 1;
+        return model;
+      }
+    }
+    // ── 兜底 4：上游 currentApp（单集 video_model POST，V5 签名）───────────────────
+    {
+      const model = await tryCurrentApp();
+      if (model) {
+        quietUntil = 0;
+        remember(key, { time: Date.now(), value: model });
+        stats.ok += 1;
+        return model;
+      }
+    }
+    // 全都失败：再回头试一次 SDK（带一点退避）。
+    // 上游旧链也被关掉、而 SDK 只是瞬态抖动时，这是最后的机会。
+    if (legacyFallbackError && sdkPlayback && sdkPlayback.available && Date.now() >= sdkQuietUntil) {
+      await new Promise((resolve) => setTimeout(resolve, 1000));
+      const retry = await trySdk();
+      if (retry.ok) return retry.model;
+      legacyFallbackError = retry.error;
+    }
+    // 所有通道都失败：把冷却原因与 SDK 的原因都带进错误消息 —— 否则用户看到的只是
+    // 「主链失败」，而真正卡住的是冷却或 SDK 限流，排查方向会被带偏。
+    if (coolingError && lastError && lastError !== coolingError) {
+      lastError.message = coolingError.message + "；" + String(lastError.message || lastError);
+    }
+    if (legacyFallbackError && lastError) {
+      const sdkNote = String((legacyFallbackError && legacyFallbackError.message) || legacyFallbackError).slice(0, 160);
+      lastError.message = String(lastError.message || lastError) + "（SDK 通道同样失败：" + sdkNote + "）";
     }
     throwIfAborted(signal);
     if (!lastError) lastError = new Error("官方取址失败");
@@ -1272,64 +1489,9 @@ export function createOfficial({ register, deriveContentKey, devices, sdk } = {}
     markError(lastError);
     throw lastError;
   }
-  // 红果官方档位的编码：bytevc1 = H.265/HEVC，bytevc2 = H.266/VVC。
-  // VVC 目前没有任何浏览器能解，必须单独标出来，否则会被误当成 HEVC 去试。
-  function codecOf(raw) {
-    const s = String(raw || "").toLowerCase();
-    if (/bytevc2|vvc|h266/.test(s)) return "vvc";
-    if (/bytevc1|hevc|hev|hvc|h265/.test(s)) return "hevc";
-    if (/avc|h264/.test(s)) return "h264";
-    return "unknown";
-  }
-
+  // 档位归一逻辑在模块级 tiersOfModel（可被 selftest 离线校验）。
   function tiersOf(model) {
-    const list = Array.isArray(model.video_list) ? model.video_list : [];
-    const tiers = [];
-    for (const item of list) {
-      if (!item || typeof item !== "object") continue;
-      const meta = item.video_meta || {};
-      const url = String(item.main_url || item.backup_url || "").trim();
-      if (!/^https?:\/\//i.test(url)) continue;
-      const pixelHeight = Number(meta.vheight) || 0;
-      const pixelWidth = Number(meta.vwidth) || 0;
-      if (!pixelHeight) continue;
-      const definition = String(meta.definition || "").trim().toLowerCase();
-      // definition 是「1080p」这类档位名；vwidth/vheight 是竖屏像素（1080x1920）。
-      // 菜单里按习惯用档位名（1080P/720P），像素尺寸单独保留。
-      const matched = /^(\d{3,4})p$/.exec(definition);
-      const nominal = matched ? Number(matched[1]) : pixelHeight;
-      const key = nominal + "p";
-      const spade = item.spade_a || (item.encrypt_info && item.encrypt_info.spade_a) || "";
-      let contentKey = null;
-      if (spade) {
-        try {
-          contentKey = deriveContentKey(spade);
-        } catch {
-          contentKey = null; // 派生失败说明该档不是 CENC，按明文处理
-        }
-      }
-      const codec = codecOf(meta.codec_type);
-      tiers.push({
-        key,
-        label: nominal + "P",
-        height: nominal,
-        width: pixelWidth,
-        pixelWidth,
-        pixelHeight,
-        codec,
-        bitrate: Number(meta.bitrate) || 0,
-        size: Number(meta.size) || 0,
-        url,
-        contentKey,
-      });
-    }
-    // 去重（同一 definition 只留码率最高的一条），按高度降序。
-    const best = new Map();
-    for (const tier of tiers) {
-      const prev = best.get(tier.key);
-      if (!prev || tier.bitrate > prev.bitrate) best.set(tier.key, tier);
-    }
-    return Array.from(best.values()).sort((a, b) => b.height - a.height);
+    return tiersOfModel(model, deriveContentKey);
   }
 
   function pickTier(tiers, quality) {
@@ -1353,6 +1515,11 @@ export function createOfficial({ register, deriveContentKey, devices, sdk } = {}
 
   return {
     stats,
+    // 诊断/备用取址：直接试旧签名链（纯 HTTP 签名，不消耗官方 SDK 的会话配额）。
+    // 官方 SDK 通道被上游按 IP 限流时，这是唯一可能还能拿到高清的路径。
+    async debugLegacyFetch(epId, { freshIdentity = false, host } = {}) {
+      return v5TabFetch({ epId, options: { freshIdentity }, host });
+    },
     // 首块解密出来不是 MP4 时，说明这份播放模型（签名 URL + 内容密钥）已失效，
     // 清掉这一集的缓存，让下一次取址重新打上游（A3）。失败缓存同样清掉，
     // 否则 MODEL_FAIL_TTL 内的重取会直接命中上次的错误。
@@ -1378,8 +1545,8 @@ export function createOfficial({ register, deriveContentKey, devices, sdk } = {}
       return { tiers, expire: Number(model.url_expire) || 0, duration: Number(model.video_duration) || 0 };
     },
     // 返回可直接交给 vendor 的 prepareHeader/remoteRange/decryptPartial 的 stream 对象。
-    async stream(epId, quality = "auto") {
-      const model = await fetchModel(epId);
+    async stream(epId, quality = "auto", options = {}) {
+      const model = await fetchModel(epId, options);
       const tiers = tiersOf(model);
       const tier = pickTier(tiers, quality);
       if (!tier) throw new Error("官方接口没有可用清晰度");
@@ -1388,6 +1555,7 @@ export function createOfficial({ register, deriveContentKey, devices, sdk } = {}
         tiers,
         stream: {
           url: tier.url,
+          backupUrl: tier.backupUrl || "",
           key: tier.contentKey,
           codec: tier.codec,
           quality: tier.label,

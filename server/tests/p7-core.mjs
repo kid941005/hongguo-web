@@ -731,6 +731,8 @@ await test("env: 非法 TRANSCODE_* / HLS_TC_* 数值回退默认并夹取，不
       TRANSCODE_READ_TIMEOUT_MS: "-5",
       TRANSCODE_THREADS: "NaN",
       TRANSCODE_MAX_CONCURRENT: "abc",
+      // PR #31：并发默认随 CPU 核数自适应；固定核数让回退值可断言（8 核 → 4 路）。
+      TRANSCODE_CPU_CORES: "8",
       TRANSCODE_QUEUE_WAIT_MS: "Infinity",
       HLS_TC_IDLE_MS: "NaN",
       HLS_TC_TTL_MS: "abc",
@@ -743,7 +745,7 @@ await test("env: 非法 TRANSCODE_* / HLS_TC_* 数值回退默认并夹取，不
   const out = JSON.parse(String(child.stdout).trim().split(String.fromCharCode(10)).pop());
   assert.match(out.oom, /^SOURCE_OOM:.*67108864/, "非法 MAX_INPUT 应回退 64MB 上限: " + out.oom);
   assert.ok(!out.args.includes("-threads"), "非法 TRANSCODE_THREADS 不应输出 -threads: " + out.args.join(" "));
-  assert.equal(out.stats.limit, 2);
+  assert.equal(out.stats.limit, 4);
   assert.equal(out.stats.queueWaitMs, 8000);
   assert.equal(out.stats.idleMs, 5 * 60 * 1000);
   assert.equal(out.stats.ttlMs, 30 * 60 * 1000);

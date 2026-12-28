@@ -7,6 +7,8 @@ const HG_SERIES_BASE = 'https://reading.snssdk.com';
 const HG_DISCOVERY_PATHS = new Set([
     '/reading/bookapi/plan/v',
     '/reading/bookapi/bookmall/cell/change/v',
+    // 短剧「全量分集列表」通道（2026-11-28 逆向番茄小说 7.4.3.32 确认，见下）。
+    '/reading/bookapi/video_tab/multi_video_detail/v',
 ]);
 
 function hgPositiveInt(value) {
@@ -99,7 +101,76 @@ async function appSeriesSeasons(rawId) {
     return { list: [...rows.values()].sort((a, b) => a.season - b.season) };
 }
 
-
+// ===== 本地补丁：短剧「全量分集列表」通道 =====
+//
+// 来源（2026-11-28 逆向记录，官方 APK：番茄小说 novelread 7.4.3.32）：
+//   https://lf9-apk.ugapk.cn/package/apk/novelread/12267_74532/
+//   novelread_69321526a_v12267_74532_46e0_1794485793.apk
+// 静态证据（jadx 反编译 classes9.dex → com/dragon/read/rpc/rpc/c.java）：
+//   @RpcOperation("$GET /reading/bookapi/video_tab/multi_video_detail/v:version/")
+//   Observable<MGetVideoDetailResponse> mGetVideoDetailRxJava(VideoDetailRequest r);
+//   VideoDetailRequest 字段：vs_id_type / video_series_id / source / query /
+//                            from_video_id / image_shrink_datas_str / screen_width_px /
+//                            is_horizontal_screen
+//   VideoSeriesIdType 枚举：VideoId(0) / SeriesId(1) / PostId(2)
+// 运行时证据（2026-11-28 实测）：
+//   GET reading.snssdk.com/reading/bookapi/video_tab/multi_video_detail/v
+//       ?video_series_id=<series_id>&vs_id_type=1
+//   → 200 {"code":0,"data":{"video_detail_data":{"<series_id>":{"video_data":{
+//        "series_title":"…","episode_cnt":150,"episode_right_text":"共150集",
+//        "video_list":[{"vid":"7709153182684826686","vid_index":1,"duration":61,…}, … 150 条]}}}}}
+//
+// 为什么必须走这条通道：官网 SSR（hongguoduanju.com/detail）只返回
+// vid_list.slice(0, accessible_episode_cnt)——官方前端 JS 写死 pay_type===0 时只暴露
+// 可看集数（实测 3 集）；而官方播放接口（novel/player/multi_video_model/player/v1）
+// 只认「数字 vid」，不接受官网那套 v1_<base64url> 分集 token。全量分集只能从这里拿。
+async function appSeriesEpisodes(rawId) {
+    const id = str(rawId).replace(/^hongguo:/, '');
+    if (!/^[1-9]\d{9,29}$/.test(id)) throw new Error('INVALID_SERIES_ID');
+    let response;
+    try {
+        response = await hgDiscoveryGet('/reading/bookapi/video_tab/multi_video_detail/v', {
+            video_series_id: id, vs_id_type: 1, source: 0,
+        });
+    } catch (error) {
+        throw new Error('EPISODE_REJECTED: ' + ((error && error.message) || error));
+    }
+    if (Number(response.code) !== 0) throw new Error('EPISODE_REJECTED');
+    const map = response.data && response.data.video_detail_data;
+    const entry = map && typeof map === 'object' ? map[id] : null;
+    const videoData = entry && entry.video_data ? entry.video_data : null;
+    if (!videoData) throw new Error('EPISODE_EMPTY');
+    const list = Array.isArray(videoData.video_list) ? videoData.video_list : [];
+    const rows = [];
+    for (const item of list) {
+        const vid = str(item && item.vid);
+        // 分集 vid 是纯数字（官方播放接口的唯一合法输入形态）。
+        if (!/^[1-9]\d{7,23}$/.test(vid)) continue;
+        const index = hgPositiveInt(item.vid_index);
+        if (!index) continue;
+        rows.push({
+            vid,
+            index,
+            duration: hgPositiveInt(item.duration),
+            title: str(item.title),
+            cover: cleanUrl(str(item.cover)),
+        });
+    }
+    if (!rows.length) throw new Error('EPISODE_EMPTY');
+    rows.sort((a, b) => a.index - b.index);
+    // 集号必须连续（1..N）：官方偶尔会漏集，漏集的 id 拿去播放会 404。
+    rows.forEach((row, position) => {
+        if (row.index !== position + 1) throw new Error('EPISODE_INDEX_GAP');
+    });
+    return {
+        seriesId: id,
+        title: str(videoData.series_title),
+        cover: cleanUrl(str(videoData.series_cover)),
+        intro: str(videoData.series_intro),
+        episodeCnt: hgPositiveInt(videoData.episode_cnt),
+        episodes: rows,
+    };
+}
 // ===== 本地补丁：App 端完整分集列表（video_detail/v1） =====
 // 2026-11 起官网详情页对匿名访客只公开前 5 集，且分集 ID 换成不透明的 v1_ 字符串；
 // 继续读官网 vid_list 会让所有剧详情报「分集数据异常」。App 的签名接口

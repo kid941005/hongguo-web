@@ -757,7 +757,7 @@ hongguo-web/
 
 ## 已知限制
 
-- **内置红果搜索**：主通道是官网搜索 JSON 接口；失败才降级首页推荐池（`fallback:true`，结果不全）。
+- **内置红果搜索**：主通道是官网搜索 JSON 接口；失败才降级首页推荐池检索（fallback:true、结果不全）。
 - **直连不是万能**：第三方 HLS 需要源站 CORS；MP4 可能遇到 Referer/UA 防盗链、签名过期或 HTTPS 页面遇 HTTP 源。任一失败都会自动回退本站代理。内置红果始终走服务端。
 - **`parse: 1` 不可用**：本服务没有浏览器内核，需要 webview 嗅探的源不支持。
 - **同时播放上限**：内置红果解密流默认 6 路（`MAX_STREAMS` 可调，compose 预置 8）；同一集同一档位多人同时点开只取址一次。
@@ -843,4 +843,5 @@ BASE=http://127.0.0.1:8787 node server/scripts/smoke.mjs
 - 本项目代码：[GPL-3.0-only](LICENSE)。
 - `server/vendor/hongguo.cjs` 派生自 [drpys](https://github.com/drpys) 的实现，遵循 GPL；详见 `server/vendor/LICENSE.drpys`、`LICENSE.template-tv`、`NOTICE.md`。
 - 上游调研与可行性验证过程见 [docs/research.md](docs/research.md)。
+- 官方 App 协议逆向记录（分集接口、参数、实测证据）见 [docs/app-protocol.md](docs/app-protocol.md)。
 - 感谢糖葫芦（THLRedGuo / CatPaw）的 JS 源格式，以及所有上游开源实现。
