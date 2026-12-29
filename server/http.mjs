@@ -604,7 +604,7 @@ function subscriptionPlan(detail) {
   return { key, anchorId: key, lastSeason, lastSeasonId };
 }
 
-export function createServer({ provider, sources, catalog, users = null, monitor = null, recommend = null, webDir, token = "", version = "0.0.0", maxStreams = 6, updater = null, downloads = null }) {
+export function createServer({ provider, sources, catalog, users = null, monitor = null, recommend = null, webDir, token = "", version = "0.0.0", maxStreams = 6, updater = null, downloads = null, hongguo = null }) {
   const forceCheckedAt = new Map();
   const subscriptionForceCheckedAt = new Map();
   const serveStatic = createStaticHandler(webDir);
@@ -787,6 +787,40 @@ export function createServer({ provider, sources, catalog, users = null, monitor
     ["DELETE", /^\/api\/me\/follows\/([^/]*)\/([^/]+)$/, (ctx) => {
       const u = requireUser(ctx);
       return ctx.json(200, users.removeFollow(u.id, decode(ctx.params[0]), decode(ctx.params[1])));
+    }],
+    // ---- 红果官方账号同步（独立于本站账号；凭据只进服务端密文存储） ----
+    ["GET", /^\/api\/me\/hongguo$/, (ctx) => {
+      const u = requireUser(ctx);
+      if (!hongguo) return ctx.json(200, { enabled: false });
+      return ctx.json(200, hongguo.status(u.id));
+    }],
+    ["POST", /^\/api\/me\/hongguo\/qr$/, async (ctx) => {
+      const u = requireUser(ctx);
+      parseJsonBody(await readBody(ctx.req));
+      if (!hongguo) throw fail("HONGGUO_DISABLED", "红果账号同步暂未启用");
+      return ctx.json(200, await hongguo.startQR(u.id));
+    }],
+    ["GET", /^\/api\/me\/hongguo\/qr\/([^/]+)$/, async (ctx) => {
+      const u = requireUser(ctx);
+      if (!hongguo) throw fail("HONGGUO_DISABLED", "红果账号同步暂未启用");
+      return ctx.json(200, await hongguo.pollQR(u.id, decode(ctx.params[0])));
+    }],
+    ["POST", /^\/api\/me\/hongguo\/qr\/([^/]+)\/cancel$/, async (ctx) => {
+      const u = requireUser(ctx);
+      parseJsonBody(await readBody(ctx.req));
+      if (!hongguo) throw fail("HONGGUO_DISABLED", "红果账号同步暂未启用");
+      return ctx.json(200, await hongguo.cancelQR(u.id, decode(ctx.params[0])));
+    }],
+    ["DELETE", /^\/api\/me\/hongguo$/, async (ctx) => {
+      const u = requireUser(ctx);
+      if (!hongguo) throw fail("HONGGUO_DISABLED", "红果账号同步暂未启用");
+      return ctx.json(200, await hongguo.disconnect(u.id));
+    }],
+    ["POST", /^\/api\/me\/hongguo\/sync$/, async (ctx) => {
+      const u = requireUser(ctx);
+      parseJsonBody(await readBody(ctx.req));
+      if (!hongguo) throw fail("HONGGUO_DISABLED", "红果账号同步暂未启用");
+      return ctx.json(200, await hongguo.sync(u.id));
     }],
     // 检查追更：默认 10 分钟节流，?force=1 强制立即检查
     ["GET", /^\/api\/me\/follows\/updates$/, async (ctx) => {

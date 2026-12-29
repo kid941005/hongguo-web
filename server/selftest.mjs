@@ -2668,6 +2668,10 @@ section("旧镜像 OTA 引导层兼容（issue #40）");
   ok(httpSource.includes('from "./update-limits.mjs"'), "http.mjs 从可热更新的 update-limits.mjs 读取 OTA 上限");
   ok(!/^\s*import[^;\n]*from "\.\/updater\.mjs"/m.test(httpSource), "http.mjs 不再从镜像引导层 updater.mjs import 常量");
   ok(listPayloadFiles(HERE + "/..").includes("server/update-limits.mjs"), "#40 OTA 补丁清单包含 server/update-limits.mjs");
+  const accountPayload = listPayloadFiles(HERE + "/..");
+  for (const name of ["account-client.mjs", "account-device.mjs", "account-service.mjs", "account-store.mjs", "account-sync.mjs", "account-sign.cjs"]) {
+    ok(accountPayload.includes("server/" + name), "红果账号同步模块进入 OTA 清单且沿用旧更新器可见的 server 根白名单: " + name);
+  }
   eq(otaLimits.MAX_MANIFEST_BYTES, 2 * 1024 * 1024, "共享清单上限与既定值一致");
   eq(otaLimits.MAX_ARCHIVE_BYTES, 64 * 1024 * 1024, "共享补丁包上限与既定值一致");
   eq(otaLimits.MAX_UNPACKED_BYTES, 128 * 1024 * 1024, "共享解包上限与既定值一致");

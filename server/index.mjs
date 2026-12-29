@@ -15,6 +15,10 @@ import { hlsTranscodeStats, shutdownHlsTranscode } from "./hls-tc.mjs";
 import { shutdownAllSdkPlayback } from "./sdk-playback.mjs";
 import { getUpdater, initUpdater } from "./updater.mjs";
 import { createDownloads } from "./downloads.mjs";
+import { createAccountStore } from "./account-store.mjs";
+import { createAccountClient } from "./account-client.mjs";
+import { createHongguoSync } from "./account-sync.mjs";
+import { createHongguoService } from "./account-service.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -181,6 +185,17 @@ const monitor = PLAYBACK_MONITOR
   : null;
 const db = openDb(DATA_DIR);
 const users = new UserStore(db);
+// 红果官方账号同步是可选增强：主密钥不可用或初始化失败时只关闭该功能，不能拖垮主服务。
+let hongguo = null;
+try {
+  const accountStore = createAccountStore(db, { dataDir: DATA_DIR });
+  const accountClient = createAccountClient({ dataDir: DATA_DIR });
+  const accountSync = createHongguoSync({ store: accountStore, users, client: accountClient });
+  hongguo = createHongguoService({ store: accountStore, sync: accountSync, client: accountClient });
+} catch (error) {
+  const code = error && /^[A-Z0-9_]{1,48}$/.test(String(error.code || "")) ? error.code : "INIT_FAILED";
+  console.error(JSON.stringify({ event: "hongguo_account_disabled", code }));
+}
 const recommend = createRecommend({ catalog, users, sources });
 const server = createServer({
   provider,
@@ -195,6 +210,7 @@ const server = createServer({
   maxStreams: Number.isInteger(MAX_STREAMS) && MAX_STREAMS > 0 ? MAX_STREAMS : 6,
   updater,
   downloads,
+  hongguo,
 });
 
 // 优雅关停用的在途 HTTP 请求计数（不改 http.mjs）：请求结束（响应完成或连接断开）时递减，

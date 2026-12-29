@@ -171,6 +171,20 @@ export class UserStore {
     }));
   }
 
+  // 账号同步专用：先按 source 过滤再取最近 N 条，避免其他来源的历史把红果记录挤出 LIMIT 窗口。
+  // 只读；与 listHistory 返回相同字段。N 上限为 5000，不用于面向浏览器的分页接口。
+  listHistoryBySource(userId, source, limit = 5000) {
+    if (typeof source !== "string" || !source || source.length > 64) return [];
+    const rows = this.db
+      .prepare("SELECT * FROM history WHERE user_id = ? AND source = ? ORDER BY updated_at DESC LIMIT ?")
+      .all(userId, source, Math.min(5000, Math.max(1, Math.floor(Number(limit) || 5000))));
+    return rows.map((r) => ({
+      source: r.source, id: r.vod_id, title: r.title, cover: r.cover,
+      lineIdx: r.line_idx, lineName: r.line_name, epIdx: r.ep_idx, epName: r.ep_name,
+      pos: r.pos, dur: r.dur, at: r.updated_at,
+    }));
+  }
+
   // 推荐用：按用户聚合全部观看记录（只读，仅用于协同过滤打分；不对外暴露原始数据）。
   allHistory(maxUsers = 400) {
     // 推荐只吃最近的行为：不加 LIMIT 时全表扫描会随历史线性变慢（review S10）。

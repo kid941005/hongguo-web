@@ -57,6 +57,21 @@ const STATUS = {
   UPDATE_NO_FACTORY: 500,
   UPDATE_NO_MIRROR: 500,
   UPDATE_NOT_READY: 500,
+
+  // 红果官方账号同步：只在服务端保管凭据/签名，对外错误均为固定安全分类。
+  HONGGUO_DISABLED: 503,
+  HONGGUO_QR_FAILED: 502,
+  HONGGUO_QR_GONE: 410,
+  HONGGUO_NOT_CONNECTED: 409,
+  HONGGUO_PROFILE_NOT_READY: 409,
+  HONGGUO_SYNC_FAILED: 502,
+  HONGGUO_CONNECTION_CHANGED: 409,
+  // 连接密文/主密钥本地故障（消息由 account-store.mjs 固定生成，不含凭据）。
+  ACCOUNT_DATA_CORRUPT: 500,
+  ACCOUNT_DECRYPT_FAILED: 500,
+  ACCOUNT_KEY_INVALID: 503,
+  ACCOUNT_KEY_PERMISSIONS: 500,
+  ACCOUNT_KEY_IO: 500,
 };
 
 const GENERIC_MESSAGE = "内容源暂不可用，请稍后重试";
@@ -70,6 +85,19 @@ const FIXED_PUBLIC_MESSAGES = {
   UPSTREAM: GENERIC_MESSAGE,
   UPSTREAM_ERROR: "内容源异常，请稍后重试",
   UPSTREAM_EMPTY: "内容源暂不可用，请稍后重试",
+  // 红果账号同步：即使底层库/客户端抛出同码错误，也只透传固定安全文案。
+  HONGGUO_DISABLED: "红果账号同步暂未启用",
+  HONGGUO_QR_FAILED: "红果扫码登录暂时不可用，请稍后重试",
+  HONGGUO_QR_GONE: "扫码登录已失效，请刷新二维码",
+  HONGGUO_NOT_CONNECTED: "尚未连接红果账号",
+  HONGGUO_PROFILE_NOT_READY: "该账号尚未在官方红果 App 初始化资料，请先在手机红果 App 登录一次",
+  HONGGUO_SYNC_FAILED: "红果账号同步暂时不可用，请稍后重试",
+  HONGGUO_CONNECTION_CHANGED: "红果账号连接已断开或更换，本次同步已停止",
+  ACCOUNT_DATA_CORRUPT: "红果账号连接数据异常，请重新连接红果账号",
+  ACCOUNT_DECRYPT_FAILED: "红果账号连接无法解密，请重新连接红果账号",
+  ACCOUNT_KEY_INVALID: "红果账号同步服务暂不可用，请联系管理员检查服务端密钥配置",
+  ACCOUNT_KEY_PERMISSIONS: "红果账号同步服务暂不可用，请联系管理员检查服务端密钥配置",
+  ACCOUNT_KEY_IO: "红果账号同步服务暂不可用，请联系管理员检查服务端密钥配置",
 };
 
 // errorId 会进响应头，限成短小的安全字符集，避免把任意上游文本反射回客户端。

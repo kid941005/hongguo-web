@@ -56,6 +56,7 @@
           <button id="btnRegister" class="menuitem" type="button" title="注册新账号">注册</button>
           <button id="btnLogout" class="menuitem hidden" type="button" title="退出登录">退出</button>
           <button id="btnDeleteAccount" class="menuitem hidden" type="button" title="删除当前账号与相关数据">删除账号</button>
+          <button id="btnHongguo" class="menuitem hidden" type="button" title="连接红果短剧账号，同步观看进度与收藏">🍎 红果账号同步</button>
           <button id="btnAccessToken" class="menuitem hidden" type="button" title="设置站点访问口令">🔑 口令</button>
           <button id="btnSettings" class="menuitem" type="button" title="系统设置：轻量热更新、更新线路与策略">⚙ 系统设置</button>
         </div>
@@ -518,6 +519,33 @@
       <button id="btnAuthOk" class="btn">登录</button>
     </div>
     <div id="authMsg" class="impmsg"></div>
+  </div>
+</div>
+
+<div id="hgAccountModal" class="modal hidden">
+  <div class="modal-box narrow">
+    <h3 id="hgTitle">红果账号同步</h3>
+    <div id="hgDisconnected">
+      <p class="hint">连接你本人的红果短剧账号后，由本站服务端同步红果内置源的观看进度与收藏。红果登录凭据只保存在本站服务端，不保存密码、不索取验证码；可随时断开，断开不会删除本站已有的历史与收藏。</p>
+      <div class="hg-qr-wrap">
+        <img id="hgQrImg" class="hg-qr-img hidden" alt="红果短剧登录二维码" />
+        <div id="hgQrMsg" class="hint hg-qr-msg"></div>
+      </div>
+      <button id="btnHgQr" class="btn hg-main-btn" type="button">获取二维码</button>
+    </div>
+    <div id="hgConnected" class="hidden">
+      <p class="hg-account">已连接红果账号：<b id="hgName"></b></p>
+      <p id="hgLastSync" class="hint"></p>
+      <p id="hgSummary" class="hint hg-summary"></p>
+      <p id="hgError" class="impmsg err hidden"></p>
+      <p class="hint hg-note">同步会在看进度与收藏；本站删除的历史不会同步删除红果侧记录。</p>
+    </div>
+    <div class="modal-actions hg-actions">
+      <button id="btnHgClose" class="btn ghost" type="button">关闭</button>
+      <button id="btnHgDisconnect" class="btn ghost danger hidden" type="button">断开连接</button>
+      <button id="btnHgSync" class="btn hidden" type="button">立即同步</button>
+    </div>
+    <div id="hgMsg" class="impmsg"></div>
   </div>
 </div>
 

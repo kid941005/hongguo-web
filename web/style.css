@@ -1236,3 +1236,18 @@ body{
   .p-right > #btnFull{order:3}
 }
 @media (max-width:340px){.p-right{gap:1px}}
+
+/* 红果账号同步弹窗 */
+.hg-qr-wrap{display:flex;flex-direction:column;align-items:center;justify-content:center}
+.hg-qr-img{display:block;width:220px;max-width:100%;height:auto;margin:6px auto 10px;background:#fff;padding:8px;border-radius:10px;box-sizing:border-box}
+.hg-qr-msg{text-align:center;margin:0 0 10px;min-height:1.6em}
+.hg-main-btn{display:block;width:100%}
+.hg-account{margin:0 0 8px;font-size:14px;line-height:1.5;word-break:break-word}
+.hg-account b{color:var(--text-strong);font-weight:600}
+.hg-summary{white-space:pre-wrap;word-break:break-word}
+.hg-actions{flex-wrap:wrap}
+.hg-note{margin-top:10px}
+#hgAccountModal .impmsg,#hgAccountModal .hint{overflow-wrap:anywhere}
+@media (max-width:680px){
+  .hg-actions .btn{flex:1 1 auto;justify-content:center}
+}

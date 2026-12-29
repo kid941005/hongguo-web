@@ -125,7 +125,7 @@ function seriesB(withSeason2) {
 await test("存储：v3 迁移建表、账号删除级联清理订阅与通知", async () => {
   const t = makeStore();
   try {
-    eq(t.db.prepare("PRAGMA user_version").get().user_version, 3, "user_version 升到 3");
+    eq(t.db.prepare("PRAGMA user_version").get().user_version, 4, "user_version 升到 4（v3 订阅表之后追加 v4 红果账号连接表）");
     const tables = t.db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map((r) => r.name);
     ok(tables.includes("subscriptions") && tables.includes("subscription_notices"), "订阅与通知表已创建");
     const a = await t.store.register("alice", "secret1");

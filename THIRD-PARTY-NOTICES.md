@@ -15,6 +15,18 @@
 - 其中 `phone_account/vendor/TTEncrypt.py` 为 MIT 许可的 TTEncrypt 实现，文件头保留原声明。
 - 许可：GPL-3.0-only（TTEncrypt.py 除外，MIT）。
 
-## 3. 前端依赖
+## 3. server/account-sign.cjs
+
+- 来源：`margbug01/MyDouyin` 的 `internal/hg/hgsign`（请求签名部分）。
+- 许可：Apache License 2.0；本项目新增了移植文件，保留原版权与许可声明，许可证全文见 `server/LICENSE-APACHE-2.0.txt`，来源与改动说明见 `server/NOTICE-ACCOUNT-SIGN.md`。
+- 本项目改动：Go 同步签名代码改写为 CommonJS JavaScript，仅保留账号云 API 所需的 GET/POST 签名，不含网络、持久化或第三方运行时依赖。
+
+## 4. server/account-device.mjs
+
+- 来源：本仓库 `server/vendor/hongguo.cjs` 的匿名设备注册报文格式（原 `woshishiq1/drpys`，GPL-3.0）。
+- 许可：GPL-3.0-only（与整个项目一致）。
+- 本项目改动：拆出注册请求纯函数、补齐响应大小与超时限制、持久化账号同步所需的设备身份；详见 `server/NOTICE-ACCOUNT-DEVICE.md`。
+
+## 5. 前端依赖
 
 - `web/vendor/hls.light.min.js`：hls.js 1.5.x（Apache-2.0），文件头保留原版权声明。

@@ -463,6 +463,7 @@
     state.lastSave = 0;
     state.pendingResume = null;
     state.subscriptions = []; state.subNotices = [];
+    if (typeof hgResetSession === 'function') hgResetSession();
     return true;
   }
 
@@ -484,6 +485,7 @@
     var reg = $('btnRegister'); if (reg) reg.classList.toggle('hidden', logged);
     var out = $('btnLogout'); if (out) out.classList.toggle('hidden', !logged);
     var del = $('btnDeleteAccount'); if (del) del.classList.toggle('hidden', !logged);
+    var hgb = $('btnHongguo'); if (hgb) hgb.classList.toggle('hidden', !logged);
   }
   function refreshMe() {
     if (!userToken()) {
@@ -759,6 +761,404 @@
     }).catch(function (e) { toast(e.message); });
   }
 
+  // ---- 红果账号同步（本站账号 ↔ 红果短剧账号）----
+  // 二维码登录在服务端完成；这里只管理弹窗视图、2 秒轮询与一次同步。
+  var HG_POLL_MS = 2000;
+  function hgState() {
+    if (!state.hg) {
+      state.hg = { epoch: 0, attemptId: '', token: '', timer: 0, status: null, qrBusy: false, loading: false, syncing: false };
+    }
+    return state.hg;
+  }
+  function hgStopPolling() {
+    var h = hgState();
+    h.epoch += 1;
+    if (h.timer) { clearTimeout(h.timer); h.timer = 0; }
+  }
+  function hgAuthOpt(token) {
+    // postJson 的 options.headers 会整体覆盖默认头，写接口必须显式保留 JSON Content-Type。
+    var hd = { 'Content-Type': 'application/json' };
+    if (token) hd['X-Auth-Token'] = token;
+    return { headers: hd };
+  }
+  function hgCancelAttempt() {
+    var h = hgState();
+    var id = h.attemptId, token = h.token;
+    if (!id) return;
+    h.attemptId = '';
+    // 切账号/退出后当前 token 可能已变空或变成下一个账号的，取消旧 attempt 必须带发起时的 token。
+    postJson('/api/me/hongguo/qr/' + encodeURIComponent(id) + '/cancel', {}, hgAuthOpt(token)).catch(function () {});
+  }
+  function hgSetMsg(text, isErr) {
+    var el = $('hgMsg'); if (!el) return;
+    el.textContent = text || '';
+    el.classList.toggle('err', !!isErr);
+  }
+  function hgSetQrMsg(text, isErr) {
+    var el = $('hgQrMsg'); if (!el) return;
+    el.textContent = text || '';
+    el.classList.toggle('err', !!isErr);
+  }
+  function hgSetQrImage(dataUrl) {
+    var img = $('hgQrImg'); if (!img) return;
+    if (dataUrl && /^data:image\//.test(String(dataUrl))) {
+      img.src = String(dataUrl);
+      img.classList.remove('hidden');
+    } else {
+      img.removeAttribute('src');
+      img.classList.add('hidden');
+    }
+  }
+  function hgSetQrBtn(label, disabled) {
+    var b = $('btnHgQr'); if (!b) return;
+    if (label) b.textContent = label;
+    b.disabled = !!disabled;
+  }
+  function hgNum(v) { return (typeof v === 'number' && isFinite(v) && v > 0) ? Math.floor(v) : 0; }
+  function hgSummaryText(s) {
+    if (!s || typeof s !== 'object') return '';
+    var parts = [];
+    var h = s.history;
+    if (h && typeof h === 'object') {
+      var hp = [];
+      if (hgNum(h.uploaded)) hp.push('上传 ' + hgNum(h.uploaded));
+      if (hgNum(h.imported)) hp.push('导入 ' + hgNum(h.imported));
+      if (hgNum(h.unchanged)) hp.push('未变 ' + hgNum(h.unchanged));
+      if (hgNum(h.failed)) hp.push('失败 ' + hgNum(h.failed));
+      if (hgNum(h.skippedCooldown)) hp.push('冷却跳过 ' + hgNum(h.skippedCooldown));
+      parts.push('历史：' + (hp.length ? hp.join('、') : '无变化'));
+    }
+    var f = s.favorites;
+    if (f && typeof f === 'object') {
+      var fp = [];
+      if (hgNum(f.addedRemote)) fp.push('加入红果 ' + hgNum(f.addedRemote));
+      if (hgNum(f.addedLocal)) fp.push('加入本站 ' + hgNum(f.addedLocal));
+      if (hgNum(f.removedRemote)) fp.push('红果移除 ' + hgNum(f.removedRemote));
+      if (hgNum(f.removedLocal)) fp.push('本站移除 ' + hgNum(f.removedLocal));
+      if (hgNum(f.unchanged)) fp.push('未变 ' + hgNum(f.unchanged));
+      if (hgNum(f.failed)) fp.push('失败 ' + hgNum(f.failed));
+      if (hgNum(f.unconfirmed)) fp.push('未确认 ' + hgNum(f.unconfirmed));
+      parts.push('收藏：' + (fp.length ? fp.join('、') : '无变化'));
+    }
+    var errs = Array.isArray(s.errors) ? s.errors : [];
+    if (errs.length) {
+      parts.push('部分失败：' + errs.slice(0, 5).map(function (e) {
+        var kind = e && e.kind ? String(e.kind) : 'unknown';
+        var code = e && e.code ? '（' + String(e.code) + '）' : '';
+        return kind + code;
+      }).join('、'));
+    }
+    return parts.join('；');
+  }
+  function hgSummaryHasFailure(s) {
+    if (!s || typeof s !== 'object') return false;
+    if (Array.isArray(s.errors) && s.errors.length) return true;
+    return hgNum(s.history && s.history.failed) > 0 || hgNum(s.favorites && s.favorites.failed) > 0 || hgNum(s.favorites && s.favorites.unconfirmed) > 0;
+  }
+  function hgFmtTime(ts) {
+    var n = Number(ts) || 0;
+    if (!n) return '';
+    if (n < 1e12) n *= 1000;
+    try { return new Date(n).toLocaleString(); } catch (e) { return String(ts); }
+  }
+  function hgRenderSyncBusy(busy) {
+    var b = $('btnHgSync'); if (!b) return;
+    b.disabled = !!busy;
+    b.textContent = busy ? '同步中…' : '立即同步';
+  }
+  function renderHgAccount() {
+    var h = hgState();
+    var logged = !!state.user;
+    var st = logged ? h.status : null;
+    var connected = !!(st && st.connected);
+    var disabled = !!(st && st.enabled === false);
+    var ttl = $('hgTitle');
+    if (ttl) ttl.textContent = connected ? '红果账号同步' : '连接红果短剧账号';
+    var d = $('hgDisconnected'), c = $('hgConnected');
+    if (d) d.classList.toggle('hidden', !logged || connected || disabled);
+    if (c) c.classList.toggle('hidden', !logged || !connected);
+    var qr = $('btnHgQr'); if (qr) qr.classList.toggle('hidden', !logged || connected || disabled);
+    var syncBtn = $('btnHgSync'); if (syncBtn) syncBtn.classList.toggle('hidden', !logged || !connected);
+    var delBtn = $('btnHgDisconnect'); if (delBtn) delBtn.classList.toggle('hidden', !logged || !connected);
+    var name = $('hgName'), last = $('hgLastSync'), sum = $('hgSummary'), err = $('hgError');
+    if (connected) {
+      if (name) name.textContent = (st.account && st.account.name) ? String(st.account.name) : '红果用户';
+      if (last) last.textContent = st.lastSyncAt ? ('上次同步：' + hgFmtTime(st.lastSyncAt)) : '尚未同步';
+      if (sum) sum.textContent = hgSummaryText(st.summary);
+      if (err) {
+        if (st.lastError) { err.textContent = '最近错误：' + String(st.lastError); err.classList.remove('hidden'); }
+        else { err.textContent = ''; err.classList.add('hidden'); }
+      }
+    } else {
+      if (name) name.textContent = '';
+      if (last) last.textContent = '';
+      if (sum) sum.textContent = '';
+      if (err) { err.textContent = ''; err.classList.add('hidden'); }
+    }
+    if (!logged) {
+      h.status = null; h.qrBusy = false; h.loading = false; h.syncing = false;
+      var m = $('hgAccountModal'); if (m) m.classList.add('hidden');
+      hgSetMsg(''); hgSetQrMsg('', false); hgSetQrImage('');
+      hgRenderSyncBusy(false);
+      return;
+    }
+    if (syncBtn) hgRenderSyncBusy(!!h.syncing);
+    if (qr) qr.disabled = !!(h.qrBusy || h.loading);
+  }
+  function hgRefreshStatus() {
+    if (!state.user) return Promise.resolve(null);
+    var h = hgState();
+    var auth = authEpoch, token = userToken();
+    var opt = token ? { headers: { 'X-Auth-Token': token } } : undefined;
+    return api('/api/me/hongguo', null, opt).then(function (r) {
+      if (auth !== authEpoch || !state.user) return null;
+      if (!r || typeof r !== 'object') { hgSetMsg('读取红果账号状态失败：服务返回异常', true); return null; }
+      h.status = r;
+      renderHgAccount();
+      return r;
+    }, function (e) {
+      if (auth !== authEpoch || !state.user) return null;
+      hgSetMsg('读取红果账号状态失败：' + ((e && e.message) || '网络错误'), true);
+      return null;
+    });
+  }
+  function openHgAccount() {
+    if (!state.user) { openAuth('login'); return; }
+    closeMenus(); closeMobileMenu();
+    var h = hgState();
+    hgStopPolling(); hgCancelAttempt();
+    h.status = null; h.qrBusy = false; h.loading = true; h.syncing = false;
+    hgSetMsg(''); hgSetQrMsg('', false); hgSetQrImage('');
+    hgSetQrBtn('获取二维码', false);
+    hgRenderSyncBusy(false);
+    var m = $('hgAccountModal'); if (m) m.classList.remove('hidden');
+    renderHgAccount();
+    hgSetMsg('正在读取红果账号状态…');
+    var auth = authEpoch;
+    hgRefreshStatus().then(function (st) {
+      if (auth !== authEpoch || !state.user) return;
+      h.loading = false;
+      if (st) {
+        if (st.enabled === false) hgSetMsg('当前服务端未启用红果账号同步，请检查服务端配置。', true);
+        else hgSetMsg('');
+      }
+      renderHgAccount();
+    });
+  }
+  function closeHgAccount() {
+    var h = hgState();
+    hgStopPolling();
+    hgCancelAttempt();
+    h.qrBusy = false;
+    var m = $('hgAccountModal'); if (m) m.classList.add('hidden');
+  }
+  function hgResetSession() {
+    var h = hgState();
+    hgStopPolling();
+    hgCancelAttempt();
+    h.qrBusy = false; h.loading = false; h.syncing = false;
+    h.status = null; h.token = '';
+    var m = $('hgAccountModal'); if (m) m.classList.add('hidden');
+    hgSetMsg(''); hgSetQrMsg('', false); hgSetQrImage('');
+    hgSetQrBtn('获取二维码', false);
+    hgRenderSyncBusy(false);
+    renderHgAccount();
+  }
+  function hgSchedulePoll(epoch, attemptId) {
+    var h = hgState();
+    if (h.timer) clearTimeout(h.timer);
+    h.timer = setTimeout(function () {
+      h.timer = 0;
+      if (epoch !== h.epoch || h.attemptId !== attemptId || !state.user) return;
+      hgPollQr(epoch, attemptId);
+    }, HG_POLL_MS);
+  }
+  function hgPollQr(epoch, attemptId) {
+    var h = hgState();
+    var auth = authEpoch, token = h.token;
+    var opt = token ? { headers: { 'X-Auth-Token': token } } : undefined;
+    api('/api/me/hongguo/qr/' + encodeURIComponent(attemptId), null, opt).then(function (r) {
+      if (epoch !== h.epoch || h.attemptId !== attemptId || auth !== authEpoch || !state.user) return;
+      hgHandleQr(r || {}, epoch, attemptId);
+    }, function (e) {
+      if (epoch !== h.epoch || h.attemptId !== attemptId || auth !== authEpoch || !state.user) return;
+      var code = e && e.code;
+      if (code === 'HONGGUO_QR_GONE' || (e && (e.status === 404 || e.status === 410))) {
+        h.attemptId = '';
+        hgSetQrMsg('二维码已失效，请点击「刷新二维码」重新获取', true);
+      } else {
+        hgCancelAttempt();
+        hgSetQrMsg('查询扫码状态失败：' + ((e && e.message) || '网络错误') + '，请点击「刷新二维码」重试', true);
+      }
+      hgSetQrBtn('刷新二维码', false);
+    });
+  }
+  function hgHandleQr(r, epoch, attemptId) {
+    var h = hgState();
+    var st = r.status;
+    if (r.image) hgSetQrImage(r.image);
+    if (st === 'waiting' || st === 'scanned') {
+      hgSetQrMsg(st === 'scanned' ? '已扫码，请在手机上确认' : '请在红果短剧 App 中扫码并确认', false);
+      return hgSchedulePoll(epoch, attemptId);
+    }
+    h.attemptId = '';
+    if (st === 'expired') {
+      hgSetQrMsg('二维码已过期，请点击「刷新二维码」重新获取', true);
+      return hgSetQrBtn('刷新二维码', false);
+    }
+    if (st === 'cancelled') {
+      hgSetQrMsg('已在手机上取消扫码，可点击「刷新二维码」重新获取', true);
+      return hgSetQrBtn('刷新二维码', false);
+    }
+    if (st !== 'connected') {
+      hgSetQrMsg('二维码状态异常，请点击「刷新二维码」重试', true);
+      return hgSetQrBtn('刷新二维码', false);
+    }
+    hgStopPolling();
+    h.status = { enabled: true, connected: true, account: r.account || null };
+    h.qrBusy = false;
+    renderHgAccount();
+    toast('红果账号已连接');
+    var auth = authEpoch;
+    hgSetMsg('连接成功，正在同步…');
+    hgRefreshStatus().then(function (st2) {
+      if (auth !== authEpoch || !state.user) return;
+      if (st2 && st2.enabled === false) return;
+      if (st2 && !st2.connected) return;
+      if (h.syncing) return;
+      hgSetMsg('');
+      hgSyncNow(true);
+    });
+  }
+  function hgStartQr() {
+    if (!state.user) { openAuth('login'); return; }
+    var h = hgState();
+    if (h.qrBusy) return;
+    hgStopPolling();
+    hgCancelAttempt();
+    var epoch = h.epoch, auth = authEpoch, token = userToken();
+    h.token = token; h.qrBusy = true;
+    hgSetMsg(''); hgSetQrMsg('', false); hgSetQrImage('');
+    hgSetQrBtn('获取二维码', true);
+    var opt = hgAuthOpt(token);
+    postJson('/api/me/hongguo/qr', {}, opt).then(function (r) {
+      if (epoch !== h.epoch || auth !== authEpoch || !state.user) {
+        // 弹窗已关闭或已切换账号：服务端刚生成的 attempt 也尽力取消
+        if (r && r.attemptId && token) {
+          postJson('/api/me/hongguo/qr/' + encodeURIComponent(r.attemptId) + '/cancel', {}, hgAuthOpt(token)).catch(function () {});
+        }
+        return;
+      }
+      h.qrBusy = false;
+      if (!r || !r.attemptId || !r.image || !/^data:image\//.test(String(r.image))) {
+        hgSetQrMsg('二维码数据异常，请点击「刷新二维码」重试', true);
+        hgSetQrBtn('刷新二维码', false);
+        return;
+      }
+      h.attemptId = String(r.attemptId);
+      h.token = token;
+      hgSetQrImage(r.image);
+      hgSetQrMsg('请在红果短剧 App 中扫码并确认', false);
+      hgSetQrBtn('刷新二维码', false);
+      hgSchedulePoll(epoch, h.attemptId);
+    }, function (e) {
+      if (epoch !== h.epoch || auth !== authEpoch || !state.user) return;
+      h.qrBusy = false;
+      var code = e && e.code;
+      var msg = code === 'HONGGUO_QR_FAILED' ? '获取二维码失败：红果服务暂时不可用，请稍后重试' : ('获取二维码失败：' + ((e && e.message) || '网络错误'));
+      hgSetQrMsg(msg, true);
+      hgSetQrBtn('重新获取二维码', false);
+    });
+  }
+  function hgSyncNow(auto) {
+    if (!state.user) return Promise.resolve(null);
+    var h = hgState();
+    if (h.syncing) return Promise.resolve(null);
+    var auth = authEpoch, token = userToken();
+    h.syncing = true;
+    hgRenderSyncBusy(true);
+    hgSetMsg(auto ? '连接成功，正在同步…' : '正在同步…');
+    var opt = hgAuthOpt(token);
+    // 先把本地历史队列回推到本站（失败时 backfillHistory 会 toast 提示，但仍继续同步红果账号）。
+    return Promise.resolve().then(function () {
+      return backfillHistory(histLoad());
+    }).then(function () {
+      if (auth !== authEpoch || !state.user) return null;
+      return postJson('/api/me/hongguo/sync', {}, opt);
+    }).then(function (r) {
+      if (auth !== authEpoch || !state.user) return null;
+      if (!r || typeof r !== 'object') throw new Error('服务返回异常');
+      var ok = r.ok !== false;
+      if (r.status && typeof r.status === 'object') h.status = r.status;
+      else if (!h.status) h.status = { enabled: true, connected: true };
+      if (r.summary) h.status.summary = r.summary;
+      var partial = !ok || hgSummaryHasFailure(r.summary);
+      renderHgAccount();
+      return Promise.all([mergeServerHistory(), loadFavs()]).then(function () {
+        if (auth !== authEpoch || !state.user) return null;
+        refreshHistoryViews();
+        if (!$('favModal').classList.contains('hidden')) renderFavs();
+        renderHgAccount();
+        hgSetMsg(partial ? '同步完成，但部分项目失败，详情见上方摘要。' : '同步完成。', partial);
+        toast(partial ? '红果账号同步完成，但部分项目失败' : '红果账号同步完成');
+        return r;
+      });
+    }).catch(function (e) {
+      if (auth !== authEpoch || !state.user) return null;
+      if (e && e.code === 'HONGGUO_NOT_CONNECTED') {
+        h.status = { enabled: true, connected: false };
+        renderHgAccount();
+        hgSetMsg('红果账号未连接或连接已失效，请重新扫码连接。', true);
+      } else {
+        hgSetMsg('同步失败：' + ((e && e.message) || '网络错误'), true);
+      }
+      return null;
+    }).then(function (res) {
+      if (auth === authEpoch) {
+        h.syncing = false;
+        hgRenderSyncBusy(false);
+        renderHgAccount();
+      }
+      return res;
+    });
+  }
+  function hgDisconnect() {
+    if (!state.user) return;
+    var h = hgState();
+    if (h.syncing) { hgSetMsg('正在同步，请稍后再断开连接。', true); return; }
+    if (typeof window.confirm === 'function' && !window.confirm('断开红果账号连接？断开后本站会删除保存的红果登录凭据，但不会删除本站的历史与收藏。')) return;
+    var auth = authEpoch;
+    var del = $('btnHgDisconnect'); if (del) del.disabled = true;
+    hgSetMsg('正在断开…');
+    deleteJson('/api/me/hongguo', {}).then(function () {
+      if (auth !== authEpoch || !state.user) return;
+      hgStopPolling(); hgCancelAttempt();
+      h.status = { enabled: true, connected: false };
+      renderHgAccount();
+      hgSetMsg('');
+      toast('已断开红果账号连接');
+    }, function (e) {
+      if (auth !== authEpoch || !state.user) return;
+      hgSetMsg('断开失败：' + ((e && e.message) || '网络错误'), true);
+    }).then(function () {
+      if (del && auth === authEpoch) del.disabled = false;
+    });
+  }
+  function hgOnPageHide(ev) {
+    if (ev && ev.persisted) return;
+    var h = hgState();
+    hgStopPolling();
+    if (!h.attemptId) return;
+    var id = h.attemptId, token = h.token;
+    h.attemptId = '';
+    if (!token) return;
+    try {
+      fetch('/api/me/hongguo/qr/' + encodeURIComponent(id) + '/cancel', {
+        method: 'POST', keepalive: true, body: '{}',
+        headers: headers({ 'Content-Type': 'application/json', 'X-Auth-Token': token })
+      }).catch(function () {});
+    } catch (e) {}
+  }
   // ---- 追剧提醒 ----
   function isFollow(source, id) { var k = favKey(source, id); return (state.follows || []).some(function (f) { return favKey(f.source, f.id) === k; }); }
   function loadFollows() {
@@ -1293,6 +1693,8 @@
     applyLibraryView(name);
   }
   function closeVisibleLibraryModal() {
+    var hgModal = $('hgAccountModal');
+    if (hgModal && !hgModal.classList.contains('hidden')) { closeHgAccount(); return true; }
     var subModal = $('subModal');
     if (subModal && !subModal.classList.contains('hidden')) { closeSubscriptions(); return true; }
     if (!$('downloadsModal').classList.contains('hidden')) { closeDownloads(); return true; }
@@ -6010,6 +6412,7 @@
       if (t.id === 'followModal') { closeFollows(); return; }
       if (t.id === 'subModal') { closeSubscriptions(); return; }
       if (t.id === 'downloadsModal') { closeDownloads(); return; }
+      if (t.id === 'hgAccountModal') { closeHgAccount(); return; }
     }
     if (t && t.closest) {
       if (t.closest('.tbmenu')) return; // 面板内部由各自处理器决定何时收起
@@ -6107,6 +6510,12 @@
     if (state.user) toast('已登录：' + state.user.username);
     else openAuth('login');
   });
+  $('btnHongguo').addEventListener('click', openHgAccount);
+  $('btnHgClose').addEventListener('click', closeHgAccount);
+  $('btnHgQr').addEventListener('click', hgStartQr);
+  $('btnHgSync').addEventListener('click', function () { hgSyncNow(false); });
+  $('btnHgDisconnect').addEventListener('click', hgDisconnect);
+  window.addEventListener('pagehide', hgOnPageHide);
   $('btnRegister').addEventListener('click', function () { openAuth('register'); });
   $('btnLogout').addEventListener('click', function () {
     if (window.confirm('退出登录？本机观看记录会保留。')) logout();

@@ -138,8 +138,25 @@ CREATE TABLE IF NOT EXISTS subscription_notices (
 CREATE INDEX IF NOT EXISTS idx_subscription_notices_user ON subscription_notices(user_id, created_at DESC);
 `;
 
+// v4（红果账号同步）：每个本站账号最多一行红果连接。
+// secrets 是 AES-256-GCM 密文（base64 的 iv/tag/ciphertext，AAD 绑定 user_id）；
+// account_json 只存脱敏展示资料；sync_state 是同步引擎基线，均不含明文凭据。
+const HONGGUO_LINKS_SCHEMA = `
+CREATE TABLE IF NOT EXISTS hongguo_links (
+  user_id       INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+  secrets       TEXT NOT NULL,
+  account_json  TEXT NOT NULL,
+  connected_at  INTEGER NOT NULL,
+  expires_at    INTEGER,
+  last_sync_at  INTEGER,
+  last_error    TEXT,
+  last_summary  TEXT,
+  sync_state    TEXT
+);
+`;
+
 // 版本化迁移：user_version 记录已应用到第几版；新改动只往后追加，别改历史项。
-const MIGRATIONS = [SCHEMA, migrateTokenHashes, SUBSCRIPTIONS_SCHEMA];
+const MIGRATIONS = [SCHEMA, migrateTokenHashes, SUBSCRIPTIONS_SCHEMA, HONGGUO_LINKS_SCHEMA];
 
 function migrate(db) {
   const row = db.prepare("PRAGMA user_version").get();
