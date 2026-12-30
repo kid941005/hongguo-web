@@ -1079,6 +1079,9 @@ body{
 .dlsetting-row{display:flex;gap:8px;align-items:center;margin:6px 0 4px}
 .dlsetting-row .input{flex:1;min-width:0}
 .dlsetting-row .btn{white-space:nowrap}
+.dlsetting .dlcheck{margin-top:10px;font-weight:400;cursor:pointer}
+.dlsetting .dlcheck input{margin-right:6px}
+.dlmedialib{color:var(--accent,#7dd3fc)}
 #dlDirResolved{font-variant-numeric:tabular-nums;word-break:break-all}
 
 /* #42 二级面板：顶部常驻工具条 + 列表 / 封面墙切换 */

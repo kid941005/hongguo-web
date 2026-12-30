@@ -494,7 +494,7 @@ function dlRuntime() {
   let postImpl = () => Promise.resolve({});
   let confirmImpl = () => true;
   const ctx = makeCtx({
-    document: doc, window: { confirm: (m) => confirmImpl(m) },
+    document: doc, dlNfoBusy: {}, window: { confirm: (m) => confirmImpl(m) },
     $: (id) => (id === 'dlList' ? box : null),
     makeCover: (c) => { const d = doc.createElement('div'); d.className = 'cover'; d.setAttribute('data-cover', c || ''); return d; },
     dlStatusText: (t) => '状态:' + t.status,
@@ -507,6 +507,7 @@ function dlRuntime() {
     toast: (m) => calls.toast.push(m),
   });
   run(ctx, slice(APP, '  function dlAction(text, cls, fn, act) {', '  function renderMediaList(boxId, items, kind) {'), 'renderDownloads');
+  run(ctx, slice(APP, '  var dlNfoBusy = {};', '  // act 写到 data-dl-act'), 'generateNfoForTask');
   return { ctx, doc, box, calls, setPost(fn) { postImpl = fn; }, setConfirm(fn) { confirmImpl = fn; } };
 }
 function mkTask(id, status, extra) {
@@ -534,10 +535,10 @@ await test('P7-FE-09 下载面板渲染：行带 data-dl-id、按钮带 data-dl-
   const row = (i) => box.children[i];
   assert.deepEqual(box.children.map((r) => r.getAttribute('data-dl-id')), ['t-run', 't-done', 't-fail', 't-q', 't-cancel']);
   assert.deepEqual(actList(row(0)), ['cancel:取消']);
-  assert.deepEqual(actList(row(1)), ['merged:▶ 长视频', 'delete:删除']);
-  assert.deepEqual(actList(row(2)), ['retry:重试', 'delete:删除']);
-  assert.deepEqual(actList(row(3)), ['cancel:取消', 'delete:删除']);
-  assert.deepEqual(actList(row(4)), ['merged:▶ 长视频', 'retry:重试', 'delete:删除']);
+  assert.deepEqual(actList(row(1)), ['merged:▶ 长视频', 'nfo:生成 NFO', 'delete:删除']);
+  assert.deepEqual(actList(row(2)), ['nfo:生成 NFO', 'retry:重试', 'delete:删除']);
+  assert.deepEqual(actList(row(3)), ['cancel:取消'], '排队中与运行中一致：只能取消，不能显示必被服务端 BUSY 拒绝的删除');
+  assert.deepEqual(actList(row(4)), ['merged:▶ 长视频', 'nfo:生成 NFO', 'retry:重试', 'delete:删除']);
   for (const b of box.querySelectorAll('[data-dl-act]')) { assert.equal(b.tagName, 'BUTTON'); assert.equal(b.type, 'button'); assert.equal(b.getAttribute('tabindex'), null); }
   assert.equal(row(0).querySelector('.histtitle').textContent, '剧-t-run');
   assert.equal(row(0).querySelector('.dlbadge').textContent, '状态:running');
@@ -598,18 +599,23 @@ await test('P7-FE-10 下载面板轮询不打断焦点：数据未变不重绘�
   assert.equal(rt.doc.activeElement.closest('[data-dl-id]').getAttribute('data-dl-id'), 't-run');
   assert.equal(newRow0.querySelector('.histfill').style.width, '66.6%');
   assert.equal(newRow0.querySelector('.dlmeta').textContent, '2/3 集 · 2000B');
-  // 第二行的删除按钮：状态变化但按钮仍存在（queued → failed 仍有删除）→ 焦点还原到 t-q 的删除
-  const delQ = rt.box.children[1].querySelector('[data-dl-act="delete"]');
-  delQ.focus();
+  // 排队行只可取消（无可用的删除按钮）；变为 failed 后才出现删除。
+  assert.equal(rt.box.children[1].querySelector('[data-dl-act="delete"]'), null);
   const next = changed.map((t) => Object.assign({}, t));
   next[1].status = 'failed';
   rt.ctx.renderDownloads(next);
+  const delQ = rt.box.children[1].querySelector('[data-dl-act="delete"]');
+  assert.ok(delQ, 'failed 任务应提供删除'); delQ.focus();
+  // 状态变化但按钮仍存在（failed → interrupted 仍有删除）→ 焦点还原到 t-q 的删除
+  const nextRetry = next.map((t) => Object.assign({}, t));
+  nextRetry[1].status = 'interrupted';
+  rt.ctx.renderDownloads(nextRetry);
   const restored = rt.doc.activeElement;
   assert.equal(restored.getAttribute('data-dl-act'), 'delete');
   assert.equal(restored.closest('[data-dl-id]').getAttribute('data-dl-id'), 't-q');
   assert.equal(rt.box.contains(restored), true);
-  // 按钮消失（queued → running 后没有「删除」）：不抛错、不把焦点错误地放到别处
-  const next2 = next.map((t) => Object.assign({}, t));
+  // 按钮消失（failed → running 后没有「删除」）：不抛错、不把焦点错误地放到别处
+  const next2 = nextRetry.map((t) => Object.assign({}, t));
   next2[1].status = 'running';
   rt.ctx.renderDownloads(next2);
   assert.equal(rt.box.contains(rt.doc.activeElement), false, '原按钮已不存在时不应把焦点放到别的按钮上');
@@ -1379,6 +1385,66 @@ await test('P7-FE-25 静态检查：sw.js 含正向白名单与 Range 放行；s
   assert.ok(!renderEpsSrc.includes("createElement('span')"), '单集下载角标应改为原生 button');
   assert.ok(!renderEpsSrc.includes("setAttribute('role'"));
   assert.ok(renderEpsSrc.includes("createElement('div')") && renderEpsSrc.includes("className = 'epcell'"));
+});
+
+await test('P7-FE-26 下载设置响应乱序：只接受最后发出的设置 GET，保存期间旧 GET 与保存后的刷新不覆盖新值', async () => {
+  const makeEl = () => ({ value: '', checked: false, textContent: '' });
+  const els = { dlSubdir: makeEl(), dlNfo: makeEl(), dlNfoDir: makeEl(), dlDirResolved: makeEl(), dlDirHint: makeEl() };
+  const doc = makeDoc();
+  const pendingGets = []; const pendingPosts = []; const toasts = []; let refreshes = 0;
+  const ctx = makeCtx({
+    document: doc, $: (id) => els[id] || null,
+    api: () => new Promise((resolve) => pendingGets.push(resolve)),
+    postJson: (p, b) => new Promise((resolve) => pendingPosts.push({ p, b, resolve })),
+    toast: (m) => toasts.push(m), refreshDownloads: () => { refreshes += 1; },
+  });
+  run(ctx, slice(APP, '  var dlSettings = null;', '  // 选集角标直接下这一集'), 'dlSettings');
+  const first = ctx.loadDlSettings(); const second = ctx.loadDlSettings();
+  assert.equal(pendingGets.length, 2);
+  pendingGets[1]({ dir: '/data/new', subdir: 'new', nfo: false, nfoDir: '/data/media-library' }); await flush();
+  assert.equal(els.dlSubdir.value, 'new'); assert.equal(els.dlNfo.checked, false); assert.equal(ctx.dlSettings.dir, '/data/new');
+  pendingGets[0]({ dir: '/data/old', subdir: 'old', nfo: true, nfoDir: '/data/media-library' }); await Promise.all([first, second]); await flush();
+  assert.equal(els.dlSubdir.value, 'new', '迟到的旧 GET 不得覆盖较新的输入框值');
+  assert.equal(els.dlNfo.checked, false, '迟到的旧 GET 不得覆盖较新的复选框');
+  assert.equal(ctx.dlSettings.dir, '/data/new');
+  // 保存开始后令旧 GET 失效；响应回来前旧 GET 才到达，不能覆盖正在保存的新值。
+  const staleInFlight = ctx.loadDlSettings();
+  els.dlSubdir.value = 'saving'; els.dlNfo.checked = true;
+  ctx.saveDlSettings(); assert.equal(pendingPosts.length, 1); assert.deepEqual(plain(pendingPosts[0].b), { subdir: 'saving', nfo: true });
+  pendingGets[2]({ dir: '/data/new', subdir: 'new', nfo: false }); await flush();
+  await staleInFlight; await flush();
+  assert.equal(els.dlSubdir.value, 'saving'); assert.equal(els.dlNfo.checked, true, '旧 GET 不得覆盖保存中的选择');
+  pendingPosts[0].resolve({ dir: '/data/saving', subdir: 'saving', nfo: true, nfoDir: '/data/media-library' }); await flush();
+  assert.equal(ctx.dlSettings.dir, '/data/saving'); assert.equal(els.dlNfo.checked, true); assert.equal(refreshes, 1);
+  pendingGets[3]({ dir: '/data/saving', subdir: 'saving', nfo: true, nfoDir: '/data/media-library' }); await flush();
+  assert.equal(els.dlSubdir.value, 'saving'); assert.ok(toasts.includes('下载设置已保存'));
+});
+
+await test('P7-FE-27 手动生成 NFO 忙碌反馈：立即禁用按钮并显示生成中，重复点击不再发请求，完成后恢复可操作', async () => {
+  const rt = dlRuntime();
+  rt.ctx.refreshDownloads = () => rt.ctx.renderDownloads([mkTask('t-done', 'done')]);
+  let resolvePost = null;
+  rt.setPost(() => new Promise((resolve) => { resolvePost = resolve; }));
+  rt.ctx.renderDownloads([mkTask('t-done', 'done')]);
+  const firstBtn = rt.box.querySelector('[data-dl-act="nfo"]'); assert.ok(firstBtn);
+  assert.equal(firstBtn.disabled, undefined); assert.equal(firstBtn.getAttribute('aria-busy'), null);
+  firstBtn.focus();
+  rt.ctx.generateNfoForTask({ id: 't-done' });
+  assert.equal(rt.calls.post.length, 1, '首次点击应发起请求');
+  assert.equal(firstBtn.disabled, true, '请求期间按钮应禁用');
+  assert.equal(firstBtn.getAttribute('aria-busy'), 'true');
+  assert.equal(firstBtn.textContent, '生成中…');
+  rt.ctx.generateNfoForTask({ id: 't-done' }); assert.equal(rt.calls.post.length, 1, '忙碌时重复调用不得叠加请求');
+  resolvePost({}); await flush();
+  const buttons = rt.box.querySelectorAll('[data-dl-act="nfo"]');
+  assert.equal(buttons.length, 1); assert.ok(buttons[0] !== firstBtn, '完成后显式失效签名并重绘');
+  assert.equal(buttons[0].disabled, undefined); assert.equal(buttons[0].getAttribute('aria-busy'), null);
+  assert.equal(buttons[0].textContent, '生成 NFO'); assert.ok(rt.calls.toast.includes('媒体库 NFO 已更新'));
+  // 失败同样恢复可操作并提示服务端错误。
+  rt.setPost(() => Promise.reject(new Error('磁盘不足')));
+  rt.ctx.generateNfoForTask({ id: 't-done' }); await flush();
+  const afterFail = rt.box.querySelector('[data-dl-act="nfo"]'); assert.equal(afterFail.disabled, undefined);
+  assert.ok(rt.calls.toast.includes('生成 NFO 失败：磁盘不足'));
 });
 
 const pass = results.filter((r) => r.ok).length;

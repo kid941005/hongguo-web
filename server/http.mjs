@@ -1115,6 +1115,11 @@ export function createServer({ provider, sources, catalog, users = null, monitor
       if (!downloads) throw fail("NOT_FOUND", "下载功能未启用");
       return json(200, await downloads.retry(params[0]));
     }],
+    // 手动生成/刷新已完成任务的媒体库 NFO（Emby / 飞牛）。即使关闭自动生成也可按需调用。
+    ["POST", /^\/api\/downloads\/([A-Za-z0-9_-]{4,40})\/nfo$/, async ({ json, params }) => {
+      if (!downloads) throw fail("NOT_FOUND", "下载功能未启用");
+      return json(200, await downloads.generateNfo(params[0]));
+    }],
     ["DELETE", /^\/api\/downloads\/([A-Za-z0-9_-]{4,40})$/, async ({ json, params }) => {
       if (!downloads) throw fail("NOT_FOUND", "下载功能未启用");
       return json(200, await downloads.remove(params[0]));

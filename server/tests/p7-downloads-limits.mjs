@@ -384,6 +384,9 @@ await scenario('P7-DL-6 tasks.json 篡改的目录/文件名被跳过或拒绝�
   fs.writeFileSync(path.join(outsideDir, 'secret.mp4'), 'SECRET-OUTSIDE');
   const okBytes = Buffer.from('OK-CONTENT-12345');
   fs.writeFileSync(path.join(legitDir, '001-ok.mp4'), okBytes);
+  // 当前版状态自带受信根与任务目录归属标记；本用例验证的是合法任务内的文件名/合并路径篡改，不是旧版迁移。
+  fs.writeFileSync(path.join(stateDir, '.hongguo-downloads-root'), 'hongguo-web managed downloads root v2\n');
+  fs.writeFileSync(path.join(legitDir, '.hongguo-download-owner'), 'hongguo-web managed download directory v1\n');
   const baseTask = (id, dir, extra = {}) => ({
     id, source: 'builtin', seriesId: 's-' + id, title: 'Tampered', dir, status: 'done', builtin: true, quality: 'auto',
     merge: false, error: '', cover: '', finished: true, createdAt: 1, updatedAt: 1,
@@ -391,6 +394,8 @@ await scenario('P7-DL-6 tasks.json 篡改的目录/文件名被跳过或拒绝�
     merged: { status: 'none', file: '', bytes: 0, error: '' }, ...extra,
   });
   const tampered = {
+    version: 2,
+    downloadRoots: [stateDir],
     tasks: [
       baseTask('dl-tamper-aaaaaa', outsideDir),
       baseTask('dl-tamper-bbbbbb', dataDir),

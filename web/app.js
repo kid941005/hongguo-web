@@ -1494,6 +1494,11 @@
     return m[t.status] || t.status || '未知';
   }
 
+  function dlNfoModeText(mode) {
+    var m = { hardlink: '硬链接，不额外占空间', copy: '已复制', mixed: '硬链接 + 复制' };
+    return m[mode] || '硬链接优先，不支持时复制';
+  }
+
   function currentEpIndex(total) {
     if (!state.detail || !total) return 0;
     var h = histGet(state.viewSource, state.detail.id);
@@ -1575,19 +1580,28 @@
   }
 
   var dlSettings = null;
+  var dlSettingsSeq = 0;
 
   function dlQualityChoice() {
     try { return localStorage.getItem('hg_dl_quality') || 'auto'; } catch (e) { return 'auto'; }
   }
 
+  function applyDlSettings(st) {
+    if (!st || !st.dir) return;
+    dlSettings = st;
+    var input = $('dlSubdir');
+    if (input && document.activeElement !== input) input.value = st.subdir || 'downloads';
+    if ($('dlNfo')) $('dlNfo').checked = st.nfo !== false;
+    if ($('dlNfoDir')) $('dlNfoDir').textContent = 'NFO 媒体库目录：' + (st.nfoDir || '—');
+    if ($('dlDirResolved')) $('dlDirResolved').textContent = '实际保存到：' + st.dir;
+    if ($('dlDirHint')) $('dlDirHint').textContent = '文件保存在：' + st.dir + '（Docker 部署时即挂载的 NAS 目录）。任务在后台进行，可关闭页面。';
+  }
+
   function loadDlSettings() {
+    var seq = ++dlSettingsSeq;
     return api('/api/downloads/settings').then(function (st) {
-      if (!st || !st.dir) return st;
-      dlSettings = st;
-      var input = $('dlSubdir');
-      if (input && document.activeElement !== input) input.value = st.subdir || 'downloads';
-      if ($('dlDirResolved')) $('dlDirResolved').textContent = '实际保存到：' + st.dir;
-      if ($('dlDirHint')) $('dlDirHint').textContent = '文件保存在：' + st.dir + '（Docker 部署时即挂载的 NAS 目录）。任务在后台进行，可关闭页面。';
+      if (seq !== dlSettingsSeq) return st;
+      applyDlSettings(st);
       return st;
     }).catch(function () { /* 旧版本没有设置接口时保持静态提示 */ });
   }
@@ -1596,8 +1610,12 @@
     var input = $('dlSubdir'); if (!input) return;
     var subdir = String(input.value || '').trim().replace(/\\/g, '/');
     if (!subdir) { toast('目录名不能为空'); return; }
-    postJson('/api/downloads/settings', { subdir: subdir }).then(function (st) {
-      toast('保存目录已改为 ' + st.subdir);
+    var nfo = $('dlNfo') ? !!$('dlNfo').checked : true;
+    // 保存开始后令更早发出的设置 GET 失效；保存返回的完整设置是最新权威值。
+    var seq = ++dlSettingsSeq;
+    postJson('/api/downloads/settings', { subdir: subdir, nfo: nfo }).then(function (st) {
+      toast('下载设置已保存');
+      if (seq === dlSettingsSeq) applyDlSettings(st);
       loadDlSettings();
       refreshDownloads();
     }).catch(function (e) {
@@ -1648,6 +1666,33 @@
       if (res && res.dir) $('dlDirHint').textContent = '文件保存到：' + res.dir + '（Docker 部署时即挂载的 NAS 目录）。任务在后台进行，可关闭页面。';
       renderDownloads(tasks);
     }).catch(function () { /* 轮询失败静默，下一轮再试，避免每 2 秒弹一次 toast */ });
+  }
+
+  var dlNfoBusy = {};
+  function generateNfoForTask(t) {
+    if (dlNfoBusy[t.id]) return;
+    dlNfoBusy[t.id] = true;
+    var buttons = document.querySelectorAll('[data-dl-act="nfo"]');
+    for (var i = 0; i < buttons.length; i += 1) {
+      var row = buttons[i].closest ? buttons[i].closest('[data-dl-id]') : null;
+      if (row && row.getAttribute('data-dl-id') === String(t.id)) {
+        buttons[i].disabled = true;
+        buttons[i].setAttribute('aria-busy', 'true');
+        buttons[i].textContent = '生成中…';
+      }
+    }
+    function done(message) {
+      delete dlNfoBusy[t.id];
+      toast(message);
+      // 任务列表服务端内容没变，复用旧签名会让轮询跳过重绘、按钮停在忙碌态；显式失效一次。
+      dlRenderKey = '';
+      refreshDownloads();
+    }
+    postJson('/api/downloads/' + encodeURIComponent(t.id) + '/nfo', {}).then(function () {
+      done('媒体库 NFO 已更新');
+    }).catch(function (e) {
+      done('生成 NFO 失败：' + ((e && e.message) || '请检查写入权限'));
+    });
   }
 
   // act 写到 data-dl-act：轮询重绘后按「任务 id + 操作名」把焦点还给原来那个按钮。
@@ -1708,14 +1753,15 @@
   // 服务端每次返回相同内容时签名一致 → renderDownloads 直接跳过重绘，焦点/读屏不被 2 秒一次的轮询打断。
   function dlTasksSig(tasks) {
     return JSON.stringify((tasks || []).map(function (t) {
-      var p = t.progress || {}, m = t.merged || {}, eps = t.episodes || [];
+      var p = t.progress || {}, m = t.merged || {}, eps = t.episodes || [], lib = t.library || {};
       var failedEp = eps.filter(function (e) { return e.status === 'failed' && e.error; })[0];
       var fb = eps.filter(function (e) { return e.fallback; })[0];
       return [
         t.id, t.title || '', t.cover || '', t.status || '', t.dir || '', t.error || '',
         p.done || 0, p.total || 0, p.failed || 0, p.bytes || 0, Math.max(0, Math.min(100, Number(p.percent) || 0)),
         eps.length, failedEp ? failedEp.error : '', fb ? fb.fallback : '',
-        m.status || '', m.bytes || 0, m.duration || 0, m.file || '', m.error || ''
+        m.status || '', m.bytes || 0, m.duration || 0, m.file || '', m.error || '',
+        lib.status || '', lib.dir || '', lib.episodes || 0, lib.mode || '', lib.error || '', lib.at || 0
       ];
     }));
   }
@@ -1751,7 +1797,7 @@
       var badge = document.createElement('span'); badge.className = 'dlbadge ' + t.status; badge.textContent = dlStatusText(t);
       title.appendChild(badge);
       info.appendChild(title);
-      var p = t.progress || {};
+      var p = t.progress || {}, lib = t.library || {};
       var sub = document.createElement('div'); sub.className = 'dlmeta';
       var parts = [(p.done || 0) + '/' + (p.total || (t.episodes || []).length) + ' 集'];
       if (p.failed) parts.push('失败 ' + p.failed);
@@ -1759,6 +1805,11 @@
       if (t.merged && t.merged.status === 'done') parts.push('长视频 ' + fmtSize(t.merged.bytes) + (t.merged.duration ? ' · ' + Math.round(t.merged.duration) + 's' : ''));
       else if (t.merged && t.merged.status === 'merging') parts.push('合并中…');
       else if (t.merged && t.merged.status === 'skipped') parts.push('未合并');
+      if (lib.status === 'done') parts.push('NFO 已生成');
+      else if (lib.status === 'failed') parts.push('NFO 生成失败');
+      else if (lib.status === 'pending' && t.status === 'done') parts.push('NFO 待生成');
+      else if (lib.status === 'disabled' && t.status === 'done') parts.push('NFO 仅手动生成');
+      if (t.legacyDir) parts.push('旧版目录只读保留');
       sub.textContent = parts.join(' · ');
       info.appendChild(sub);
       var track = document.createElement('div'); track.className = 'histtrack';
@@ -1768,26 +1819,46 @@
       var failedEp = (t.episodes || []).filter(function (e) { return e.status === 'failed' && e.error; })[0];
       var note = (t.error || '') || (failedEp && failedEp.error) || (t.merged && t.merged.status === 'skipped' ? t.merged.error : '') || ((t.episodes || []).filter(function (e) { return e.fallback; })[0] || {}).fallback || '';
       if (note) { var nb = document.createElement('div'); nb.className = 'dlfailure'; nb.textContent = note; info.appendChild(nb); }
+      if (lib.status === 'failed' && lib.error) { var nf = document.createElement('div'); nf.className = 'dlfailure'; nf.textContent = '媒体库 NFO：' + lib.error; info.appendChild(nf); }
+      if (lib.status === 'done' && lib.dir) {
+        var ml = document.createElement('div'); ml.className = 'dlpath dlmedialib';
+        ml.textContent = '媒体库：' + lib.dir + '（' + (lib.episodes || 0) + ' 集 · ' + dlNfoModeText(lib.mode) + '）';
+        info.appendChild(ml);
+      }
       if (t.dir) { var dp = document.createElement('div'); dp.className = 'dlpath'; dp.textContent = t.dir; info.appendChild(dp); }
       row.appendChild(info);
       var acts = document.createElement('div'); acts.className = 'dlacts';
       if (t.merged && t.merged.status === 'done' && t.merged.file) {
         acts.appendChild(dlAction('▶ 长视频', '', function () { closeDownloads(); openPlayer(t.merged.file, 'mp4', 0, false, null, { title: t.title + '（合并长视频）' }); }, 'merged'));
       }
+      // 任一集已落盘即可整理 NFO/媒体库；即使关闭自动生成也能按需手动生成。任务运行中不显示，避免与自动整理交叉操作。
+      var hasDoneEp = (t.episodes || []).some(function (e) { return e && e.status === 'done'; });
+      var activeTask = t.status === 'queued' || t.status === 'running' || t.status === 'merging';
+      if (hasDoneEp && !activeTask) {
+        var nfoBusy = !!dlNfoBusy[t.id];
+        var nfoBtn = dlAction(nfoBusy ? '生成中…' : (lib.status === 'done' ? '刷新 NFO' : '生成 NFO'), lib.status === 'failed' ? '' : 'ghost', function () { generateNfoForTask(t); }, 'nfo');
+        if (nfoBusy) { nfoBtn.disabled = true; nfoBtn.setAttribute('aria-busy', 'true'); }
+        acts.appendChild(nfoBtn);
+      }
       if (t.status === 'queued' || t.status === 'running' || t.status === 'merging') {
         acts.appendChild(dlAction('取消', 'ghost danger', function () {
           if (!window.confirm('取消下载「' + (t.title || '') + '」？已下载的分集文件会保留。')) return;
           postJson('/api/downloads/' + encodeURIComponent(t.id) + '/cancel', {}).then(function () { toast('已请求取消'); refreshDownloads(); }).catch(function (e) { toast(e.message); });
         }, 'cancel'));
-      } else if (t.status === 'failed' || t.status === 'interrupted' || t.status === 'canceled') {
+      } else if (!t.legacyDir && (t.status === 'failed' || t.status === 'interrupted' || t.status === 'canceled')) {
         acts.appendChild(dlAction('重试', '', function () {
           postJson('/api/downloads/' + encodeURIComponent(t.id) + '/retry', {}).then(function () { toast('已重新排队'); refreshDownloads(); }).catch(function (e) { toast(e.message); });
         }, 'retry'));
       }
-      if (t.status !== 'running' && t.status !== 'merging') {
+      if (!activeTask) {
         acts.appendChild(dlAction('删除', 'ghost danger', function () {
-          if (!window.confirm('删除任务「' + (t.title || '') + '」及其已下载文件？')) return;
-          deleteJson('/api/downloads/' + encodeURIComponent(t.id)).then(function () { toast('已删除'); refreshDownloads(); }).catch(function (e) { toast(e.message); });
+          if (t.legacyDir) {
+            if (!window.confirm('移除旧版任务记录「' + (t.title || '') + '」？旧版目录和其中的文件会只读保留，不会删除。')) return;
+            deleteJson('/api/downloads/' + encodeURIComponent(t.id)).then(function () { toast('已移除任务记录，旧版文件保留'); refreshDownloads(); }).catch(function (e) { toast(e.message); });
+          } else {
+            if (!window.confirm('删除任务「' + (t.title || '') + '」及其已下载文件？')) return;
+            deleteJson('/api/downloads/' + encodeURIComponent(t.id)).then(function () { toast('已删除'); refreshDownloads(); }).catch(function (e) { toast(e.message); });
+          }
         }, 'delete'));
       }
       row.appendChild(acts);

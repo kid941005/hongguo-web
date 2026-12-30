@@ -1770,6 +1770,13 @@ section("下载模块接线");
   ok(appSource.includes("function saveDlSettings"), "下载面板可保存自定义目录");
   ok(htmlSource.includes('id="dlSubdir"'), "下载面板包含保存目录输入框");
   ok(httpSource.includes("api\\/downloads\\/settings"), "HTTP 层提供下载目录设置接口");
+  ok(htmlSource.includes('id="dlNfo"') && htmlSource.includes('id="dlNfoDir"'), "下载面板包含 NFO 开关与媒体库目录");
+  ok(appSource.includes("function saveDlSettings") && appSource.includes("nfo: nfo }"), "前端保存 NFO 设置");
+  ok(httpSource.includes("/nfo$/,"), "HTTP 层注册手动生成 NFO 路由");
+  ok(httpSource.includes("generateNfo"), "HTTP 层调用 NFO 生成");
+  const nfoSource = fs.readFileSync(new URL("./nfo.mjs", import.meta.url), "utf8");
+  ok(nfoSource.includes("export async function writeSeriesNfo") && nfoSource.includes("export function mediaLibraryRoot"), "NFO 模块提供标准媒体库写入与目录解析");
+  ok(fs.readFileSync(new URL("./downloads.mjs", import.meta.url), "utf8").includes("DOWNLOAD_NFO"), "下载管理器支持 DOWNLOAD_NFO 开关");
 }
 
 section("下载目录与追加分集（issue #20）");

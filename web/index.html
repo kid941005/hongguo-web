@@ -672,8 +672,10 @@
       <label class="lbl" for="dlSubdir">保存目录（相对数据目录，可多级，如 短剧/红果）</label>
       <div class="dlsetting-row">
         <input id="dlSubdir" class="input" type="text" maxlength="120" placeholder="downloads" autocomplete="off" />
-        <button id="btnDlSaveDir" class="btn ghost mini" type="button">保存</button>
+        <button id="btnDlSaveDir" class="btn ghost mini" type="button">保存设置</button>
       </div>
+      <label class="lbl dlcheck" for="dlNfo"><input id="dlNfo" type="checkbox" checked /> 自动生成标准 NFO（Emby / 飞牛等媒体服务器刮削）</label>
+      <p class="hint" id="dlNfoDir">NFO 媒体库目录：—</p>
       <p class="hint" id="dlDirResolved">实际保存到：—</p>
     </div>
     <div id="dlList" class="histlist"></div>

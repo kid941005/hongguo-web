@@ -35,11 +35,11 @@
 | JS 源 | 单文件 spider，独立 worker 线程沙箱；网页内导入 / 自检 / 删除 / 自动更新；多源聚合搜索；播放失败自动换源；直连 / 代理线路一键切换 |
 | 发现 | 首页、分类分页、搜索、推荐（多榜单真实评分合并，可按男频 / 女频偏好重排）、猜你喜欢（协同过滤 + 相似题材 + 热门兜底）、无限滚动 |
 | 播放 | HLS 多码率切档、当前分辨率徽标、0.5×–2× 倍速、全屏、上一集 / 下一集、定时关闭（5–720 分钟或播完本剧）、换集工具栏静默、常显进度、单击暂停 / 双击全屏、失败诊断、替代源 |
-| 下载 | 详情页一键下载到 NAS（服务端后台执行，关页面不中断）；选集里每集带 ⬇ 角标可单集直下；完结剧下载全集，可合并为一个长视频；保存目录可自定义；任务列表看进度、取消、重试、删除、直接播放成品 |
+| 下载 | 详情页一键下载到 NAS（服务端后台执行，关页面不中断）；选集里每集带 ⬇ 角标可单集直下；完结剧下载全集，可合并为一个长视频；保存目录可自定义；完结后可在独立媒体库目录硬链接分集并生成 Emby / 飞牛影视可识别的 NFO，详见 [下载媒体库 NFO](docs/下载媒体库NFO.md)；任务列表看进度、取消、重试、删除、生成/刷新 NFO、直接播放成品 |
 | 个人数据 | 账号登录、观看历史 / 续播、收藏、追剧提醒、新一季上线订阅与站内提醒、倍速偏好，SQLite 跨设备同步；可选用本人红果短剧官方账号扫码连接，双向同步内置红果源的观看历史与收藏 |
 | 界面 | 深色 / 浅色 / 跟随设备、响应式、手机端菜单抽屉、PWA、深链 |
 | 运维 | /health、/api/metrics、/api/alerts、缓存清理、下一集预热、访问日志、Webhook 告警、播放通道探针、在线热更新（OTA） |
-| 质量 | server/selftest.mjs 离线自测（1209 断言）+ 专项回归（33 套），CI 构建镜像前先跑离线自测、专项回归与生产依赖审计 |
+| 质量 | server/selftest.mjs 离线自测（1215 断言）+ 专项回归（35 套），CI 构建镜像前先跑离线自测、专项回归与生产依赖审计 |
 
 ## 界面
 
@@ -97,7 +97,7 @@ curl -s http://localhost:8787/health
 正常返回：
 
 ```json
-{"service":"hongguo-web","ok":true,"version":"0.23.0","active":"hongguo","sources":5,"accounts":true,"tokenRequired":true,"update":{"available":false,"version":""}}
+{"service":"hongguo-web","ok":true,"version":"0.24.0","active":"hongguo","sources":5,"accounts":true,"tokenRequired":true,"update":{"available":false,"version":""}}
 ```
 
 也可以跑仓库自带的冒烟脚本（健康、源列表、首页、猜你喜欢、通道探针，并在未设 `TOKEN` 的只读实例上校验 `/api/metrics` 拒绝未带或伪造 `X-Forwarded-For` 的请求）：
@@ -337,7 +337,7 @@ GitHub 未认证 API 按出口 IP 限 60 次/小时；即使走不消耗 API 配
 | 关闭官方 SDK 取址 | `HONGGUO_SDK_PLAYBACK: "0"` |
 | 允许代理内网媒体 | 同时设 `ALLOW_PRIVATE_MEDIA: "1"` 与 `MEDIA_PRIVATE_ALLOWLIST`（如 `192.168.1.20,media.example.com` 或 `.example.com`）；默认拒绝，只开总开关不配白名单仍全部拒绝（防 SSRF） |
 | 改时区 | `TZ: "Asia/Shanghai"` |
-| 固定版本 | 镜像改成 `:0.23.0` |
+| 固定版本 | 镜像改成 `:0.24.0` |
 | 保护红果同步凭据 | 可选在 compose 的 `environment` 直接设置 `HG_ACCOUNT_KEY`（32 字节随机值的 64 位 hex 或 base64url）。未设置时首次启动在 `DATA_DIR` 生成 `account.key`（0600）。该服务端主密钥用于加密已连接红果账号的登录凭据，请随数据目录一并备份，不要提交到公开仓库；更换前先断开旧连接，密钥丢失或更换后旧密文无法解密，只能恢复原密钥或清除旧连接后重新扫码 |
 | 开启在线热更新 | 设置 → 系统设置；补丁源默认取镜像内 `UPDATE_REPO` 指向的 GitHub Releases |
 
@@ -471,6 +471,7 @@ ffmpeg 可用性、硬编码器（QSV/VAAPI/NVENC）探测均为异步单飞（�
 | DOWNLOAD_MAX_MERGE_MB | 0 | 合并输出大小上限（MB）；`0` 表示自动取 `DOWNLOAD_MAX_EPISODE_MB × 本次已下载集数`；预计或实际超过上限时拒绝合并并保留每集文件 |
 | DOWNLOAD_MIN_FREE_MB | 512 | 下载与合并前要求数据卷保留的最小剩余空间（MB）；不足时拒绝/中止，合并失败保留每集文件 |
 | DOWNLOAD_FFMPEG_POLL_MS | 500 | ffmpeg 进度与超时轮询间隔（毫秒，最小 50） |
+| DOWNLOAD_NFO | 1 | 下载完成后是否自动在 `DATA_DIR/media-library` 维护 Emby / 飞牛媒体库（硬链接分集 + 标准 NFO）；设为 `0` 仅关闭自动生成，仍可在任务面板手动生成或刷新 |
 
 ### JS 源沙箱与监控
 
@@ -525,6 +526,7 @@ ffmpeg 可用性、硬编码器（QSV/VAAPI/NVENC）探测均为异步单飞（�
 - **合并**：勾选「合并为一个长视频」时，全部集下载完成后用 ffmpeg 拼接成 `<剧名>.mp4`。分集编码、分辨率、像素格式、帧率、SAR 或音频参数完全一致时走 `-c copy` 无损快路径；任一项不一致时自动走兼容模式（`merged.mode=compat`）：逐集归一化为 H.264 + yuv420p + AAC 48kHz 双声道（分辨率取各集最大、帧率取最高、无音轨补静音），再无损拼接并校验成品时长，分集原文件始终保留。兼容模式峰值磁盘约为原分集 3.2 倍；设为 `DOWNLOAD_MERGE_COMPAT=0` 可恢复「不一致则跳过合并」。
 - **文件位置**：`DATA_DIR/<保存目录>/<剧名>/`，每集 `NNN-<集名>.mp4`；同一部剧后续再下载都写回这个目录（不再出现多个带随机后缀的目录），只有同名不同剧才追加 `-2`、`-3`。默认保存目录是 `downloads`，可在下载任务面板的「保存目录」里改成任意相对子路径（如 `短剧/红果`），实际绝对路径会实时显示；改目录只影响新任务，已有任务仍指向各自原目录。Docker 部署时 `DATA_DIR` 就是挂载出来的 NAS 目录，所以下载直接落在 NAS 上。
 - **任务面板**：显示进度、体积、失败原因与绝对路径；进行中可取消，失败 / 中断可重试，完成后可删除或点「▶ 长视频」直接在网页里播放。
+- **Emby / 飞牛媒体库 NFO**：默认在 `DATA_DIR/media-library/<剧名>/tvshow.nfo` 与 `Season 01/<剧名> - S01E01 - <集名>.mp4/.nfo` 生成独立媒体库，分集优先硬链接原始下载文件（零额外空间），不支持时复制兜底；原始下载目录与合并长视频不变。设置默认开启，下载完成、追加分集、重试或删任务后刷新；任务列表可点击「生成 NFO / 刷新 NFO」，手动操作不受自动开关影响。把媒体服务器指向 `DATA_DIR/media-library` 并自行扫描即可。刷新和删除只处理本功能带归属标记目录中、由带 HMAC 签名的磁盘受管清单验签并核对真实文件身份后才确认的媒体库硬链接/副本与 NFO，不递归清空整个目录，会保留用户自建或修改/替换过的其它文件；写前只给尚未有效登记的目标写待写占位（此阶段不可删除），已有有效身份的同名条目在本次真正落盘并重新登记前保持不变，每落盘一个文件即记录其真实身份；删除/清理先由签名清单逐条预检，清单损坏、密钥丢失、待登记目标仍存在、被替换或无法证明归属时保留归属证据、清单与全部待清理文件并报错，刷新修复后可继续清理，绝不误删用户内容。签名密钥在 DATA_DIR 下的 .hongguo-nfo-library.key（服务端首次生成，随数据卷一起保管，不暴露给媒体服务器）。下载根与任务目录同样有归属标记，从未知用户目录/链接或伪造状态不会触发越界写入或删除；详细字段、限制与故障排查见 [下载媒体库 NFO](docs/下载媒体库NFO.md)。
 - **注意**：下载与转码共用 CPU / 带宽，默认一次跑 1 个任务（`DOWNLOAD_CONCURRENCY`）；下载期间自动更新会等待任务结束。第三方源单集下载与合并由 ffmpeg 执行，受 `DOWNLOAD_FFMPEG_TIMEOUT_MS` / `DOWNLOAD_MERGE_TIMEOUT_MS`（默认 30 / 60 分钟）、`DOWNLOAD_MAX_EPISODE_MB`（默认 4096）、`DOWNLOAD_MAX_MERGE_MB`（默认 0 即单集上限 × 集数）和 `DOWNLOAD_MIN_FREE_MB`（默认 512MB 余量）约束，超限会中止并清理临时文件，合并失败保留每集文件。
 
 ### 账号、收藏与追剧
@@ -712,14 +714,15 @@ var spider = {
 | GET/HEAD | /api/stream/:epId?q=&at=&vvc= | 内置红果分集流（服务端解密 + Range）；q 支持 auto / 1080p / 720p / 540p / 480p / 360p / compat |
 | GET | /api/tc/:epId/:q/index.m3u8 | 内置红果 VVC / HEVC 档的服务端 HLS 转码清单 |
 | GET | /api/tc/:epId/:q/:file | 转码清单里的 init.mp4 / seg_NNNNN.m4s（支持 Range） |
-| GET/POST | /api/downloads | 下载任务列表 / 新建：`{ source, id, mode: "all" / "episodes", episodes: [0,1], merge, quality }` |
+| GET/POST | /api/downloads | 下载任务列表（含 `nfo` 开关与 `nfoDir`）/ 新建：`{ source, id, mode: "all" / "episodes", episodes: [0,1], merge, quality }` |
 | GET | /api/downloads/:id | 单个任务详情（进度、分集状态、合并结果、绝对路径） |
 | POST | /api/downloads/:id/cancel | 取消进行中的任务 |
 | POST | /api/downloads/:id/retry | 重试失败 / 中断 / 已取消的任务 |
+| POST | /api/downloads/:id/nfo | 手动生成 / 刷新已完成分集的媒体库与 NFO（无已完成分集 400，写盘失败 502 `DOWNLOAD_NFO_FAILED`） |
 | DELETE | /api/downloads/:id | 删除任务及其文件 |
 | GET/HEAD | /api/downloads/:id/file | 合并后的长视频（支持 Range） |
 | GET/HEAD | /api/downloads/:id/episodes/:index | 单集文件（支持 Range，index 为该集的稳定原始序号，不是当前任务数组下标） |
-| GET/POST | /api/downloads/settings | 读取 / 保存下载目录：`{ subdir: "短剧/红果" }`（相对 DATA_DIR，禁止 `..` 逃逸） |
+| GET/POST | /api/downloads/settings | 读取 / 保存下载目录与自动 NFO：`{ subdir: "短剧/红果", nfo: true }`（两者均可选、至少一项；目录相对 DATA_DIR，禁止 `..` 逃逸，且不得已与媒体库互相包含） |
 
 常见错误码：BAD_INPUT / BAD_JSON / BAD_URL（400）、UNAUTHORIZED / TOKEN_REQUIRED（401）、PROTECTED（403）、NOT_FOUND（404）、USER_EXISTS（409）、CODEC_UNSUPPORTED（415）、RATE_LIMITED（429）、BUSY / UPSTREAM_COOLDOWN / UPSTREAM_EMPTY（503）、TIMEOUT（504），其余上游问题 502。OTA 相关：UPDATE_NOT_CONFIGURED（503）、UPDATE_BUSY / UPDATE_NO_UPDATE（409）、UPDATE_BAD_MANIFEST / UPDATE_BAD_PATCH / UPDATE_DOWNLOAD（502）。凡「过一会儿再来」的码都带 Retry-After。
 
@@ -755,8 +758,9 @@ hongguo-web/
 │  ├─ account-client.mjs / account-device.mjs # 红果官方账号/passport HTTP 客户端、匿名设备注册与持久身份
 │  ├─ account-sync.mjs / account-sign.cjs     # 历史与收藏双向合并引擎；独立签名移植（Apache-2.0，仅 node:crypto）
 │  ├─ LICENSE-APACHE-2.0.txt / NOTICE-ACCOUNT-*.md # 签名移植的完整许可、来源、修改与设备注册来源说明
-│  ├─ selftest.mjs                  # 离线自测（1209 断言）
-│  ├─ tests/                        # 专项回归（33 套，含 account-* 与前端抽取回归）
+│  ├─ nfo.mjs / downloads.mjs        # 下载与媒体库：标准 NFO 生成、硬链接分集、媒体库刷新
+│  ├─ selftest.mjs                  # 离线自测（1215 断言）
+│  ├─ tests/                        # 专项回归（35 套，含 account-*、NFO 与前端抽取回归）
 │  └─ scripts/smoke.mjs             # 发布冒烟
 ├─ scripts/                         # make-update-manifest.mjs / make-factory.mjs（补丁包 / 出厂基线）
 ├─ sources/builtin/                 # qimao / xifan / xingya / niuniu
@@ -809,6 +813,7 @@ hongguo-web/
 
 最新发布见 [Releases](https://github.com/kid941005/hongguo-web/releases)。main 对应 `:edge`；正式版本打 v* 标签并同时推 `:版本号` 与 `:latest`。
 
+- **v0.24.0**：下载完成可生成 Emby / 飞牛影视可识别的标准 NFO。设置保持原下载目录与合并长视频不变，新增独立 `DATA_DIR/media-library/<剧名>/tvshow.nfo` 与 `Season 01/<剧名> - S01E01 - <集名>.mp4/.nfo`；分集优先硬链接原始文件（零额外空间），跨文件系统等无法硬链接时自动复制兜底。NFO 写入剧名、简介、题材、封面（仅 http/https）、未知保留的完结状态、每集标题与集号；不编造年份、评分、演员，不联网刮削。默认自动生成（`DOWNLOAD_NFO=0` 可关），下载完成/追加/重试/删除任务后刷新，任务列表可手动「生成/刷新 NFO」（`POST /api/downloads/:id/nfo`）；写盘失败只影响媒体库状态并给出固定提示，不损坏已下载视频；删除任务会同步清理不再受管的媒体库副本。受管媒体库清单（v2）保存在带归属标记的剧集目录内，每个条目由本机媒体库清单密钥的 HMAC 签名并绑定文件身份，清单读写统一上限 8 MiB（可容纳 2000 集共 4001 条；因每文件落盘即全量重签重写，大剧集生成较慢），清理前逐条预检且只删验签与身份吻合的文件，刷新失败不覆盖旧身份，待登记占位目标仍存在、被替换等未决项会保留归属与清单并拒绝清理；任务下载根与每个任务目录也有归属标记；清单损坏、含无法验证条目、密钥或清单缺失时，删除同样保留归属标记与文件（刷新可重建清单/密钥修复）；媒体库逐层拒绝符号链接/junction，创建下载只新建真实目录且不复用同名用户目录，刷新/删除只按验签且身份匹配的磁盘清单清理，篡改状态、清单或追加伪造条目都不会触发越界写入或删除；切换下载子目录后重启会恢复带合法标记的历史下载根，旧任务不丢失；无法证明归属而需跳过的旧任务先将覆盖前原始 tasks.json 原样另存为仅本机可读的 tasks.json.skipped-*.json 备份再继续，不明的目录或临时文件原地保留；升级时仅对命名与已完成文件都有证据的旧任务做只读接管（补 `.hongguo-download-legacy`，不升级为可写或可递归删除的归属）：仍可读取、生成 NFO，但重试须新建下载，删除任务只移除记录并保留旧目录与文件；证据不足的任务记录跳过（迁移资格逐任务核验，同父目录的合法任务不能为伪造任务背书），不删除任何不明文件；下载目录与媒体库不得互相包含（Windows 大小写等价），保存为链接的下载根回退安全默认，并发设置更新串行合并；自动开关关闭时待生成项改为「仅手动」，重启时仅对已启用且待生成的项幂等补做。新增 `server/nfo.mjs`、`server/tests/p10-nfo.mjs`、`server/tests/p11-nfo-hardening.mjs` 与详细指南 [下载媒体库 NFO](docs/下载媒体库NFO.md)；selftest 1215 assertions，35 套专项回归通过。仅离线验证文件布局、NFO 内容与实际 Emby / 飞牛导入未做端到端测试。
 - **v0.23.0**：新增可选的红果短剧官方账号同步。「账号 → 🍎 红果账号同步」用手机红果 App 扫码授权后，服务端双向合并内置红果源的观看历史（按较新时间取新，不传播删除）与收藏（首次并集，之后按已确认基线双向新增/取消，写后回读确认）。提供状态、二维码创建/轮询/取消、断开、手动同步 6 个接口；浏览器只接触短期尝试 id 与二维码图片，红果登录凭据以 AES-256-GCM（AAD 绑定本站用户）保存在服务端 SQLite，主密钥来自 `HG_ACCOUNT_KEY` 或 `DATA_DIR/account.key`（0600）。同步按用户串行，带连接代次撤销栅栏、收藏分页完整性校验、上游响应大小/整段超时限制与写不自动重试；数据库迁移至 v4（新增红果连接表，账号删除时级联清除）。新增签名、设备/客户端、存储、同步、HTTP 与前端抽取回归；selftest 1209 assertions，33 套专项回归通过。签名移植附带 Apache-2.0 全文与第三方说明。已通过真实进程与浏览器验证官方二维码获取、等待扫码与取消；真实手机确认后的登录及真实历史/收藏写入尚未用真实账号做端到端验证，真实上游接口变更可能导致同步失败。
 - **v0.22.0**：起播速度优化与跨重启 HLS 转码缓存。官方取址默认先走 `currentApp` 的 `video_tab`，不再先等待失败的 preload/SDK；详情复用官网 `seriesDetail.vid_list`，流头准备按集单飞缓存并由清晰度查询后台预热，清单轮询 120ms→30ms；首片读取块由 1MB 降为 512KB（后续仍 1MB），同轮 A/B 首片生成 836–848ms→648–654ms 且首片体积不变。新增独立的持久 HLS 磁盘缓存：完整转码结束后原子发布，默认 `DATA_DIR/hls-cache`、24 小时、2GB LRU，`HLS_TC_CACHE_DIR`/`HLS_TC_CACHE_TTL_MS`/`HLS_TC_CACHE_MAX_BYTES` 可调或关闭；重启后同集同档直接命中（新代次、不取流、不启动 ffmpeg），实测从点播到首片字节约 0.65–0.69s、清单 7–8ms，冷启动从详情到首片字节约 3.5s。Windows 下服务端 fork/spawn 的子进程启用 `windowsHide`，避免弹出控制台黑窗；下载任务状态与设置文件的原子替换遇 Windows 短暂占用（EPERM/EBUSY/EACCES）时有限退避重试，避免偶发保存失败。selftest 1203 assertions；27 套专项回归通过；真实接口实测到 Node 收到首片字节，不含浏览器解码上屏首帧。
 - **v0.21.0**：修复 #45、#47，整合 #48 手机播放器与 NVENC 硬编，并纳入 v0.20.1 后的一轮安全/稳定性审计修复。#45：支持 HEVC 的浏览器自动档/1080P 改为原片直连，不再被 VAAPI 二次转码；VAAPI 改用显式 VBR（目标 5000k、上限 6000k、缓冲 12000k），x264/QSV 上限同步提升，改善 AMD 核显 NAS 的 1080P 画质。#47：下载合并遇到编码/分辨率/像素格式/帧率/SAR/音频参数不一致时默认进入兼容模式，逐集归一化为 H.264 yuv420p + AAC 48k 立体声后拼接并校验成品时长（`DOWNLOAD_MERGE_COMPAT=0` 可关闭）。#48：新增 NVENC 硬编（auto 顺序 nvenc→qsv→vaapi→x264）；手机播放器支持长按临时 2 倍速、更紧凑的触屏工具栏、选集自动定位、点空白关闭工具栏。审计修复包含默认拒绝未设口令的管理接口、compose 占位口令拒绝启动、源子进程沙箱、OTA 签名与发布护栏等。selftest 1193 assertions；24 套专项回归全部通过；#47 另用真实 ffmpeg 9.0.2 端到端验证，实际手机与 AMD/NVIDIA 硬件观感未做真机手测。

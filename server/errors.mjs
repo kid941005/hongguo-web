@@ -57,6 +57,8 @@ const STATUS = {
   UPDATE_NO_FACTORY: 500,
   UPDATE_NO_MIRROR: 500,
   UPDATE_NOT_READY: 500,
+  // 本地 NFO/媒体库文件写入失败（权限/磁盘/文件被占用），不影响已下载的视频。
+  DOWNLOAD_NFO_FAILED: 500,
 
   // 红果官方账号同步：只在服务端保管凭据/签名，对外错误均为固定安全分类。
   HONGGUO_DISABLED: 503,
@@ -98,6 +100,7 @@ const FIXED_PUBLIC_MESSAGES = {
   ACCOUNT_KEY_INVALID: "红果账号同步服务暂不可用，请联系管理员检查服务端密钥配置",
   ACCOUNT_KEY_PERMISSIONS: "红果账号同步服务暂不可用，请联系管理员检查服务端密钥配置",
   ACCOUNT_KEY_IO: "红果账号同步服务暂不可用，请联系管理员检查服务端密钥配置",
+  DOWNLOAD_NFO_FAILED: "生成媒体库 NFO 失败，请检查数据目录写入权限与磁盘空间",
 };
 
 // errorId 会进响应头，限成短小的安全字符集，避免把任意上游文本反射回客户端。
