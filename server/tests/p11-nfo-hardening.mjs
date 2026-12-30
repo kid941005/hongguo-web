@@ -628,21 +628,21 @@ await test('P11-21 v1 迁移资格逐任务核验：合法同父目录任务不�
   } finally { await cleanup(dir); }
 });
 
-await test('P11-22 1025 集（2051 条清单）越过旧 512KiB 限制仍可刷新、删除并完整收敛', async () => {
+await test('P11-22 1100 集（2201 条清单）越过旧 512KiB 限制仍可刷新、删除并完整收敛', async () => {
   const dir = await tempDir('large-manifest');
   try {
     const root = path.join(dir, 'library'); await fsp.mkdir(root); const rawDir = path.join(dir, 'raws'); await fsp.mkdir(rawDir);
-    const total = 1025; const title = '大剧集清单'; const episodes = [];
+    const total = 1100; const title = '大剧集清单'; const episodes = [];
     for (let i = 0; i < total; i++) { const rawFile = path.join(rawDir, String(i).padStart(4, '0') + '.mp4'); await fsp.writeFile(rawFile, mp4Data('L' + i)); episodes.push({ index: i, name: '第' + (i + 1) + '集', rawFile }); }
     const first = await writeSeriesNfo({ libraryRoot: root, folder: title, meta: { title }, episodes });
     assert.equal(first.episodes, total);
     const manifestFile = path.join(first.dir, '.hongguo-nfo-manifest.json'); const manifestStat = await fsp.stat(manifestFile); const manifest = JSON.parse(await fsp.readFile(manifestFile, 'utf8'));
-    assert.equal(manifest.entries.length, 2051, '应为 2000 个分集文件加 tvshow 的签名清单'); check(manifestStat.size > 512 * 1024 && manifestStat.size <= 8 * 1024 * 1024, '真实大剧集清单应越过旧 512KiB 但小于当前统一上限，大小=' + manifestStat.size);
+    assert.equal(manifest.entries.length, 2201, '应为 1100 个分集文件（2200 条）加 tvshow 的签名清单'); check(manifestStat.size > 512 * 1024 && manifestStat.size <= 8 * 1024 * 1024, '真实大剧集清单应越过旧 512KiB 但小于当前统一上限，大小=' + manifestStat.size);
     const refreshed = await writeSeriesNfo({ libraryRoot: root, folder: title, meta: { title }, episodes: [episodes[0]] });
     assert.equal(refreshed.episodes, 1);
     const season = path.join(first.dir, 'Season 01'); const names = await fsp.readdir(season);
     check(names.includes(episodeBaseName(title, '第1集', 0) + '.mp4') && names.includes(episodeBaseName(title, '第1集', 0) + '.nfo'), '保留当前第一集');
-    check(!names.includes(episodeBaseName(title, '第2集', 1) + '.mp4') && !names.includes(episodeBaseName(title, '第1025集', 1024) + '.mp4'), '刷新能读取大清单并清理旧的 1024 集受管文件');
+    check(!names.includes(episodeBaseName(title, '第2集', 1) + '.mp4') && !names.includes(episodeBaseName(title, '第1100集', 1099) + '.mp4'), '刷新能读取大清单并清理旧的 1099 集受管文件');
     const small = JSON.parse(await fsp.readFile(manifestFile, 'utf8')); assert.equal(small.entries.length, 3, '刷新后清单压实为当前 1 集加 tvshow');
     await removeSeriesFiles({ libraryRoot: root, folder: title });
     check(!fs.existsSync(first.dir), '删除大剧集媒体库目录并完整收敛，无不可读清单遗留');
