@@ -145,6 +145,20 @@ const CURRENT_APP_TAB_PATH = "/reading/bookapi/video_tab/multi_video_model/v1/";
 const CURRENT_APP_TAB_UA =
   "com.phoenix.read/73932 (Linux; U; Android 16; zh_CN; 25053RT47C; Build/BP2A.250605.031.A3; " +
   "Cronet/TTNetVersion:04657795 2026-01-23 QuicVersion:c67e9834 2025-09-08)";
+// 2026-12 上游 drama 10.7.1 的 player 签名族单集入口。multi 在本地实测仍为空正文，
+// 单集 GET 可返回完整的 1080P 五档；它只作为下面 V5 video_tab 无模型时的兜底。
+const PLAYER_SINGLE_TAB_URL = "https://api5-normal-sinfonlinea.fqnovel.com/reading/bookapi/video_tab/video_model/v1/";
+const PLAYER_SINGLE_DEVICE = {
+  aid: "8662",
+  app_name: "novelread",
+  version_code: "74332",
+  version_name: "7.4.3.32",
+  channel: "vivo_8662_64",
+  device_platform: "android",
+  device_type: "PGT-AN10",
+  os_version: "12",
+  update_version_code: "74332",
+};
 const signPlaybackV5 = v5.signPlaybackV5;
 
 // 空响应后的全局冷却：这段时间内不再打上游，直接让调用方回落 360P 兼容通道。
@@ -315,6 +329,99 @@ export function signPlaybackRequest({ epId, identity, ts, ticket, randField, lad
   };
 }
 
+// 红果 7.10.7+ 的 player 签名族（drama 10.7.1 的 signPlayer）。与 V5 不同，
+// 这里 x-argus 的 installId 必须固定为空串；x-ss-stub 是空体摘要（不发送非空值）。
+// 导出纯函数：固定时间/随机源即可与上游金标向量逐字节对拍。
+export function signPlayerSingleRequest({ epId, identity, now, ts, randField, ladonRandom } = {}) {
+  if (randField === undefined || randField === null) randField = randomBytes(4).readInt32LE(0);
+  if (!ladonRandom) ladonRandom = randomBytes(4);
+  else if (!Buffer.isBuffer(ladonRandom)) ladonRandom = Buffer.from(ladonRandom);
+  const ticket = typeof now === "number" ? now : Date.now();
+  const khronos = typeof ts === "number" ? ts : Math.floor(ticket / 1000);
+  // 参数顺序与上游 tabRequest 一致，签名覆盖最终 query 字节。
+  const values = {
+    ...PLAYER_SINGLE_DEVICE,
+    iid: String(identity.iid),
+    cdid: String(identity.cdid || ""),
+    device_id: String(identity.device_id),
+    video_id: String(epId),
+    video_id_type: "0",
+    device_level: "1",
+    need_all_video_definition: "true",
+    need_mp4_align: "false",
+    use_os_player: "false",
+    video_platform: "1024",
+    source: "0",
+    from_video_id: "",
+    ts: String(khronos),
+    _rticket: String(ticket),
+  };
+  const query = buildQuery(values);
+  const licenseId = argus.PlayerSigner.LICENSE_ID;
+  const headers = {
+    "User-Agent": VIDEO_UA_TEMPLATE.replace("71332", PLAYER_SINGLE_DEVICE.version_code),
+    Accept: "application/json; charset=utf-8,application/x-protobuf",
+    "x-ss-req-ticket": String(khronos * 1000),
+    "sdk-version": "2",
+    "x-xs-from-web": "0",
+    "passport-sdk-version": "5051452",
+    "x-ss-dp": PLAYER_SINGLE_DEVICE.aid,
+    "x-khronos": String(khronos),
+    "x-ladon": argus.Ladon.encrypt(khronos, licenseId, 8662, ladonRandom),
+    // 空请求体：stub=""；installId 固定 ""（不能传 iid），否则上游回 200 空正文。
+    "x-argus": argus.Argus.sign(query, "", khronos, 8662, licenseId, String(identity.device_id), "", randField),
+    "x-ss-stub": "",
+    "Content-Type": "application/json; charset=UTF-8",
+  };
+  return { url: PLAYER_SINGLE_TAB_URL + "?" + query, method: "get", body: null, headers };
+}
+
+// 解析 player 签名族单集响应：data.video_model 可能是对象、JSON 串或 Base64 JSON。
+// 只接受本集、可播放且带非空 video_list 的模型；校验逻辑对齐上游 fetchSingleEpisodeModel。
+export function parsePlayerSingleResponse(text, epId) {
+  const raw = typeof text === "string" ? text : JSON.stringify(text == null ? "" : text);
+  if (!raw.trim()) throw new Error("video_tab(player) 空响应");
+  const preserveIds = (value) => value.replace(
+    /("(?:vid|episode_id|video_id)"\s*:\s*)(-?\d{16,})(?=\s*[,}\]])/g,
+    '$1"$2"'
+  );
+  let root;
+  try { root = JSON.parse(preserveIds(raw)); }
+  catch { throw new Error("video_tab(player) 响应不是 JSON"); }
+  if (!root || typeof root !== "object" || Array.isArray(root))
+    throw new Error("video_tab(player) 响应不是对象");
+  const businessCode = (row) => {
+    const value = row && (row.code != null ? row.code : row.Code);
+    return Number(value != null ? value : 0);
+  };
+  const data = root.data && typeof root.data === "object" && !Array.isArray(root.data) ? root.data : {};
+  let model = data.video_model;
+  if (typeof model === "string") {
+    const encoded = model.trim();
+    if (!encoded) throw new Error("video_tab(player) 缺少 video_model");
+    try {
+      const json = encoded.startsWith("{") ? encoded : Buffer.from(encoded, "base64").toString("utf8");
+      model = JSON.parse(preserveIds(json));
+    } catch { throw new Error("video_tab(player) 的 video_model 无法解析"); }
+  }
+  if (!model || typeof model !== "object" || Array.isArray(model))
+    throw new Error(data.video_model ? "video_tab(player) 单集播放信息无效" : "video_tab(player) 缺少 video_model");
+  for (const row of [root, data, model]) {
+    if (businessCode(row) !== 0) throw new Error("video_tab(player) 返回业务错误码 " + businessCode(row));
+    if ([row.can_play, row.has_permission].some((flag) => /^(false|0)$/i.test(String(flag))))
+      throw new Error("video_tab(player) 暂未提供本集播放信息");
+    const rawVideoId = row.video_id == null ? "" : String(row.video_id).trim();
+    const numericVideoId = /^[1-9]\d*$/.test(rawVideoId) ? rawVideoId : null;
+    if ([row.vid, row.episode_id, numericVideoId].some((id) => {
+      const value = id == null ? "" : String(id).trim();
+      return value && value !== "0" && value !== String(epId);
+    })) throw new Error("video_tab(player) 返回的分集编号与请求不符");
+  }
+  if (!Array.isArray(model.video_list) || !model.video_list.length)
+    throw new Error("video_tab(player) 没有 video_list");
+  return model;
+}
+
 export function createOfficial({ register, deriveContentKey, devices, sdk } = {}) {
   if (typeof register !== "function" || typeof deriveContentKey !== "function")
     throw new Error("createOfficial 需要 register / deriveContentKey");
@@ -413,6 +520,9 @@ export function createOfficial({ register, deriveContentKey, devices, sdk } = {}
     currentAppTabOk: 0,
     currentAppTabFailed: 0,
     lastCurrentAppTabError: "",
+    playerSingleOk: 0,
+    playerSingleFailed: 0,
+    lastPlayerSingleError: "",
     // 最近一次取址的通道耗时（毫秒），只用于观测起播瓶颈；不含任何上游原文。
     lastFetch: null,
   };
@@ -803,6 +913,40 @@ export function createOfficial({ register, deriveContentKey, devices, sdk } = {}
   // 同一份 7.4.7.32 设备身份下仍返回 360P–1080P 全档。签名同样走 V5，
   // query 用 currentApp 设备档（74732 / 7.4.7.32 / 25053RT47C / Android 16）。
   // 空正文/403 不写全局冷却：这个接口失败不代表单集 POST 也失败，必须保留 720P 兜底。
+  // player 签名族单集 GET：仅由 currentAppTabFetch 在 V5 三台主机都未取得模型后调用一次。
+  // 与 V5 主链共用同一匿名身份；无 SDK、无 Cookie、不进入 V5 的 empty/全局冷却判定。
+  async function playerSingleFetch({ epId, identity, options = {} } = {}) {
+    const signal = options.signal;
+    throwIfAborted(signal);
+    const req = signPlayerSingleRequest({ epId, identity, now: Date.now() });
+    stats.requests += 1;
+    stats.signed += 1;
+    const resp = await axios.request({
+      signal,
+      url: req.url,
+      method: req.method,
+      headers: req.headers,
+      timeout: MODEL_TIMEOUT,
+      responseType: "text",
+      maxBodyLength: Infinity,
+      maxContentLength: Infinity,
+      validateStatus: () => true,
+    });
+    throwIfAborted(signal);
+    if (resp.status === 403 || resp.status === 429) {
+      const error = new Error("video_tab(player) HTTP " + resp.status + "（风控）");
+      error.code = "PLAYER_SINGLE_RISK";
+      throw error;
+    }
+    if (resp.status !== 200) {
+      const error = new Error("video_tab(player) HTTP " + resp.status);
+      error.code = "PLAYER_SINGLE_HTTP";
+      throw error;
+    }
+    const text = typeof resp.data === "string" ? resp.data : JSON.stringify(resp.data == null ? "" : resp.data);
+    return parsePlayerSingleResponse(text, epId);
+  }
+
   async function currentAppTabFetch({ epId, options = {} } = {}) {
     const signal = options.signal;
     throwIfAborted(signal);
@@ -881,7 +1025,18 @@ export function createOfficial({ register, deriveContentKey, devices, sdk } = {}
         if (code === "CURRENT_APP_TAB_RISK" || code === "CURRENT_APP_TAB_EMPTY") break;
       }
     }
-    throw lastError || new Error("video_tab(currentApp) 取址失败");
+    // V5 已无可用模型（空响应/业务拒绝/HTTP 失败）：换用 player 签名族单集 GET 兜底。
+    // 不覆盖 V5 主链，也不把失败扩大成全局冷却；仅这一次兜底失败才让 stage 失败。
+    try {
+      const model = await playerSingleFetch({ epId, identity, options });
+      stats.playerSingleOk += 1;
+      return model;
+    } catch (error) {
+      throwIfAborted(signal);
+      stats.playerSingleFailed += 1;
+      stats.lastPlayerSingleError = String((error && error.message) || error).slice(0, 300);
+      throw lastError || error;
+    }
   }
 
   async function signedFetch({ epId, legacy, options = {} }) {
