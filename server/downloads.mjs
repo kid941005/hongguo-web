@@ -5,6 +5,8 @@ import crypto from "node:crypto";
 import { spawn } from "node:child_process";
 import { withTimeout } from "./util.mjs";
 import { probeMp4Head } from "./mp4.mjs";
+import { stageVvcInput, h264Args, dropStage } from "./transcode.mjs";
+import { createEpisodeCache } from "./episode-cache.mjs";
 import { byteRange } from "./stream.mjs";
 import { fail } from "./errors.mjs";
 import { mediaLibraryRoot, libraryFolderBase, writeSeriesNfo, removeSeriesFiles, normalizeNfoText, normalizeNfoTags, isLibraryFolderName } from "./nfo.mjs";
@@ -177,6 +179,7 @@ function statusOfTask(task) {
 export function createDownloads({
   catalog,
   provider,
+  episodeCache = null,
   dataDir,
   ffmpeg = process.env.FFMPEG_PATH || "ffmpeg",
   selfBase = "http://127.0.0.1:" + (process.env.PORT || "8787"),
@@ -187,6 +190,7 @@ export function createDownloads({
   spawn: spawnProcess = spawn,
 }) {
   const dataRoot = path.resolve(dataDir);
+  episodeCache ||= createEpisodeCache({ provider, dir: path.join(dataRoot, "episode-cache") });
   // 任务状态固定放 DATA_DIR/downloads，避免改保存目录后历史任务丢失；实际文件放可配置子目录。
   const stateDir = path.join(dataRoot, "downloads");
   const stateFile = path.join(stateDir, "tasks.json");
@@ -1390,7 +1394,7 @@ export function createDownloads({
           finish(abortError);
           return;
         }
-        if (error && error.code === "ENOENT") finish(new Error("未找到 ffmpeg：第三方源下载与合并需要 ffmpeg（部署镜像已内置）"));
+        if (error && error.code === "ENOENT") finish(new Error("未找到 ffmpeg：第三方源下载、VVC 转码与合并需要 ffmpeg（部署镜像已内置）"));
         else finish(new Error("ffmpeg 启动失败：" + String((error && error.message) || error)));
       });
       child.on("close", (code, signal) => {
@@ -1510,7 +1514,7 @@ export function createDownloads({
     if (!file) throw new Error("分集文件名缺失");
     // 临时分片按 task id + 本次 runToken 隔离，旧进程/并发任务绝不共用同一个 .part。
     const tmp = file + "." + task.id + "." + runToken + ".part";
-    let stream = null;
+    let stream = episodeCache && await episodeCache.open(episode.epId, task.quality || "auto", { allowVvc: true }).catch(() => null);
     let wanted = task.quality || "auto";
     const open = (quality, fresh) =>
       withTimeout(
@@ -1519,7 +1523,7 @@ export function createDownloads({
         "取流超时"
       );
     try {
-      stream = await whileRunning(task, runToken, open(wanted, false));
+      if (!stream) stream = await whileRunning(task, runToken, open(wanted, false));
       guard.check();
     } catch (error) {
       if ((error && error.canceled) || task.canceled || guard.canceled) throw canceledError();
@@ -1536,13 +1540,6 @@ export function createDownloads({
         guard.check();
       }
     }
-    // H.266/VVC 直接换兼容档：VVC 下载下来几乎没播放器能放，也没法和 HEVC/H.264 合并。
-    if (String(stream.codec || "").toLowerCase() === "vvc" && wanted !== "compat") {
-      stream = await whileRunning(task, runToken, open("compat", false));
-      guard.check();
-      episode.fallback = "「" + wanted + "」档是 H.266/VVC 编码，已改下 360P 兼容版（H.264）";
-      wanted = "compat";
-    }
     guard.check();
     episode.quality = wanted;
     episode.codec = String(stream.codec || "").toLowerCase();
@@ -1550,6 +1547,42 @@ export function createDownloads({
     const total = Number(stream.total) || 0;
     if (!total) throw new Error("上游没有返回分集长度");
     episode.total = total;
+    if (episode.codec === "vvc") {
+      let staged = null;
+      const output = tmp + ".mp4";
+      try {
+        const free = await freeBytes(task.dir);
+        if (free !== null && free < minFreeBytes + total) throw new Error("数据卷剩余空间不足，无法转码该集");
+        const stageAbort = new AbortController();
+        guard.signal.catch(() => stageAbort.abort());
+        staged = await whileRunning(task, runToken, stageVvcInput(stream, stageAbort.signal));
+        guard.check();
+        await runFfmpeg(task, runToken, [
+          ...h264Args(staged), "-movflags", "+faststart", output,
+        ], (values) => {
+          const size = Number(values.total_size) || 0;
+          if (size > 0) episode.bytes = size;
+          task.updatedAt = Date.now();
+          scheduleSave();
+        }, { label: "VVC 分集转码", timeoutMs: ffmpegTimeoutMs, maxBytes: maxEpisodeBytes, watchFile: output });
+        guard.check();
+        const stat = await fsp.stat(output).catch(() => null);
+        if (!stat || !stat.size) throw new Error("VVC 分集转码结果为空");
+        if (stat.size > maxEpisodeBytes) throw new Error("VVC 分集转码结果超过单集大小上限");
+        await assertOwnedTaskDir(task.dir);
+        await fsp.rm(file, { force: true }).catch(() => {});
+        guard.check();
+        await fsp.rename(output, file);
+        episode.bytes = stat.size;
+        episode.total = stat.size;
+        episode.fallback = "已将 H.266/VVC 转码为 H.264 MP4";
+        await probeEpisode(task, episode, runToken);
+        return;
+      } finally {
+        await fsp.rm(output, { force: true }).catch(() => {});
+        if (staged) await dropStage(staged.dir);
+      }
+    }
     let handle = await fsp.open(tmp, "w");
     try {
       guard.check();
