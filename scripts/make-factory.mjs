@@ -1,6 +1,6 @@
 #!/usr/bin/env node
-// 构建镜像时生成「出厂基线」：把当前镜像里的 web/ 与 server/ 运行文件复制到 /app/.factory。
-// 之后在线补丁只覆盖可写层里的 /app/web、/app/server；执行「恢复为镜像出厂版本」时，
+// 构建镜像时生成「出厂基线」：把当前镜像里的 web/、server/ 与 sources/builtin/ 运行文件复制到 /app/.factory。
+// 之后在线补丁只覆盖运行层里的 web/、server/、sources/builtin/；执行「恢复为镜像出厂版本」时，
 // updater 从这里把原文件拷回去。因此这个目录必须随镜像一起构建，不能等首次启动再快照，
 // 否则用户升级镜像后仍会恢复到旧镜像的基线。
 //

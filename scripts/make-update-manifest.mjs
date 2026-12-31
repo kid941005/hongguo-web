@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// 生成轻量热更新补丁：把 web/ 与 server/ 的运行文件打成 tar.gz，并写出 update-manifest.json。
+// 生成轻量热更新补丁：把 web/、server/ 与 sources/builtin/ 的运行文件打成 tar.gz，并写出 update-manifest.json。
 // 发布流程（GitHub Actions 里自动执行）：
 //   node scripts/make-update-manifest.mjs --version 0.14.42 --out dist
 // 产物：
@@ -7,7 +7,7 @@
 //   dist/update-manifest.json   ← 作为 Release 资产上传，客户端据此校验与下载
 //
 // 只打包「允许热更」的文件（见 server/updater.mjs 的 isAllowedPath）：
-//   web/**（静态资源）、server/**/*.mjs|cjs（含 sources/sign/scripts/vendor 子目录）
+//   web/**（静态资源）、server/**（运行代码及 vendor/sign/sources/scripts）、sources/builtin/**/*.js
 // 永不打包 bootstrap 文件（server/updater.mjs、server/start.mjs），否则失败时无法回滚。
 import fs from "node:fs";
 import path from "node:path";
@@ -39,7 +39,7 @@ const notes = arg("notes", "");
 
 const files = listPayloadFiles(APP_ROOT);
 if (!files.length) {
-  console.error("没有找到可打包的运行文件（web/ 与 server/）");
+  console.error("没有找到可打包的运行文件（web/、server/ 与 sources/builtin/）");
   process.exit(1);
 }
 

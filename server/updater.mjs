@@ -9,14 +9,14 @@ import { MAX_MANIFEST_BYTES, MAX_ARCHIVE_BYTES, MAX_UNPACKED_BYTES, MAX_FILES } 
 export { MAX_MANIFEST_BYTES, MAX_ARCHIVE_BYTES, MAX_UNPACKED_BYTES, MAX_FILES } from "./update-limits.mjs";
 
 // 轻量 OTA（应用级热更新）：
-//   - 镜像里带一份只读出厂基线（/app/.factory），发布时把 web/ 与 server/ 打成 tar.gz 补丁；
+//   - 镜像里带一份只读出厂基线（/app/.factory），发布时把 web/、server/ 与内置源 sources/builtin/ 打成 tar.gz 补丁；
 //   - 客户端只下载补丁包，校验 SHA-256 后覆盖运行目录，重启进程生效；
 //   - 重启后先确认新进程能监听成功；观察窗口内再次重启不消耗回滚机会，只有监听前崩溃才回滚；
 //   - 出厂恢复 = 用 .factory 覆盖回来，不依赖网络。
 //
 // 设计约束：
 //   1) 默认不自动更新（mode=notify），只有显式选择 idle/realtime 才会自动应用；
-//   2) 补丁只能改 web/ 与 server/ 下的运行时代码，绝不碰 package.json / node_modules / data；
+//   2) 补丁只能改 web/、server/ 与 sources/builtin/ 下的运行文件，绝不碰 package.json / node_modules / data；
 //   3) updater.mjs 与 start.mjs 自身不参与热更新——它们负责回滚，坏了就没有恢复手段；
 //   4) 清单必须通过内置 Ed25519 公钥验签；公共加速镜像默认关闭，仅用于转发已签名的官方资产。
 //      哈希/路径/语法检查仍执行，但只有签名才是发布者信任根。
@@ -81,6 +81,10 @@ export function isAllowedPath(rel) {
   if (parts.some((x) => !x || x === "." || x === "..")) return false;
   if (BOOTSTRAP_FILES.has(p)) return false;
   if (parts[0] === "web") return p.length > 4 && UPDATABLE_EXT.test(p);
+  if (parts[0] === "sources") {
+    // 内置源只接受单文件 JS 源；不携带文档、配置或用户数据。
+    return parts.length === 3 && parts[1] === "builtin" && /\.js$/i.test(parts[2]);
+  }
   if (parts[0] !== "server") return false;
   const rest = parts.slice(1).join("/");
   if (!rest || rest === "package.json" || rest === "pnpm-lock.yaml") return false;
@@ -323,6 +327,20 @@ export function verifyManifestSignature(input, publicKeyPem = UPDATE_SIGNING_PUB
 
 // ---------------------------------------------------------------- helpers
 
+// 内置源也随运行层更新。未显式配置或仍沿用镜像默认 SOURCES_DIR 时，指向 appRoot/sources/builtin；
+// 显式自定义的其他目录原样保留（供用户自备外部源目录）。返回值供进程内使用，不改变 env。
+export function resolveBuiltinSourcesDir({ root, appRoot = root, configured = process.env.SOURCES_DIR } = {}) {
+  const imageRoot = path.resolve(root);
+  const runtimeRoot = path.resolve(appRoot || root);
+  const runtimeDefault = path.join(runtimeRoot, "sources", "builtin");
+  const raw = String(configured || "").trim();
+  if (!raw) return runtimeDefault;
+  if (runtimeRoot !== imageRoot && path.resolve(raw) === path.join(imageRoot, "sources", "builtin")) {
+    return runtimeDefault;
+  }
+  return raw;
+}
+
 export function listPayloadFiles(appRoot) {
   const out = [];
   function walk(rel) {
@@ -342,6 +360,7 @@ export function listPayloadFiles(appRoot) {
   }
   walk("web");
   walk("server");
+  walk("sources/builtin");
   return out.sort();
 }
 

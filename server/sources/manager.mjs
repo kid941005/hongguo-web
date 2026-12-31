@@ -119,7 +119,7 @@ function replaceFileWithFallback(tempFile, targetFile, targetExists) {
 }
 
 // 源管理：内置源 + data 目录中的用户源 + 更新状态。
-// 内置源随镜像发布、不可被用户源覆盖（install/checkUpdate 均拒绝），因此也不参与自动更新；
+// 内置源随镜像与 OTA 补丁发布、不可被用户源覆盖（install/checkUpdate 均拒绝），因此不参与源自身的自动更新；
 // 用户源才写 data/sources 并可自动更新。
 export class SourceManager {
   constructor({ builtinDir, dataDir }) {
@@ -677,7 +677,7 @@ export class SourceManager {
   async checkUpdate(id, { force = false } = {}) {
     const entry = this.get(id);
     if (!entry || entry.type !== "js") throw fail("NOT_JS", "不是 JS 源: " + id);
-    // 内置源随镜像发布，更新只会写进永不生效的 data/sources 副本；直接拒绝并指向「发版升级」。
+    // 内置源随镜像与 OTA 补丁发布，更新只会写进永不生效的 data/sources 副本；直接拒绝。
     if (entry.builtin) throw fail("PROTECTED", "内置源不能自动更新: " + id);
     const saved = this.stateFor(id) || {};
     const updateUrl = String(saved.url || entry.updateUrl || "").trim();

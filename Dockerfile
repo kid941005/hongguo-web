@@ -55,8 +55,8 @@ COPY server ./server
 COPY sources ./sources
 COPY web ./web
 
-# 出厂基线：把镜像内的 web/ 与 server/ 运行文件复制到只读的 /app/.factory。
-# 在线补丁只覆盖 /app/web、/app/server；「恢复为镜像出厂版本」时从这里还原。
+# 出厂基线：把镜像内的 web/、server/ 与 sources/builtin/ 运行文件复制到只读的 /app/.factory。
+# 在线补丁只覆盖运行层里的 web/、server/、sources/builtin/；「恢复为镜像出厂版本」时从这里还原。
 # 必须在 chown 之前生成，运行时镜像根文件系统是只读的。
 COPY scripts/make-factory.mjs /app/make-factory.mjs
 RUN node /app/make-factory.mjs /app /app/.factory \

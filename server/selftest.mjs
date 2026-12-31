@@ -58,6 +58,7 @@ import {
   listFactoryFiles,
   listPayloadFiles,
   normalizeSettings,
+  resolveBuiltinSourcesDir,
   validateManifest,
   signManifest,
   verifyManifestSignature,
@@ -1249,6 +1250,29 @@ ok(!isAllowedPath("server/sdk-playback/resolve_cli.py"), "#32 OTA 清单维持�
 ok(!isAllowedPath("server/sdk-playback/phone_account/vendor/XGorgon.py"), "#32 OTA 清单不携带 SDK 子目录 Python 模块");
 ok(!isAllowedPath("server/sdk-playback/phone_account/medusa_wire_tables.json"), "#32 OTA 清单不携带 SDK Python 线协议表");
 ok(!isAllowedPath("server/sdk-playback/NOTICE.md"), "#32 OTA 清单不携带 SDK Python 来源说明");
+ok(isAllowedPath("sources/builtin/niuniu.js"), "sources/builtin 的直接 JS 内置源允许热更");
+ok(isAllowedPath("sources/builtin/qimao.js"), "sources/builtin 的其他内置源允许热更");
+ok(!isAllowedPath("sources/builtin/README.md"), "内置源白名单不携带 Markdown 文档");
+ok(!isAllowedPath("sources/builtin/niuniu.json"), "内置源白名单不携带 JSON 配置");
+ok(!isAllowedPath("sources/builtin/nested/a.js"), "内置源白名单不递归子目录");
+ok(!isAllowedPath("sources/builtin/node_modules/a.js"), "内置源白名单不携带依赖目录");
+ok(!isAllowedPath("sources/builtin/../user.js"), "内置源白名单不允许目录穿越");
+ok(!isAllowedPath("sources/user.js"), "用户源目录不进入 OTA 补丁");
+ok(!isAllowedPath("sources/niuniu.js"), "sources 根下的脚本不进入 OTA 补丁");
+
+section("OTA 运行层内置源路径解析");
+
+{
+  const imageRoot = path.join(os.tmpdir(), "hg-ota-image", "app");
+  const runtimeRoot = path.join(os.tmpdir(), "hg-ota-data", "runtime");
+  const imageDefault = path.join(imageRoot, "sources", "builtin");
+  const runtimeDefault = path.join(runtimeRoot, "sources", "builtin");
+  const custom = path.resolve(os.tmpdir(), "hg-ota-custom-sources");
+  eq(resolveBuiltinSourcesDir({ root: imageRoot, appRoot: runtimeRoot, configured: "" }), runtimeDefault, "未配置 SOURCES_DIR 时读取运行层内置源");
+  eq(resolveBuiltinSourcesDir({ root: imageRoot, appRoot: runtimeRoot, configured: imageDefault }), runtimeDefault, "镜像默认 SOURCES_DIR 自动映射到运行层副本");
+  eq(resolveBuiltinSourcesDir({ root: imageRoot, appRoot: runtimeRoot, configured: custom }), custom, "显式自定义外部源目录原样保留");
+  eq(resolveBuiltinSourcesDir({ root: imageRoot, configured: undefined }), imageRoot + path.sep + path.join("sources", "builtin"), "未物化运行层时继续读取镜像内置源");
+}
 
 section("OTA 版本比较与设置归一化");
 
@@ -2644,12 +2668,19 @@ section("OTA 运行文件清单");
   ok(!payload.includes("server/start.mjs"), "清单不含 start.mjs");
   ok(payload.includes("web/app.js"), "清单包含 web/app.js");
   ok(payload.includes("server/index.mjs"), "清单包含 server/index.mjs");
+  for (const builtin of ["niuniu", "qimao", "xifan", "xingya"]) {
+    ok(payload.includes("sources/builtin/" + builtin + ".js"), "OTA 清单包含内置源 " + builtin + ".js");
+  }
+  eq(payload.filter((rel) => rel.startsWith("sources/")).length, 4, "OTA 清单的 sources 项恰好是四个内置源 JS");
   ok(!payload.some((rel) => rel.startsWith("server/node_modules/")), "清单不含依赖目录");
   const payloadSdk = payload.filter((rel) => rel.startsWith("server/sdk-playback/"));
   eq(payloadSdk.length, 0, "#32 OTA 清单不含 SDK Python 资源，旧更新器仍可校验");
   const factory = listFactoryFiles(HERE + "/..");
   ok(factory.length > payload.length, "出厂清单比 OTA 清单多出 SDK 资源（出厂 " + factory.length + " / OTA " + payload.length + "）");
   ok(payload.every((rel) => factory.includes(rel)), "出厂清单保留全部 OTA 运行文件");
+  for (const builtin of ["niuniu", "qimao", "xifan", "xingya"]) {
+    ok(factory.includes("sources/builtin/" + builtin + ".js"), "出厂清单包含内置源 " + builtin + ".js");
+  }
   const sdk = factory.filter((rel) => rel.startsWith("server/sdk-playback/"));
   ok(sdk.length >= 22, "#32 出厂清单包含完整 SDK 资源（" + sdk.length + " 个）");
   ok(sdk.includes("server/sdk-playback/resolve_cli.py"), "#32 出厂清单包含 SDK 解析器 resolve_cli.py");

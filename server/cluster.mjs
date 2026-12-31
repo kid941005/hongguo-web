@@ -16,6 +16,7 @@ import fs from "node:fs";
 import cluster from "node:cluster";
 import { randomBytes } from "node:crypto";
 import { pruneCatalogCachePartitions } from "./catalog-cache.mjs";
+import { resolveBuiltinSourcesDir } from "./updater.mjs";
 
 function log(event, extra) {
   try { console.log(JSON.stringify({ event, ...(extra || {}) })); } catch { /* 日志失败不影响服务 */ }
@@ -164,7 +165,9 @@ export async function runCluster({ root, dataDir, concurrency, workerExec = "" }
       HG_BACKEND_PORT: String(backendPort),
       ...cacheEnvFor("read-" + slot),
     };
-    if (appRoot !== root && !env.SOURCES_DIR) extra.SOURCES_DIR = path.join(root, "sources", "builtin");
+    if (appRoot !== root) {
+      extra.SOURCES_DIR = resolveBuiltinSourcesDir({ root, appRoot, configured: env.SOURCES_DIR });
+    }
     // PORT/HOST 是公共监听地址；多个 read worker 通过 Node cluster 共享该监听 handle。
     const worker = cluster.fork(workerEnv("read", publicPort, publicHost, extra));
     roles.set(worker.id, { role: "read", slot, gen });

@@ -28,7 +28,7 @@ services:
       PORT: "8787"                         # 宿主机（=容器）监听端口；换端口直接改这里
       HOST: "127.0.0.1"                    # 默认只监听本机回环；确认已改长随机 TOKEN 后才可改 "0.0.0.0" 对外
       DATA_DIR: "/app/data"                # 配置 + 导入的 JS 源 + 缓存（必须可写，已挂卷）
-      SOURCES_DIR: "/app/sources/builtin"  # 内置源目录（镜像自带，只读即可）
+      SOURCES_DIR: "/app/sources/builtin"  # 内置源目录；镜像默认值，启用运行层后自动改读运行层内的副本
       TZ: "Asia/Shanghai"                  # 时区，日志时间用
 
       # ---------- 访问控制 ----------
@@ -42,7 +42,7 @@ services:
       # ---------- 轻量热更新（OTA） ----------
       # 镜像已内置 APP_VERSION 与 UPDATE_REPO，一般无需配置。默认策略是「仅通知」：
       # 只在「系统设置 → 轻量热更新」检查/应用补丁，不自动更新，也不替换容器镜像。
-      # 补丁只覆盖 /app/web 与 /app/server 的运行文件；server/updater.mjs、server/start.mjs
+      # 补丁覆盖运行层里的 web/、server/ 与 sources/builtin/；server/updater.mjs、server/start.mjs
       # 是引导层，永不热更。首次监听成功后进入观察窗口，期间持续探测本机 /health（服务/存储/版本），
       # 探测失败立即还原上一版；窗口未完整通过前再次重启也会回滚，只有完整通过窗口才记为生效。
       # 自定义更新源（fork / 自建发布）：

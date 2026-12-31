@@ -298,7 +298,7 @@
         <div class="ota-card-head"><h2>安全与恢复</h2><span id="otaSafeBadge" class="ota-mini">—</span></div>
         <div class="ota-safety">
           <div><b>完整性</b><span>SHA-256 校验补丁包与每个文件</span></div>
-          <div><b>路径白名单</b><span>只允许 web/ 与 server/ 运行文件，拒绝目录穿越</span></div>
+          <div><b>路径白名单</b><span>只允许 web/、server/ 与 sources/builtin/ 运行文件，拒绝目录穿越</span></div>
           <div><b>失败回滚</b><span>启动失败才自动还原，生效前后再次重启都不丢补丁</span></div>
           <div><b>出厂基线</b><span id="otaFactoryState">—</span></div>
         </div>
@@ -475,7 +475,7 @@
 <div id="manageModal" class="modal hidden">
   <div class="modal-box wide">
     <h3>数据源管理</h3>
-    <p class="hint">内置源随镜像发布，不可删除；导入的 JS 源存放在数据卷 <code>/app/data/sources</code> 里，重建容器不丢。内置源和 URL 导入源会自动检查上游更新，更新失败会保留旧版本。</p>
+    <p class="hint">内置源随镜像与 OTA 补丁发布，不可删除；导入的 JS 源存放在数据卷 <code>/app/data/sources</code> 里，重建容器不丢。导入的 JS 源默认不自动更新，显式开启后才会检查上游；更新失败会保留旧版本。</p>
     <div id="srcList" class="srclist"></div>
     <div class="modal-actions">
       <button id="btnCheckUpdates" class="btn ghost">检查源更新</button>

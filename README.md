@@ -120,7 +120,7 @@ rm -rf ./hongguo-data                         # 彻底清空数据（账号/历�
 >
 > - `Dockerfile` 的 `FROM` 是官方 Node 构建基座，从不 `FROM` 某个红果短剧发布镜像；应用的 `APP_VERSION` 由 CI 每次按触发发布的 git tag 注入，出厂基线 `/app/.factory` 随该次构建一起生成。`scripts/make-factory.mjs`、`scripts/make-update-manifest.mjs` 也没有写死版本。
 > - 旧版 `compose.yaml` 没写 `pull_policy`，Compose 默认是 `missing`：本机一旦缓存过 `:latest`，后续 `docker compose up -d` 不会再访问镜像仓库，旧镜像层会一直被复用。
-> - OTA 只覆盖可写运行层里的 `web/server`，永远不改镜像、`/app/.factory` 和镜像元数据里的 `APP_VERSION`；所以只点“立即更新”或 `docker compose restart` 不会升级镜像出厂版本。
+> - OTA 只覆盖可写运行层里的 `web/`、`server/` 与 `sources/builtin/` 运行文件，永远不改镜像、`/app/.factory` 和镜像元数据里的 `APP_VERSION`；所以只点“立即更新”或 `docker compose restart` 不会升级镜像出厂版本。
 > - 修复方式：更新为带 `pull_policy: always` 的 compose 后执行 `docker compose up -d --force-recreate`，或显式执行 `docker compose pull && docker compose up -d --force-recreate`，再看 `/health` 的 `version` 和设置页的镜像出厂版本。拉取失败（网络/镜像源缓存）时不会假升级，页面仍显示旧版本是如实反映本地镜像。
 
 > 从旧版本升级（以前用命名卷 `hongguo-data`）时，数据不会自动搬过来，先迁移一次：
@@ -218,7 +218,7 @@ docker run -d --name hongguo-web -p 127.0.0.1:8787:8787 -e PORT=8787 -e HOST=0.0
 
 ## 轻量热更新（OTA）
 
-镜像发布之后，网页端和 server 端代码还能继续在线小版本更新，不用等新镜像：设置页检查 GitHub Releases 上的补丁包，校验后写入可写的运行层，重启进程生效。镜像层与出厂基线保持只读，失败自动回滚，也能一键恢复出厂。
+镜像发布之后，网页端、server 端代码和内置 JS 源（`sources/builtin/`）还能继续在线小版本更新，不用等新镜像：设置页检查 GitHub Releases 上的补丁包，校验后写入可写的运行层，重启进程生效。镜像层与出厂基线保持只读，失败自动回滚，也能一键恢复出厂。
 
 ### 怎么用
 
@@ -234,7 +234,7 @@ docker run -d --name hongguo-web -p 127.0.0.1:8787:8787 -e PORT=8787 -e HOST=0.0
 ### 工作方式
 
 - **运行层**：容器根文件系统是只读的。补丁不写 `/app`，而是写 `DATA_DIR/runtime`；启动时由 `server/start.mjs` 用镜像内 `/app/.factory` 的出厂基线物化运行层，再从运行层加载 `server/index.mjs`。
-- **补丁内容**：`web/` 与 `server/` 下的运行文件（`server/updater.mjs`、`server/start.mjs` 属引导层，永不参与热更）。补丁是全量文件包而非 diff，几十万字节，天然可重复应用。
+- **补丁内容**：`web/`、`server/` 下的运行文件，以及 `sources/builtin/` 下直接存放的 `*.js` 内置源（不递归、不带 Markdown/JSON/用户源；`server/updater.mjs`、`server/start.mjs` 属引导层，永不参与热更）。补丁是全量文件包而非 diff，天然可重复应用。补丁里的内置源会备份、可回滚，并随出厂基线一起恢复。
 - **校验**：manifest 限定 schema / app / 版本格式 / 文件白名单 / 路径穿越；默认要求 manifest 带内置公钥验证通过的 Ed25519 发布者签名（签名覆盖除 `signature` 外的全部字段），然后才信任清单里的摘要；下载包与每个文件都核对 SHA-256 和大小；`.js/.mjs/.cjs` 先 `node --check`，`.json` 先 `JSON.parse`，通过后才原子写入。仅自建源可显式设 `UPDATE_ALLOW_UNSIGNED=1` 关闭验签，不应在公网部署使用。
 - **回滚**：应用前备份被覆盖文件并写 `pending`；补丁进程监听成功后立即在 `pending.json` 记下 `readyAt`，观察窗口（默认 20 秒）到期记为生效。观察窗口内被看门狗、编排器或手动再次重启只确认生效、不回滚；只有补丁进程在监听成功前就崩溃退出，下次启动才自动恢复备份。也可在设置页手动「回滚到上一版本」。
 - **镜像升级**：默认 `pull_policy: always` 下执行 `docker compose up -d`（或显式 `docker compose pull && docker compose up -d`）后，新的出厂指纹使运行层自动重建，旧补丁丢弃，不会盖住新镜像。**OTA 永远不会升级镜像本身**：镜像出厂版本只有拉取并运行新镜像才会变；若设置页当前版本与镜像出厂版本都停在旧版，请按上文「升级」检查拉取是否成功。
@@ -364,7 +364,7 @@ GitHub 未认证 API 按出口 IP 限 60 次/小时；即使走不消耗 API 配
 | PORT | 8787 | 容器内监听端口 |
 | HOST | 0.0.0.0 | 监听地址 |
 | DATA_DIR | /app/data | 配置、用户源、缓存、账号库目录；必须可写并挂到宿主机 |
-| SOURCES_DIR | /app/sources/builtin | 内置源目录，镜像自带 |
+| SOURCES_DIR | /app/sources/builtin | 内置源目录，镜像自带。启用 OTA 运行层后，未设置或仍为镜像默认值时自动改读运行层内的 `sources/builtin/`（可被补丁更新）；显式配置为其他路径时保留该自定义目录 |
 | TOKEN | 空（compose 为占位符 `CHANGE_ME_ACCESS_TOKEN`） | 访问口令。设置后整站（页面与所有 /api/*）都需 `Authorization: Bearer <TOKEN>` 或 `?at=<TOKEN>`，未带口令的页面请求只返回一张登录页；浏览器输入口令后会同步 `hg_access` Cookie 记住页面访问（仅整页 GET/HEAD 文档，刷新/新标签页不用重输；`/api/*` 仍只认 Authorization 头或 `?at=`，不认 Cookie）。**占位符拒绝启动**：`start.mjs` 在启动任何角色前校验 `TOKEN`（去除首尾空白后匹配），若仍是 `CHANGE_ME_ACCESS_TOKEN`（或 `CHANGE_ME` / `REPLACE_ME` 及其下划线后缀的占位形式，大小写不敏感）会向 stderr 输出 JSON（`event: token_placeholder_rejected`）并以退出码 1 退出，不监听端口、不写数据。显式留空/未设置时进程可启动，但进入受限只读白名单模式（默认拒绝）：只放行无状态公开浏览/播放（`/api/home`、`/api/category`、`/api/recommend`、`/api/detail`、`/api/search`、`/api/play`、`/api/play/fallback`、`/api/stream/*`、`/api/tc/*`、`/api/media`、`/api/hls`、`GET /api/sources` 列表）、`/health` 与静态/PWA 资产；所有非 GET/HEAD 的 `/api` 写（含 for-you、auth、me、sources/active）以及账号/我的数据、源日志与健康检查、update、downloads、alerts、prewarm、cache 等敏感管理读一律 403 PROTECTED（不因来源是回环/私网而放行）。需要使用账号、源管理、缓存、更新等任何写/管理功能或对外暴露必须设置长随机口令；compose 默认只绑定宿主机回环 `127.0.0.1` |
 | TRUST_PROXY | 空 | 仅设为 1/true/yes 时，且 TCP 对端命中显式 `TRUSTED_PROXIES`，才从 `X-Forwarded-For` 从右往左解析真实客户端。未配置受信代理时始终使用 TCP 对端地址，不默认信任私网，也不取 XFF 最左项 |
 | TRUSTED_PROXIES | 空 | 逗号分隔的可信反向代理 IP 或 CIDR（如 `172.18.0.0/16,127.0.0.1`）；仅在 `TRUST_PROXY=1` 时生效。应只列出你的实际代理地址，并让代理覆盖而非追加不可信的 XFF |
@@ -496,7 +496,7 @@ ffmpeg 可用性、硬编码器（QSV/VAAPI/NVENC）探测均为异步单飞（�
 | SOURCE_WORKER_HEARTBEAT_MS | 1000 | 源子进程心跳上报间隔（毫秒，worker 内钳制在 20–600000）；用于检测源脚本是否卡死事件循环 |
 | SOURCE_WORKER_STALL_TIMEOUT_MS | 10000 | 超过该毫秒数未收到心跳判定源进程无响应并强制回收（实际阈值不低于心跳间隔的 3 倍）；下次调用自动重启 worker |
 | SOURCE_TIMER_CALLBACK_TIMEOUT_MS | 5000 | 定时器回调（setTimeout / setInterval 回调）执行超时（毫秒，钳制在 50–60000）；回调内死循环或长时间阻塞会被终止回收 |
-| SOURCE_AUTO_UPDATE | 1 | 是否启动后台源更新调度器；0 完全关闭。注意：第三方 JS 源默认不自动更新，只有显式开启自动更新的源（且配置 HTTPS 上游地址）才会被检查/更新；内置源随镜像升级，不参与自动更新 |
+| SOURCE_AUTO_UPDATE | 1 | 是否启动后台源更新调度器；0 完全关闭。注意：第三方 JS 源默认不自动更新，只有显式开启自动更新的源（且配置 HTTPS 上游地址）才会被检查/更新；内置源随镜像与 OTA 补丁发布，不参与源自身的自动更新调度 |
 | SOURCE_UPDATE_INTERVAL_HOURS | 6 | 自动检查间隔（小时，最小 1） |
 | SOURCE_UPDATE_START_DELAY_SECONDS | 15 | 启动后首次检查延迟（秒）；到点后仅检查已显式开启自动更新的第三方 HTTPS 源 |
 | PLAYBACK_MONITOR | 1 | 定时探针检测内置红果通道；0 关闭 |
@@ -817,8 +817,8 @@ hongguo-web/
 - **受众偏好是本地估算**：`audience=all|male|female` 只影响推荐与猜你喜欢的重排；优先展示关键词判断为所选受众的剧，其余保留在后，不改变首页、分类、搜索。切换偏好在全部、男频、女频各自缓存。
 - **聚合搜索耗时**：各源并发、先回先展示；单源上限 12 秒（内置红果 30 秒），超时只丢该源并注明。
 - **JS 源沙箱**：默认 64MB 内存上限；死循环 / 超时 / 内存超限自动终止该源子进程，下次调用自动重启。源子进程按 `SOURCE_WORKER_HEARTBEAT_MS`（默认 1 秒）上报心跳，超过 `SOURCE_WORKER_STALL_TIMEOUT_MS`（默认 10 秒，且不低于心跳间隔 3 倍）未收到心跳即判定卡死并回收；定时器回调另有 `SOURCE_TIMER_CALLBACK_TIMEOUT_MS`（默认 5 秒）执行超时。
-- **源自动更新**：第三方 JS 源**默认不自动更新**，需要在源管理里显式开启（且上游地址为 HTTPS）才会参与后台检查与更新；旧版本状态里残留的 `autoUpdate:true` 但无显式开启标记的源也按关闭处理。内置源随镜像升级，不参与自动更新。`SOURCE_AUTO_UPDATE=0` 关闭整个后台更新调度器（手动检查/更新仍可用）。
-- **OTA 不覆盖镜像**：只更新 web/server 运行代码；Node、ffmpeg、Node 原生模块、Dockerfile 变更必须发新镜像。补丁需写入 `DATA_DIR`，数据目录不可写时热更新不可用（设置页会提示）。
+- **源自动更新**：第三方 JS 源**默认不自动更新**，需要在源管理里显式开启（且上游地址为 HTTPS）才会参与后台检查与更新；旧版本状态里残留的 `autoUpdate:true` 但无显式开启标记的源也按关闭处理。内置源随镜像与 OTA 补丁发布，不参与源自身的自动更新。`SOURCE_AUTO_UPDATE=0` 关闭整个后台更新调度器（手动检查/更新仍可用）。
+- **OTA 不覆盖镜像**：只更新运行层里的 `web/`、`server/` 代码与 `sources/builtin/*.js` 内置源；Node、ffmpeg、Node 原生模块、Dockerfile 变更必须发新镜像。已经在运行的旧更新器不会自动获得新的白名单，首次需要先升级到带内置源白名单的镜像；之后的内置源修复才可随 OTA 补丁下发。补丁需写入 `DATA_DIR`，数据目录不可写时热更新不可用（设置页会提示）。
 - **OTA 需要重启**：应用补丁后进程必须重启才生效；默认 20 秒确认窗口内再次重启不会丢补丁，只有新版本进程在监听成功前就启动失败，才会在下次启动自动回滚。
 - **OTA 下载线路**：官方网页与 API 都可能被出口 IP 限制；公共镜像依赖第三方服务可用性，可能临时超时或限流。内置兜底只存在于 v0.17.4 及之后的更新器代码，旧版本首次升级需先拉新镜像或配置可用线路。
 

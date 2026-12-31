@@ -14,7 +14,7 @@ import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { initUpdater } from "./updater.mjs";
+import { initUpdater, resolveBuiltinSourcesDir } from "./updater.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const DATA_DIR = path.resolve(process.env.DATA_DIR || path.join(ROOT, "data"));
@@ -166,10 +166,10 @@ try {
   process.exit(1);
 }
 
-// 运行层只有 web/ 与 server/，内置源仍在镜像的 /app/sources；显式指回去，
-// 否则 index 会按运行层根目录找 sources/builtin 而得到空源列表。
-if (appRoot !== ROOT && !process.env.SOURCES_DIR) {
-  process.env.SOURCES_DIR = path.join(ROOT, "sources", "builtin");
+// 内置源与运行层一起热更新；镜像默认 SOURCES_DIR 在物化后的运行层里自动改指向 appRoot。
+// 仅显式覆盖为其他自定义目录时才继续读取外部路径。
+if (appRoot !== ROOT) {
+  process.env.SOURCES_DIR = resolveBuiltinSourcesDir({ root: ROOT, appRoot, configured: process.env.SOURCES_DIR });
 }
 
 const updater = initUpdater({ appRoot, dataDir: DATA_DIR, baseVersion });

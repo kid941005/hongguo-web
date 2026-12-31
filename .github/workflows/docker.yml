@@ -205,7 +205,7 @@ jobs:
             echo "生产部署请用上面的 @sha256 digest 固定镜像；:latest / :edge 只是可变别名。"
           } >> "$GITHUB_STEP_SUMMARY"
 
-  # tag 构建额外产出「轻量热更新补丁」：web/ 与 server/ 运行文件的 tar.gz + 清单，
+  # tag 构建额外产出「轻量热更新补丁」：web/、server/ 与 sources/builtin/*.js 运行文件的 tar.gz + 清单，
   # 客户端在「系统设置 → 轻量热更新」里检查、下载、校验并应用。edge 构建不发补丁。
   # 只有本 job 持有 contents: write（创建 GitHub Release 并上传 OTA 资产）与 OTA 签名密钥。
   # environment: ota-release 让管理员在仓库 Settings → Environments 配置 required reviewers / 部署限制；
