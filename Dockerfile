@@ -3,9 +3,11 @@
 # bookworm 的 ffmpeg 5.1 没有 VVC 解码，转码那几档会直接失败。
 # 供应链：基础镜像固定到具体 Node 版本与多架构 index 摘要（2026-12-18 从官方镜像核对），
 # 不再随 `22-trixie-slim` 标签漂移；升级 Node 时同步更新版本、摘要并跑容器烟测。
+# 注意：FROM 只选官方 Node 构建基座，绝不 FROM 某个 hongguo-web 发布版本。应用镜像的版本由发布
+# workflow 每次从 git tag 注入 APP_VERSION，不能在这里写死应用版本，否则后续发布只会叠 OTA 补丁。
 FROM node:22.22.2-trixie-slim@sha256:55931e785da6feb47a9ed9ee54093b7710f3cbab9962708e5c4c9b5318c66451
 
-# 镜像版本（CI 用 tag 传入；源码构建保持 dev）与默认更新源（GitHub Releases 的 owner/repo）。
+# 镜像版本（CI 每次从 tag 传入；源码构建保持 dev）与默认更新源（GitHub Releases 的 owner/repo）。
 # 这两项打进镜像，运行时无需再配置就能在「系统设置 → 轻量热更新」检查更新。
 ARG APP_VERSION=dev
 ARG UPDATE_REPO=""

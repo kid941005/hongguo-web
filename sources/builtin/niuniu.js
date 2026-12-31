@@ -1,13 +1,13 @@
 /**
  * 牛牛短剧 CatPawOpen Spider (niuniu.js)
- * 首页/分类/搜索/详情走 new.tianjinzhitongdaohe.com 的公开接口；
- * 播放走穿山甲(CSJ)签名接口，需要 AES-128-ECB + HMAC-SHA256。
+ * 旧公开接口 new.tianjinzhitongdaohe.com 已不可达；分类、搜索、详情、播放统一改走
+ * 官方 App 内置的穿山甲(CSJ)签名接口，需要 AES-128-ECB + HMAC-SHA256。
  * 本文件内置纯 JS 实现，不依赖 Node crypto / Buffer。
  */
 const meta = {
   id: "niuniu",
   name: "牛牛短剧",
-  version: "1.0.0",
+  version: "1.1.0",
   description: "牛牛短剧官方接口，支持分类、搜索、详情与直链播放",
   author: "THL adapter",
   type: "video",
@@ -16,7 +16,6 @@ const meta = {
   updateUrl: "https://raw.githubusercontent.com/kid941005/hongguo-web/main/sources/builtin/niuniu.js"
 };
 
-const HOST = "https://new.tianjinzhitongdaohe.com";
 const CSJ_HOST = "https://csj-sp.csjdeveloper.com";
 const UA = "okhttp/4.12.0";
 const PAGE_SIZE = 24;
@@ -25,19 +24,21 @@ const MAX_PAGE = 50;
 const TTL = 30 * 60 * 1000;
 const SESSION_TTL = 55 * 60 * 1000;
 const states = new Map();
-const coverCache = new Map();
-const COVER_TTL = 6 * 60 * 60 * 1000;
-const COVER_BAD_HOST = /cattleduanju\.oss-cn-beijing\.aliyuncs\.com/i;
 
-const CATE_FALLBACK = ["现言", "古言", "历史", "都市", "亲情", "玄幻", "热血", "喜剧", "悬疑", "其他剧情"];
+// 旧 screenType 已不可达；以下 10 个分类经 CSJ shortplay/list 实测均有内容。
+const CSJ_CATEGORIES = ["现言", "古言", "历史", "都市", "亲情", "玄幻", "热血", "喜剧", "悬疑", "其他剧情"];
+// CSJ 业务接口的公共设备参数（与官方 App 实测请求一致）；业务参数与 timestamp 由 csjDetail / csjQuery 追加。
+const CSJ_QUERY_BASE = "ac=mobile&os=Android&vod_version=1.10.21.6-tob&os_version=12&clientVersion=v5.2.5" +
+  "&uuid=6IDYUSASPQY5BBVACWQW3LLTPV4V7DE26UOCX5TZTVUGX4VUJNXQ01&resolution=1080*2320" +
+  "&openudid=82f4175d577a2939&dt=22021211RC&sha1=46121F77CE2FCAD3DBC3B9EC8A24908C1A8AD6D9" +
+  "&os_api=31&install_id=1496879012031075&device_brand=Redmi&sdk_version=1.1.3.0" +
+  "&package_name=com.niuniu.ztdh.app&siteid=5627189&dev_log_aid=667431&oaid=abec0dfff623201b";
 const CSJ_KEYS = {
   login: "dafdb3d2a5c343d6",
   detail: "ce49b18dd4e0a4d8",
   sign: "aceaa47f96b4875d446b2e1d97e03bbb"
 };
 
-let visitorToken = "";
-let visitorAt = 0;
 let accessToken = "";
 let accessAt = 0;
 
@@ -366,59 +367,10 @@ function packPage(state, page, list, hasMore, pageCount) {
   return result;
 }
 
-/* ---------------- 牛牛公开接口 ---------------- */
-const BASE_HEADERS = {
-  "Cache-Control": "no-cache",
-  "Content-Type": "application/json;charset=UTF-8",
-  "User-Agent": UA
-};
-async function requestJson(url, options) {
-  const opts = Object.assign({}, options || {});
-  opts.headers = Object.assign({}, BASE_HEADERS, opts.headers || {});
-  opts.timeoutMs = opts.timeoutMs || 15000;
-  let res;
-  try {
-    res = await fetch(url, opts);
-  } catch (err) {
-    throw failure("牛牛请求失败", "REQUEST_FAILED");
-  }
-  const raw = await res.text();
-  if (!res.ok) throw failure("牛牛接口返回 HTTP " + res.status, "HTTP_" + res.status);
-  let data = null;
-  try { data = JSON.parse(raw); } catch (e) { throw failure("牛牛接口返回非 JSON", "INVALID_RESPONSE"); }
-  if (data && data.code !== undefined && number(data.code) !== 200) {
-    throw failure(text(data.msg) || "牛牛接口拒绝请求", "REJECTED");
-  }
-  return data || {};
-}
-
 /* ---------------- CSJ 登录 / 加密请求 ---------------- */
-async function ensureVisitorToken(force) {
-  if (!force && visitorToken && Date.now() - visitorAt < SESSION_TTL) return visitorToken;
-  const res = await fetch(HOST + "/api/v1/app/user/visitorInfo", {
-    headers: {
-      "deviceid": "aa11fc54-ba9c-3980-add5-447d3fa5b939",
-      "token": "",
-      "User-Agent": UA,
-      "client": "app",
-      "devicetype": "Android"
-    },
-    timeoutMs: 15000
-  });
-  const raw = await res.text();
-  if (!res.ok) throw failure("牛牛访客登录返回 HTTP " + res.status, "HTTP_" + res.status);
-  let data = null;
-  try { data = JSON.parse(raw); } catch (e) { throw failure("牛牛访客登录返回非 JSON", "INVALID_RESPONSE"); }
-  const value = data && data.data && data.data.token;
-  if (!value) throw failure("牛牛访客登录失败", "LOGIN_FAILED");
-  visitorToken = text(value);
-  visitorAt = Date.now();
-  return visitorToken;
-}
-
 async function ensureAccessToken(force) {
   if (!force && accessToken && Date.now() - accessAt < SESSION_TTL) return accessToken;
-  await ensureVisitorToken(false);
+  // CSJ 登录只依赖内置设备参数；旧的牛牛 visitorInfo 接口已停服，不能放在登录链路前面。
   const t = String(Math.floor(Date.now() / 1000));
   const nonce = "VX1KKGtoBDCi1fB1";
   const body = "ac=wifi&os=Android&vod_version=1.10.21.6-tob&os_version=9&type=1&clientVersion=v5.2.5" +
@@ -426,18 +378,21 @@ async function ensureAccessToken(force) {
     "&openudid=889edced38f1069b&dt=Pixel%204&sha1=46121F77CE2FCAD3DBC3B9EC8A24908C1A8AD6D9" +
     "&os_api=28&install_id=1549688030634536&device_brand=google&sdk_version=1.1.3.0" +
     "&package_name=com.niuniu.ztdh.app&siteid=5627189&dev_log_aid=667431&oaid=&timestamp=" + t;
-  const res = await fetch(CSJ_HOST + "/csj_sp/api/v1/user/login?siteid=5627189", {
-    method: "POST",
-    headers: {
-      "X-Salt": "786774955F",
-      "X-Nonce": nonce,
-      "X-Timestamp": t,
-      "X-Signature": hmacSha256Hex(t + nonce + body, CSJ_KEYS.sign),
-      "Content-Type": "application/x-www-form-urlencoded"
-    },
-    body: aesEncryptBase64(body, CSJ_KEYS.login),
-    timeoutMs: 15000
-  });
+  let res;
+  try {
+    res = await fetch(CSJ_HOST + "/csj_sp/api/v1/user/login?siteid=5627189", {
+      method: "POST",
+      headers: {
+        "X-Salt": "786774955F",
+        "X-Nonce": nonce,
+        "X-Timestamp": t,
+        "X-Signature": hmacSha256Hex(t + nonce + body, CSJ_KEYS.sign),
+        "Content-Type": "application/x-www-form-urlencoded"
+      },
+      body: aesEncryptBase64(body, CSJ_KEYS.login),
+      timeoutMs: 15000
+    });
+  } catch (err) { throw failure("牛牛 CSJ 登录请求失败", "REQUEST_FAILED"); }
   const raw = await res.text();
   if (!res.ok) throw failure("牛牛 CSJ 登录返回 HTTP " + res.status, "HTTP_" + res.status);
   let data = null;
@@ -455,26 +410,23 @@ async function csjDetail(thirdPlayId, index, retried) {
   const access = await ensureAccessToken(false);
   const t = String(Math.floor(Date.now() / 1000));
   const nonce = "X9UknYKtLa3DmtjC";
-  const body = "not_include=0&lock_free=1&type=1&clientVersion=v5.2.5" +
-    "&uuid=6IDYUSASPQY5BBVACWQW3LLTPV4V7DE26UOCX5TZTVUGX4VUJNXQ01&resolution=1080*2320" +
-    "&openudid=82f4175d577a2939&dt=22021211RC&os_api=31&install_id=1496879012031075" +
-    "&sdk_version=1.1.3.0&siteid=5627189&dev_log_aid=667431&oaid=abec0dfff623201b" +
-    "&timestamp=" + t + "&direction=0&ac=mobile&os=Android&vod_version=1.10.21.6-tob" +
-    "&os_version=12&count=1&index=" + index + "&shortplay_id=" + thirdPlayId +
-    "&sha1=46121F77CE2FCAD3DBC3B9EC8A24908C1A8AD6D9&device_brand=Redmi&package_name=com.niuniu.ztdh.app";
-  const res = await fetch(CSJ_HOST + "/csj_sp/api/v1/shortplay/detail?siteid=5627189", {
-    method: "POST",
-    headers: {
-      "X-Salt": "FD8188A8D5",
-      "X-Nonce": nonce,
-      "X-Timestamp": t,
-      "X-Access-Token": access,
-      "X-Signature": hmacSha256Hex(t + nonce + body, CSJ_KEYS.sign),
-      "Content-Type": "application/x-www-form-urlencoded"
-    },
-    body: aesEncryptBase64(body, CSJ_KEYS.detail),
-    timeoutMs: 15000
-  });
+  const body = CSJ_QUERY_BASE + "&not_include=0&lock_free=1&type=1&direction=0&count=1&index=" + index + "&shortplay_id=" + thirdPlayId + "&timestamp=" + t;
+  let res;
+  try {
+    res = await fetch(CSJ_HOST + "/csj_sp/api/v1/shortplay/detail?siteid=5627189", {
+      method: "POST",
+      headers: {
+        "X-Salt": "FD8188A8D5",
+        "X-Nonce": nonce,
+        "X-Timestamp": t,
+        "X-Access-Token": access,
+        "X-Signature": hmacSha256Hex(t + nonce + body, CSJ_KEYS.sign),
+        "Content-Type": "application/x-www-form-urlencoded"
+      },
+      body: aesEncryptBase64(body, CSJ_KEYS.detail),
+      timeoutMs: 15000
+    });
+  } catch (err) { throw failure("牛牛 CSJ 请求失败", "REQUEST_FAILED"); }
   const raw = await res.text();
   if (!res.ok) throw failure("牛牛 CSJ 接口返回 HTTP " + res.status, "HTTP_" + res.status);
   let data = null;
@@ -489,77 +441,44 @@ async function csjDetail(thirdPlayId, index, retried) {
   return data || {};
 }
 
-/* ---------------- 封面修复（上游图床已停用，改从 CSJ 取封面） ---------------- */
-function cachedCover(id) {
-  const entry = coverCache.get(id);
-  if (entry && Date.now() - entry.at < COVER_TTL) return entry.url;
-  if (entry) coverCache.delete(id);
-  return "";
-}
-function cacheCover(id, url) {
-  if (!url) return;
-  coverCache.set(id, { url: url, at: Date.now() });
-  while (coverCache.size > 600) coverCache.delete(coverCache.keys().next().value);
-}
-async function fetchCsjCover(thirdPlayId) {
-  const data = await csjDetail(thirdPlayId, 1, false);
-  const item = data && data.data && data.data.list && data.data.list[0];
-  if (!item) return "";
-  const v2 = item.cover_image_v2s;
-  if (Array.isArray(v2) && v2.length) {
-    for (let i = v2.length - 1; i >= 0; i--) {
-      const node = v2[i] || {};
-      const url = text(node.main_url) || text(node.backup_url);
-      if (/^https?:\/\//i.test(url)) return url;
-    }
-  }
-  return text(item.cover_image);
-}
-async function resolveCover(id) {
-  const did = text(id).trim();
-  if (!did) return "";
-  const hit = cachedCover(did);
-  if (hit) return hit;
-  let thirdPlayId = "";
+// CSJ 列表/搜索：与详情共用登录态与 detail 密钥。body 顺序与客户端实测请求一致，
+// 时间戳紧跟公共设备参数；签名按完整明文 body 计算。
+async function csjQuery(path, params, retried) {
+  const access = await ensureAccessToken(false);
+  const t = String(Math.floor(Date.now() / 1000));
+  const nonce = "X9UknYKtLa3DmtjC";
+  const body = CSJ_QUERY_BASE + "&" + params + "&timestamp=" + t;
+  let res;
   try {
-    const r = await requestJson(HOST + "/api/v1/app/play/movieDetails", {
+    res = await fetch(CSJ_HOST + path + "?siteid=5627189", {
       method: "POST",
-      timeoutMs: 8000,
-      body: JSON.stringify({ id: did, source: 0, typeId: "S1", userId: "223664" })
+      headers: {
+        "X-Salt": "FD8188A8D5",
+        "X-Nonce": nonce,
+        "X-Timestamp": t,
+        "X-Access-Token": access,
+        "X-Signature": hmacSha256Hex(t + nonce + body, CSJ_KEYS.sign),
+        "Content-Type": "application/x-www-form-urlencoded"
+      },
+      body: aesEncryptBase64(body, CSJ_KEYS.detail),
+      timeoutMs: 15000
     });
-    thirdPlayId = text(r && r.data && r.data.thirdPlayId);
-  } catch (e) {}
-  if (!thirdPlayId) return "";
-  try {
-    const url = await fetchCsjCover(thirdPlayId);
-    if (url) { cacheCover(did, url); return url; }
-  } catch (e) {}
-  return "";
+  } catch (err) { throw failure("牛牛 CSJ 请求失败", "REQUEST_FAILED"); }
+  const raw = await res.text();
+  if (!res.ok) throw failure("牛牛 CSJ 接口返回 HTTP " + res.status, "HTTP_" + res.status);
+  let data = null;
+  try { data = JSON.parse(aesDecryptBase64(raw, CSJ_KEYS.detail)); } catch (e) {
+    // 登录态失效时上游返回非密文错误页；强制换新 token 重试一次，仍失败则明确上报。
+    if (!retried) { await ensureAccessToken(true); return await csjQuery(path, params, true); }
+    throw failure("牛牛 CSJ 响应解密失败", "INVALID_RESPONSE");
+  }
+  if (data && data.ret !== undefined && number(data.ret) !== 0) {
+    if (!retried) { await ensureAccessToken(true); return await csjQuery(path, params, true); }
+    throw failure(text(data.msg) || "牛牛 CSJ 接口拒绝请求", "REJECTED");
+  }
+  return data || {};
 }
-function needsCover(item) {
-  const cover = text(item && item.vod_pic);
-  return !cover || COVER_BAD_HOST.test(cover);
-}
-async function enrichCovers(list) {
-  // 整页补封面会按「每项 2 个请求」放大上游压力并逼近首页超时；单页只补前 6 个缺图项，其余保留下游兜底图。
-  const targets = list.filter(needsCover).slice(0, 6);
-  if (!targets.length) return list;
-  let cursor = 0;
-  const limit = Math.min(4, targets.length);
-  const worker = async function () {
-    while (cursor < targets.length) {
-      const item = targets[cursor++];
-      try {
-        const url = await resolveCover(item.vod_id);
-        if (url) item.vod_pic = url;
-      } catch (e) {}
-    }
-  };
-  const jobs = [];
-  for (let i = 0; i < limit; i++) jobs.push(worker());
-  await Promise.all(jobs);
-  return list;
-}
+
 function extractVideoUrl(videoModel) {
   try {
     const list = videoModel && videoModel.video_list;
@@ -578,16 +497,17 @@ function extractVideoUrl(videoModel) {
 
 /* ---------------- 列表映射 ---------------- */
 function toItem(item) {
-  const id = text(item.id).trim();
+  const id = text(item.shortplay_id || item.id).trim();
   const remarks = [];
-  const total = number(item.totalEpisode);
+  const total = number(item.total || item.totalEpisode);
   if (total > 0) remarks.push(total + "集");
-  if (item.type) remarks.push(text(item.type));
+  if (item.category_name) remarks.push(cleanText(item.category_name));
+  else if (item.type) remarks.push(text(item.type));
   else if (item.year) remarks.push(text(item.year));
   return {
     vod_id: id,
-    vod_name: cleanText(item.name) || ("短剧 " + id),
-    vod_pic: text(item.cover),
+    vod_name: cleanText(item.title || item.name) || ("短剧 " + id),
+    vod_pic: text(item.cover_image || item.cover),
     vod_remarks: remarks.join(" · ")
   };
 }
@@ -597,39 +517,32 @@ async function mapRecords(rows) {
     const item = toItem(rows[i]);
     if (item.vod_id) list.push(item);
   }
-  return await enrichCovers(list);
+  return list;
 }
 
 function init(extend) {
   states.clear();
-  visitorToken = "";
-  visitorAt = 0;
   accessToken = "";
   accessAt = 0;
 }
 
 async function home(filter) {
-  let classes = [];
-  try {
-    const data = await requestJson(HOST + "/api/v1/app/screen/screenType", { method: "POST", body: "{}" });
-    const groups = data.data || [];
-    for (let i = 0; i < groups.length; i++) {
-      const children = (groups[i] && groups[i].children) || [];
-      for (let j = 0; j < children.length; j++) {
-        const items = (children[j] && children[j].children) || [];
-        for (let k = 0; k < items.length; k++) {
-          const name = cleanText(items[k].name);
-          if (name && !classes.some(function (c) { return c.type_id === name; })) {
-            classes.push({ type_id: name, type_name: name });
-          }
-        }
-      }
-    }
-  } catch (e) {}
-  if (classes.length === 0) {
-    classes = CATE_FALLBACK.map(function (name) { return { type_id: name, type_name: name }; });
-  }
-  return { class: classes, filters: {} };
+  // 分类用实测有效的固定清单；同时强制取一次真实的 CSJ 列表作为首页内容。
+  // 不缓存也不吞错：CSJ 故障时首页/健康检查必须直接失败，而不是返回空首页伪装正常。
+  const first = await fetchCategoryPage("现言", 1);
+  const classes = CSJ_CATEGORIES.map(function (name) { return { type_id: name, type_name: name }; });
+  return { class: classes, filters: {}, list: first.list };
+}
+
+async function fetchCategoryPage(area, current) {
+  const data = await csjQuery("/csj_sp/api/v1/shortplay/list",
+    "num=" + PAGE_SIZE + "&type=2&page=" + current + "&category=" + encodeURIComponent(area));
+  const payload = data.data || {};
+  const rows = Array.isArray(payload.list) ? payload.list : [];
+  const list = await mapRecords(rows);
+  const total = number(payload.total);
+  const hasMore = payload.has_more !== undefined ? Boolean(payload.has_more) : undefined;
+  return { list: list, total: total, hasMore: hasMore };
 }
 
 async function category(tid, page, filter, extend) {
@@ -638,20 +551,24 @@ async function category(tid, page, filter, extend) {
   const state = pageState("niuniu:" + area);
   if (state.pages.has(current)) return state.pages.get(current);
   try {
-    const data = await requestJson(HOST + "/api/v1/app/screen/screenMovie", {
-      method: "POST",
-      body: JSON.stringify({ condition: { classify: area, typeId: "S1" }, pageNum: current, pageSize: PAGE_SIZE })
-    });
-    const payload = data.data || {};
-    const list = await mapRecords(payload.records || []);
-    const total = number(payload.total);
-    // total 可信时用真实总页数；拿不到就交给 catalog 的「满页 + 新 id」规则，禁止用条数猜。
-    const hasMore = total > 0 ? current * PAGE_SIZE < total : undefined;
-    return packPage(state, current, list, hasMore, total > 0 ? Math.ceil(total / PAGE_SIZE) : 0);
+    const pageData = await fetchCategoryPage(area, current);
+    // CSJ 返回真实的 total/has_more；pagecount 仅在 total 可信时换算，否则为 0。
+    return packPage(state, current, pageData.list, pageData.hasMore, pageData.total > 0 ? Math.ceil(pageData.total / PAGE_SIZE) : 0);
   } catch (err) {
     if (current > 1) return { page: current, pagecount: current, hasMore: false, list: [] };
     throw err;
   }
+}
+
+async function fetchSearchPage(word, current) {
+  const data = await csjQuery("/csj_sp/api/v1/shortplay/search",
+    "query=" + encodeURIComponent(word) + "&num=" + SEARCH_SIZE + "&type=1&is_fuzzy=1&page=" + current);
+  const payload = data.data || {};
+  const rows = Array.isArray(payload.list) ? payload.list : [];
+  const list = await mapRecords(rows);
+  const total = number(payload.total);
+  const hasMore = payload.has_more !== undefined ? Boolean(payload.has_more) : undefined;
+  return { list: list, total: total, hasMore: hasMore };
 }
 
 async function search(keyword, quick, page) {
@@ -661,15 +578,9 @@ async function search(keyword, quick, page) {
   const state = pageState("niuniu:search:" + word);
   if (state.pages.has(current)) return state.pages.get(current);
   try {
-    const data = await requestJson(HOST + "/api/v1/app/search/searchMovie", {
-      method: "POST",
-      body: JSON.stringify({ condition: { value: word, typeId: "S1" }, pageNum: current, pageSize: SEARCH_SIZE })
-    });
-    const payload = data.data || {};
-    const list = await mapRecords(payload.records || []);
-    const total = number(payload.total);
-    const hasMore = total > 0 ? current * SEARCH_SIZE < total : undefined;
-    return packPage(state, current, list, hasMore, total > 0 ? Math.ceil(total / SEARCH_SIZE) : 0);
+    const pageData = await fetchSearchPage(word, current);
+    // CSJ 搜索的 total 恒为 0（不代表无结果），必须以其 has_more 为准。
+    return packPage(state, current, pageData.list, pageData.hasMore, pageData.total > 0 ? Math.ceil(pageData.total / SEARCH_SIZE) : 0);
   } catch (err) {
     if (current > 1) return { page: current, pagecount: current, hasMore: false, list: [] };
     throw err;
@@ -679,74 +590,35 @@ async function search(keyword, quick, page) {
 async function detail(id) {
   const did = text(id).replace(/^niuniu:/, "").trim();
   if (!did) throw failure("无效的短剧 ID", "INVALID_ID");
-  let desc = {};
-  let info = {};
-  try {
-    const r = await requestJson(HOST + "/api/v1/app/play/movieDesc", {
-      method: "POST",
-      body: JSON.stringify({ id: did, typeId: "S1" })
-    });
-    desc = r.data || {};
-  } catch (e) {}
-  try {
-    const r = await requestJson(HOST + "/api/v1/app/play/movieDetails", {
-      method: "POST",
-      body: JSON.stringify({ id: did, source: 0, typeId: "S1", userId: "223664" })
-    });
-    info = r.data || {};
-  } catch (e) {}
-
+  // CSJ 详情首集返回剧名、简介、封面、总集数、逐集权益和解锁类型。
+  // 不吞错：上游失败必须显式抛出，由 catalog 映射为上游故障而不是“暂无播放地址”。
+  const data = await csjDetail(did, 1, false);
+  const payload = data.data || {};
+  const info = (Array.isArray(payload.list) && payload.list[0]) || {};
+  const rights = Array.isArray(payload.episode_right_list) ? payload.episode_right_list : [];
   const episodes = [];
-  const oldList = info.episodeList || [];
-  for (let i = 0; i < oldList.length; i++) {
-    const ep = oldList[i];
-    const playUrl = text(ep.url || ep.playUrl);
-    if (/^https?:\/\//i.test(playUrl)) {
-      episodes.push("第" + (number(ep.episode) || i + 1) + "集$" + playUrl);
-    } else if (ep.id) {
-      episodes.push("第" + (number(ep.episode) || i + 1) + "集$" + did + "+" + ep.id);
-    }
+  for (let i = 0; i < rights.length; i++) {
+    const it = rights[i] || {};
+    const index = number(it.index) || (i + 1);
+    const lock = text(it.lock_type) || "free";
+    // 播放时按 index + 权益 + 剧目 ID 请求 CSJ；非 free 集不绕过付费/广告门槛。
+    episodes.push("第" + index + "集$" + index + "+" + lock + "+" + did);
   }
-
-  if (episodes.length === 0 && info.thirdPlayId) {
-    try {
-      const data = await csjDetail(info.thirdPlayId, 1, false);
-      const rights = data && data.data && data.data.episode_right_list;
-      if (rights && rights.length > 0) {
-        for (let i = 0; i < rights.length; i++) {
-          const it = rights[i];
-          const index = number(it.index) || (i + 1);
-          const lock = text(it.lock_type) || "free";
-          episodes.push("第" + index + "集$" + index + "+" + lock + "+" + info.thirdPlayId);
-        }
-      }
-    } catch (e) {}
+  if (episodes.length === 0 && info.index) {
+    const lock = text(info.lock_type) || "free";
+    episodes.push("第" + number(info.index) + "集$" + number(info.index) + "+" + lock + "+" + did);
   }
-
-  let cover = text(desc.cover) || text(info.cover);
-  if (!cover || COVER_BAD_HOST.test(cover)) {
-    const thirdPlayId = text(info.thirdPlayId);
-    if (thirdPlayId) {
-      try { const fixed = await fetchCsjCover(thirdPlayId); if (fixed) { cover = fixed; cacheCover(did, fixed); } } catch (e) {}
-    }
-    if (!cover || COVER_BAD_HOST.test(cover)) {
-      const fixed = await resolveCover(did);
-      if (fixed) cover = fixed;
-    }
-  }
-
-  const total = number(desc.totalEpisode) || number(info.totalEpisode) || episodes.length;
+  const total = number(info.total) || number(payload.total) || episodes.length;
   const remarks = [];
   if (total > 0) remarks.push("共" + total + "集");
-  if (desc.classify) remarks.push(cleanText(desc.classify));
-  if (desc.score) remarks.push("评分" + text(desc.score));
-
+  if (info.category_name) remarks.push(cleanText(info.category_name));
+  const cover = text(info.cover_image);
   return {
     list: [{
       vod_id: did,
-      vod_name: cleanText(desc.name) || cleanText(info.name) || ("短剧 " + did),
+      vod_name: cleanText(info.title) || ("短剧 " + did),
       vod_pic: cover,
-      vod_content: cleanText(desc.introduce) || cleanText(info.introduce),
+      vod_content: cleanText(info.desc),
       vod_remarks: remarks.join(" · "),
       vod_play_from: "牛牛短剧",
       vod_play_url: episodes.length > 0 ? episodes.join("#") : "暂无播放地址$0"
@@ -761,17 +633,7 @@ async function play(flag, id, flags) {
   }
   const parts = raw.split("+");
   try {
-    if (parts.length === 2) {
-      // detail 里拼的是 did + "+" + ep.id，所以第一个是剧 id、第二个是集 id。
-      const did = parts[0];
-      const ep = (parts[1].match(/\d+/) || [""])[0];
-      const data = await requestJson(HOST + "/api/v1/app/play/movieDetails", {
-        method: "POST",
-        body: JSON.stringify({ episodeId: ep, id: did, source: 0, typeId: "S1", userId: "223664" })
-      });
-      const url = text(data && data.data && data.data.url);
-      if (/^https?:\/\//i.test(url)) return { parse: 0, url: url, header: { "User-Agent": UA } };
-    } else if (parts.length === 3) {
+    if (parts.length === 3) {
       const index = (parts[0].match(/\d+/) || ["1"])[0];
       const lock = parts[1];
       const thirdPlayId = parts[2];
@@ -783,9 +645,11 @@ async function play(flag, id, flags) {
       }
     }
   } catch (e) {
-    // 上游网络/限流故障不能当成「没有这一集」：打上 UPSTREAM_FAILED 让 catalog 回 502。
+    // 上游网络/限流/接口拒绝不能当成「没有这一集」：打上 UPSTREAM_FAILED 让 catalog 回 502。
+    // REJECTED 是 CSJ 在刷新登录后仍返回 ret!=0，属于上游未能提供取流，不是剧集不存在。
     const message = text(e && e.message) || String(e || "");
-    if (/ECONN|ENOTFOUND|ETIMEDOUT|EAI_AGAIN|socket|TLS|HTTP\s*\d{3}|timeout|超时|限流|风控/i.test(message)) {
+    const upstreamCode = e && typeof e.code === "string" && /^(REQUEST_FAILED|HTTP_|INVALID_RESPONSE|LOGIN_FAILED|REJECTED)/.test(e.code);
+    if (upstreamCode || /ECONN|ENOTFOUND|ETIMEDOUT|EAI_AGAIN|socket|TLS|HTTP\s*\d{3}|timeout|超时|限流|风控/i.test(message)) {
       return { parse: 0, url: "", header: {}, error: "UPSTREAM_FAILED: " + message.slice(0, 200) };
     }
   }

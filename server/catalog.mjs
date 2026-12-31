@@ -1151,6 +1151,20 @@ export function createCatalog({ provider, sources, cacheDir = "", cacheOptions =
       try {
         // 健康检查要探真实上游：force 绕过首页缓存，否则缓存命中会把故障源判成正常。
         const homeData = await withTimeout(home(entry.id, 1, { force: true }), 15000, "健康检查超时");
+        // 首页调用成功不等于源可用：部分 JS 源/上游会用空列表或静态占位吞掉失败。
+        // 健康检查必须代表“能取到内容”，零条目直接判失败，不能给 ✅ 或仅标 degraded。
+        if (!Array.isArray(homeData.items) || homeData.items.length === 0) {
+          return {
+            source: entry.id,
+            name: entry.name,
+            ok: false,
+            ms: Date.now() - started,
+            items: 0,
+            playback: null,
+            degraded: false,
+            error: "首页未返回可用内容",
+          };
+        }
         let playback = null;
         if (deep && entry.type === "builtin" && homeData.items.length) {
           const first = homeData.items[0];

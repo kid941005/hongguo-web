@@ -77,7 +77,7 @@ docker compose up -d
 
 > `compose.yaml` 里的 `TOKEN: CHANGE_ME_ACCESS_TOKEN` 是占位符：**必须改成自己的长随机口令，否则启动拒绝**（`start.mjs` 输出 `token_placeholder_rejected` 并以退出码 1 结束，不监听端口、不写数据），避免默认口令或空口令裸奔。配置全部直接写在 compose 文件里，不使用 `.env`，也不支持 `${PORT}` 之类的 shell / 环境变量插值。
 
-首次启动会拉取镜像并创建两样东西：
+首次启动会拉取镜像并创建两样东西（默认 `pull_policy: always`：之后每次 `docker compose up -d` 都会先向仓库核对最新镜像摘要，有新发布就拉取并重建；远端未变则复用本地镜像）：
 
 - 容器：`hongguo-web`
 - 数据目录：`./hongguo-data`（账号、历史、收藏、导入的源都在这里，可直接备份）
@@ -97,7 +97,7 @@ curl -s http://localhost:8787/health
 正常返回：
 
 ```json
-{"service":"hongguo-web","ok":true,"version":"0.24.0","active":"hongguo","sources":5,"accounts":true,"tokenRequired":true,"update":{"available":false,"version":""}}
+{"service":"hongguo-web","ok":true,"version":"0.25.0","active":"hongguo","sources":5,"accounts":true,"tokenRequired":true,"update":{"available":false,"version":""}}
 ```
 
 也可以跑仓库自带的冒烟脚本（健康、源列表、首页、猜你喜欢、通道探针，并在未设 `TOKEN` 的只读实例上校验 `/api/metrics` 拒绝未带或伪造 `X-Forwarded-For` 的请求）：
@@ -111,10 +111,17 @@ BASE=http://127.0.0.1:8787 node server/scripts/smoke.mjs
 ### 升级与卸载
 
 ```bash
-docker compose pull && docker compose up -d   # 有新镜像时重建，./hongguo-data 保留
+docker compose pull && docker compose up -d   # 拉取并重建，./hongguo-data 保留（默认 pull_policy: always 时 up 本身也会检查）
 docker compose down                           # 停止并删除容器，./hongguo-data 保留
 rm -rf ./hongguo-data                         # 彻底清空数据（账号/历史/源全部丢失）
 ```
+
+> **版本一直显示 v0.15.0（当前版本、镜像出厂版本都是）？** 说明容器仍在跑旧镜像，不是本仓库把应用版本固定成了 0.15：
+>
+> - `Dockerfile` 的 `FROM` 是官方 Node 构建基座，从不 `FROM` 某个红果短剧发布镜像；应用的 `APP_VERSION` 由 CI 每次按触发发布的 git tag 注入，出厂基线 `/app/.factory` 随该次构建一起生成。`scripts/make-factory.mjs`、`scripts/make-update-manifest.mjs` 也没有写死版本。
+> - 旧版 `compose.yaml` 没写 `pull_policy`，Compose 默认是 `missing`：本机一旦缓存过 `:latest`，后续 `docker compose up -d` 不会再访问镜像仓库，旧镜像层会一直被复用。
+> - OTA 只覆盖可写运行层里的 `web/server`，永远不改镜像、`/app/.factory` 和镜像元数据里的 `APP_VERSION`；所以只点“立即更新”或 `docker compose restart` 不会升级镜像出厂版本。
+> - 修复方式：更新为带 `pull_policy: always` 的 compose 后执行 `docker compose up -d --force-recreate`，或显式执行 `docker compose pull && docker compose up -d --force-recreate`，再看 `/health` 的 `version` 和设置页的镜像出厂版本。拉取失败（网络/镜像源缓存）时不会假升级，页面仍显示旧版本是如实反映本地镜像。
 
 > 从旧版本升级（以前用命名卷 `hongguo-data`）时，数据不会自动搬过来，先迁移一次：
 >
@@ -136,11 +143,13 @@ rm -rf ./hongguo-data                         # 彻底清空数据（账号/历�
 | 触发 | 是否推送镜像 | 产出标签 |
 | --- | --- | --- |
 | push main | 是 | `:edge` |
-| push `v*` 标签（纯 `x.y.z`，由 verify 先校验） | 是 | `:版本号` 与 `:latest` |
+| push `v*` 标签（纯 `x.y.z`，由 verify 先校验） | 是 | `:版本号`；仅最高已发布版本额外推进 `:latest` |
 | 手动 workflow_dispatch（main 分支） | 是 | `:edge` |
 | 手动 workflow_dispatch（其他分支或 tag） | 否（只跑只读校验，image/release 跳过） | 无 |
 
 镜像为 linux/amd64 + linux/arm64 多架构；构建前会先跑离线自测与生产依赖漏洞门禁。
+
+`:latest` 不再无条件跟随任何 tag 构建：`scripts/resolve-image-tags.sh` 每次读取仓库已正式发布的稳定 Releases（排除草稿/预发布），只有本次版本等于最高版本时才把 `:latest` 加入 GHCR 与 Docker Hub 的推送标签；重跑旧 tag（例如 v0.15.0）只更新它自己的版本号标签，不会把 `:latest` 倒退。镜像的 `APP_VERSION` 始终是本次触发的 tag 版本，无固定版本常量。
 
 **用 digest 固定镜像（推荐用于生产验收）**：`image` job 构建推送后会校验 buildx 产出的 `sha256:<64位>` digest，写入该 job 的 Summary 与 job output `digest`；`release` job 只在该 tag 的 `verify` + `image` 都成功后运行。可变标签 `:latest` / `:edge` 只是别名，不应当作发布验收依据。部署时把 compose 的 `image:` 改成不可变引用：
 
@@ -150,6 +159,8 @@ rm -rf ./hongguo-data                         # 彻底清空数据（账号/历�
 
 **并发与不可变发布**：工作流顶层 `concurrency` 按 `github.ref` 分组且 `cancel-in-progress: false`（同一 ref 串行、不取消进行中的运行，不同 ref 可并行）；`release` job 另有全局互斥组 `ota-release`（同样不取消进行中）。已存在的 Release 资产禁止覆盖：CI 会下载已发布资产并与本次构建产物比对 SHA-256，完全一致则跳过并成功，不一致则失败退出并保留旧资产（必须提升版本号重新发布）；只有缺失的资产才补传，全程不使用 `--clobber`。
 
+> 用 digest 固定是刻意锁定某个已验收镜像，不会自动跟随最新发布；要升级时把 digest 换成新版本 image job 输出的摘要。日常跟随最新版请用仓库默认的 `:latest` 与 `pull_policy: always`。
+
 ### 不克隆代码
 
 任意空目录新建 `compose.yaml`：
@@ -158,6 +169,7 @@ rm -rf ./hongguo-data                         # 彻底清空数据（账号/历�
 services:
   hongguo-web:
     image: ghcr.io/kid941005/hongguo-web:latest
+    pull_policy: always
     container_name: hongguo-web
     ports: ["127.0.0.1:8787:8787"]
     environment:
@@ -168,7 +180,7 @@ services:
     restart: unless-stopped
 ```
 
-然后 `docker compose up -d`；换端口、改数据目录、设置口令都直接改这个文件（不使用 `.env`，不做变量插值）。默认只绑定宿主机回环；对外暴露前必须先把 `TOKEN` 改成自己的长随机口令，再把 `ports` 的宿主机地址改为 `0.0.0.0`（并配置防火墙/反向代理）。
+然后 `docker compose up -d`（`pull_policy: always` 会先核对并拉取远端最新镜像）；换端口、改数据目录、设置口令都直接改这个文件（不使用 `.env`，不做变量插值）。默认只绑定宿主机回环；对外暴露前必须先把 `TOKEN` 改成自己的长随机口令，再把 `ports` 的宿主机地址改为 `0.0.0.0`（并配置防火墙/反向代理）。
 
 ### host 网络模式
 
@@ -180,6 +192,7 @@ docker compose -f compose.host.yaml up -d
 ```
 
 - 没有 `ports` 段，监听端口与监听地址只由文件里的 `PORT` / `HOST` 决定；host 模式不读 `.env`，也不做 shell 变量插值。
+- 与默认模式一样带 `pull_policy: always`：`docker compose -f compose.host.yaml up -d` 会先核对远端最新镜像摘要，再按需重建。
 - 安全默认 `HOST: "127.0.0.1"` 只监听本机回环。**要对外暴露（局域网/公网/NAS）必须同时**：先把 `TOKEN` 改成自己的长随机口令（占位符未改会拒绝启动），再把 `HOST` 改成 `"0.0.0.0"`；建议前置 HTTPS 反向代理并限制防火墙来源。
 - 仅本机只读调试时可显式写 `TOKEN: ""`（只读白名单，默认拒绝所有写与敏感读）。
 - 同一端口只能有一个进程占用，host 模式与默认 bridge 模式不要同时启动。
@@ -187,7 +200,7 @@ docker compose -f compose.host.yaml up -d
 
 ### 从源码构建
 
-把 compose.yaml 里的 `image:` 注释掉、取消 `build: .` 的注释（并把 `TOKEN` 改成自己的长随机口令），然后：
+把 compose.yaml 里的 `image:` 与 `pull_policy:` 注释掉、取消 `build: .` 的注释（并把 `TOKEN` 改成自己的长随机口令），然后：
 
 ```bash
 docker compose up -d --build
@@ -224,7 +237,7 @@ docker run -d --name hongguo-web -p 127.0.0.1:8787:8787 -e PORT=8787 -e HOST=0.0
 - **补丁内容**：`web/` 与 `server/` 下的运行文件（`server/updater.mjs`、`server/start.mjs` 属引导层，永不参与热更）。补丁是全量文件包而非 diff，几十万字节，天然可重复应用。
 - **校验**：manifest 限定 schema / app / 版本格式 / 文件白名单 / 路径穿越；默认要求 manifest 带内置公钥验证通过的 Ed25519 发布者签名（签名覆盖除 `signature` 外的全部字段），然后才信任清单里的摘要；下载包与每个文件都核对 SHA-256 和大小；`.js/.mjs/.cjs` 先 `node --check`，`.json` 先 `JSON.parse`，通过后才原子写入。仅自建源可显式设 `UPDATE_ALLOW_UNSIGNED=1` 关闭验签，不应在公网部署使用。
 - **回滚**：应用前备份被覆盖文件并写 `pending`；补丁进程监听成功后立即在 `pending.json` 记下 `readyAt`，观察窗口（默认 20 秒）到期记为生效。观察窗口内被看门狗、编排器或手动再次重启只确认生效、不回滚；只有补丁进程在监听成功前就崩溃退出，下次启动才自动恢复备份。也可在设置页手动「回滚到上一版本」。
-- **镜像升级**：`docker compose pull && up -d` 后出厂指纹变化，运行层自动重建，旧补丁丢弃，不会盖住新镜像。
+- **镜像升级**：默认 `pull_policy: always` 下执行 `docker compose up -d`（或显式 `docker compose pull && docker compose up -d`）后，新的出厂指纹使运行层自动重建，旧补丁丢弃，不会盖住新镜像。**OTA 永远不会升级镜像本身**：镜像出厂版本只有拉取并运行新镜像才会变；若设置页当前版本与镜像出厂版本都停在旧版，请按上文「升级」检查拉取是否成功。
 - **安全闸门**：自动应用只在 0 路播放、0 个转码、0 个 HLS 任务时进行；重启前也会再确认一次，避免打断正在看剧的人。
 
 ### 更新线路
@@ -337,7 +350,7 @@ GitHub 未认证 API 按出口 IP 限 60 次/小时；即使走不消耗 API 配
 | 关闭官方 SDK 取址 | `HONGGUO_SDK_PLAYBACK: "0"` |
 | 允许代理内网媒体 | 同时设 `ALLOW_PRIVATE_MEDIA: "1"` 与 `MEDIA_PRIVATE_ALLOWLIST`（如 `192.168.1.20,media.example.com` 或 `.example.com`）；默认拒绝，只开总开关不配白名单仍全部拒绝（防 SSRF） |
 | 改时区 | `TZ: "Asia/Shanghai"` |
-| 固定版本 | 镜像改成 `:0.24.0` |
+| 固定版本 | 镜像改成 `:0.25.0` |
 | 保护红果同步凭据 | 可选在 compose 的 `environment` 直接设置 `HG_ACCOUNT_KEY`（32 字节随机值的 64 位 hex 或 base64url）。未设置时首次启动在 `DATA_DIR` 生成 `account.key`（0600）。该服务端主密钥用于加密已连接红果账号的登录凭据，请随数据目录一并备份，不要提交到公开仓库；更换前先断开旧连接，密钥丢失或更换后旧密文无法解密，只能恢复原密钥或清除旧连接后重新扫码 |
 | 开启在线热更新 | 设置 → 系统设置；补丁源默认取镜像内 `UPDATE_REPO` 指向的 GitHub Releases |
 
@@ -811,8 +824,9 @@ hongguo-web/
 
 ## 版本说明
 
-最新发布见 [Releases](https://github.com/kid941005/hongguo-web/releases)。main 对应 `:edge`；正式版本打 v* 标签并同时推 `:版本号` 与 `:latest`。
+最新发布见 [Releases](https://github.com/kid941005/hongguo-web/releases)。main 对应 `:edge`；正式版本打 v* 标签，推送 `:版本号`，仅最高已发布版本额外推进 `:latest`（重跑旧 tag 不会让 `:latest` 倒退）。
 
+- **v0.25.0**：修复牛牛短剧源与发布/部署版本跟随。牛牛源迁移到现行 CSJ 上游并更新列表、分类、搜索、详情与播放解析；健康检查在首页成功但无条目时不再报乐观的可用状态；前端错误空态去掉重复的“重试”，保留明确重试按钮与 toast。部署方面，compose 默认使用 `pull_policy: always`，每次 `docker compose up -d` 核对远端最新镜像，不再长期复用本机缓存的旧 `:latest`；OTA 仍只改运行层，不替代镜像升级。CI 改用 `scripts/resolve-image-tags.sh` 读取已发布稳定 Releases，只有最高版本推进 `:latest`，重跑旧 tag 不会让别名倒退；`Dockerfile` 的 `FROM` 保持官方 Node 基座，应用 `APP_VERSION` 仍由每次发布的 tag 注入。selftest 1215 assertions，36 套专项回归通过。
 - **v0.24.0**：下载完成可生成 Emby / 飞牛影视可识别的标准 NFO。设置保持原下载目录与合并长视频不变，新增独立 `DATA_DIR/media-library/<剧名>/tvshow.nfo` 与 `Season 01/<剧名> - S01E01 - <集名>.mp4/.nfo`；分集优先硬链接原始文件（零额外空间），跨文件系统等无法硬链接时自动复制兜底。NFO 写入剧名、简介、题材、封面（仅 http/https）、未知保留的完结状态、每集标题与集号；不编造年份、评分、演员，不联网刮削。默认自动生成（`DOWNLOAD_NFO=0` 可关），下载完成/追加/重试/删除任务后刷新，任务列表可手动「生成/刷新 NFO」（`POST /api/downloads/:id/nfo`）；写盘失败只影响媒体库状态并给出固定提示，不损坏已下载视频；删除任务会同步清理不再受管的媒体库副本。受管媒体库清单（v2）保存在带归属标记的剧集目录内，每个条目由本机媒体库清单密钥的 HMAC 签名并绑定文件身份，清单读写统一上限 8 MiB（可容纳 2000 集共 4001 条；因每文件落盘即全量重签重写，大剧集生成较慢），清理前逐条预检且只删验签与身份吻合的文件，刷新失败不覆盖旧身份，待登记占位目标仍存在、被替换等未决项会保留归属与清单并拒绝清理；任务下载根与每个任务目录也有归属标记；清单损坏、含无法验证条目、密钥或清单缺失时，删除同样保留归属标记与文件（刷新可重建清单/密钥修复）；媒体库逐层拒绝符号链接/junction，创建下载只新建真实目录且不复用同名用户目录，刷新/删除只按验签且身份匹配的磁盘清单清理，篡改状态、清单或追加伪造条目都不会触发越界写入或删除；切换下载子目录后重启会恢复带合法标记的历史下载根，旧任务不丢失；无法证明归属而需跳过的旧任务先将覆盖前原始 tasks.json 原样另存为仅本机可读的 tasks.json.skipped-*.json 备份再继续，不明的目录或临时文件原地保留；升级时仅对命名与已完成文件都有证据的旧任务做只读接管（补 `.hongguo-download-legacy`，不升级为可写或可递归删除的归属）：仍可读取、生成 NFO，但重试须新建下载，删除任务只移除记录并保留旧目录与文件；证据不足的任务记录跳过（迁移资格逐任务核验，同父目录的合法任务不能为伪造任务背书），不删除任何不明文件；下载目录与媒体库不得互相包含（Windows 大小写等价），保存为链接的下载根回退安全默认，并发设置更新串行合并；自动开关关闭时待生成项改为「仅手动」，重启时仅对已启用且待生成的项幂等补做。新增 `server/nfo.mjs`、`server/tests/p10-nfo.mjs`、`server/tests/p11-nfo-hardening.mjs` 与详细指南 [下载媒体库 NFO](docs/下载媒体库NFO.md)；selftest 1215 assertions，35 套专项回归通过。仅离线验证文件布局、NFO 内容与实际 Emby / 飞牛导入未做端到端测试。
 - **v0.23.0**：新增可选的红果短剧官方账号同步。「账号 → 🍎 红果账号同步」用手机红果 App 扫码授权后，服务端双向合并内置红果源的观看历史（按较新时间取新，不传播删除）与收藏（首次并集，之后按已确认基线双向新增/取消，写后回读确认）。提供状态、二维码创建/轮询/取消、断开、手动同步 6 个接口；浏览器只接触短期尝试 id 与二维码图片，红果登录凭据以 AES-256-GCM（AAD 绑定本站用户）保存在服务端 SQLite，主密钥来自 `HG_ACCOUNT_KEY` 或 `DATA_DIR/account.key`（0600）。同步按用户串行，带连接代次撤销栅栏、收藏分页完整性校验、上游响应大小/整段超时限制与写不自动重试；数据库迁移至 v4（新增红果连接表，账号删除时级联清除）。新增签名、设备/客户端、存储、同步、HTTP 与前端抽取回归；selftest 1209 assertions，33 套专项回归通过。签名移植附带 Apache-2.0 全文与第三方说明。已通过真实进程与浏览器验证官方二维码获取、等待扫码与取消；真实手机确认后的登录及真实历史/收藏写入尚未用真实账号做端到端验证，真实上游接口变更可能导致同步失败。
 - **v0.22.0**：起播速度优化与跨重启 HLS 转码缓存。官方取址默认先走 `currentApp` 的 `video_tab`，不再先等待失败的 preload/SDK；详情复用官网 `seriesDetail.vid_list`，流头准备按集单飞缓存并由清晰度查询后台预热，清单轮询 120ms→30ms；首片读取块由 1MB 降为 512KB（后续仍 1MB），同轮 A/B 首片生成 836–848ms→648–654ms 且首片体积不变。新增独立的持久 HLS 磁盘缓存：完整转码结束后原子发布，默认 `DATA_DIR/hls-cache`、24 小时、2GB LRU，`HLS_TC_CACHE_DIR`/`HLS_TC_CACHE_TTL_MS`/`HLS_TC_CACHE_MAX_BYTES` 可调或关闭；重启后同集同档直接命中（新代次、不取流、不启动 ffmpeg），实测从点播到首片字节约 0.65–0.69s、清单 7–8ms，冷启动从详情到首片字节约 3.5s。Windows 下服务端 fork/spawn 的子进程启用 `windowsHide`，避免弹出控制台黑窗；下载任务状态与设置文件的原子替换遇 Windows 短暂占用（EPERM/EBUSY/EACCES）时有限退避重试，避免偶发保存失败。selftest 1203 assertions；27 套专项回归通过；真实接口实测到 Node 收到首片字节，不含浏览器解码上屏首帧。

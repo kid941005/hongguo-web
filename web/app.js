@@ -1955,7 +1955,14 @@
     opts = opts || {};
     el.textContent = '';
     var msg = document.createElement('div'); msg.className = 'emptymsg';
-    msg.textContent = text || '';
+    var shown = text || '';
+    // 空态下方会渲染操作按钮：去掉文案末尾“，请稍后重试/请检查网络后重试”这类重复指引，
+    // 避免与默认的「重试」按钮连在一起显示成“重试重试”；toast 仍保留完整原文。
+    if (typeof opts.retry === 'function') {
+      var trimmed = shown.replace(/[，,]\s*[^，,。；;！!]*重试[。！!]?\s*$/, '').trim();
+      if (trimmed) shown = trimmed;
+    }
+    msg.textContent = shown;
     el.appendChild(msg);
     if (opts.note) {
       var note = document.createElement('div'); note.className = 'emptynote';

@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -16,6 +16,8 @@ const README = path.join(APP_ROOT, "README.md");
 const COMPOSE = path.join(APP_ROOT, "compose.yaml");
 const COMPOSE_HOST = path.join(APP_ROOT, "compose.host.yaml");
 const COMPOSE_GPU = path.join(APP_ROOT, "compose.gpu.yaml");
+const RESOLVER = path.join(APP_ROOT, "scripts", "resolve-image-tags.sh");
+const BASH = process.platform === "win32" ? "C:/Program Files/Git/bin/bash.exe" : "bash";
 const { resolveClientIp } = await import(pathToFileURL(path.join(APP_ROOT, "server", "http.mjs")).href);
 
 let passed = 0;
@@ -256,18 +258,63 @@ await test("CI: image job 仅 main 或 push 的 v* tag 运行；非 tag 仅 main
   assert.match(b, /permissions:\s*\n\s+contents: read\s*\n\s+packages: write\b/);
   assert.doesNotMatch(b, /contents: write/);
   assert.match(b, /^ {4}if: github\.ref == 'refs\/heads\/main' \|\| \(github\.event_name == 'push' && startsWith\(github\.ref, 'refs\/tags\/v'\)\)\s*$/m, "image job 必须限制为 main 或 push 的 v* tag");
-  assert.match(b, /if \[ "\$\{REF_TYPE\}" != "branch" \] \|\| \[ "\$\{REF_NAME\}" != "main" \]; then/, "非 tag 分支必须只接受 main");
-  assert.match(b, /echo "拒绝为非 main 分支\/非 v\* tag 构建镜像/, "其他 ref 必须明确失败而不是产出 edge");
+  assert.match(b, /bash scripts\/resolve-image-tags\.sh/, "镜像标签解析必须由可离线测试的发布脚本统一决定");
+  assert.match(b, /GH_TOKEN: \$\{\{ github\.token \}\}/, "读取已发布 Release 使用只读 job token");
+  const resolver = fs.readFileSync(RESOLVER, "utf8");
+  assert.match(resolver, /if \[ "\$\{REF_TYPE\}" != "branch" \] \|\| \[ "\$\{REF_NAME\}" != "main" \]; then/, "非 tag 分支必须只接受 main");
+  assert.match(resolver, /echo "拒绝为非 main 分支\/非 v\* tag 构建镜像/, "其他 ref 必须明确失败而不是产出 edge");
+  assert.match(resolver, /ghcr\.io/);
+  assert.match(resolver, /docker\.io/);
+  assert.match(resolver, /version=edge/);
+  assert.match(resolver, /\$\{ghcr\}:edge/);
   assert.match(b, /push: true/);
-  assert.match(b, /ghcr\.io/);
-  assert.match(b, /docker\.io/);
-  assert.match(b, /version=edge/);
-  assert.match(b, /\$\{ghcr\}:edge/);
   assert.match(b, /type=gha/);
   assert.match(topLevel, /branches: \[main\]/);
   assert.match(topLevel, /tags: \["v\*"\]/);
   assert.match(block("verify"), /grep -Eq '\^v\[0-9\]\+\\\.\[0-9\]\+\\\.\[0-9\]\+\$'/, "tag 纯 x.y.z 校验必须在 verify 中先执行");
   assert.doesNotMatch(b, /^ {4}if: startsWith\(github\.ref/m, "image job 不能只在 tag 上跑（main push 也要构建 edge）");
+});
+
+await test("CI: resolve-image-tags.sh 跟随最高已发布版本推进 latest，重跑旧 tag 不得让 latest 倒退", () => {
+  const run = (env) => {
+    const r = spawnSync(BASH, [RESOLVER], { encoding: "utf8", env: { ...process.env, GITHUB_OUTPUT: "", ...env } });
+    assert.equal(r.status, 0, "resolver 失败: " + r.stderr);
+    return Object.fromEntries(r.stdout.trim().split(/\r?\n/).map((l) => {
+      const i = l.indexOf("=");
+      return [l.slice(0, i), l.slice(i + 1)];
+    }));
+  };
+  const repo = "kid941005/hongguo-web";
+  const gh = "ghcr.io/" + repo;
+  const dh = "docker.io/" + repo;
+  const main = run({ REF_TYPE: "branch", REF_NAME: "main", REPOSITORY: repo, DOCKERHUB_USERNAME: "kid941005", RELEASED_TAGS: "v0.24.0\n" });
+  assert.equal(main.version, "edge");
+  assert.equal(main.tags, gh + ":edge," + dh + ":edge");
+  assert.equal(main.publish_latest, "false");
+
+  const fresh = run({ REF_TYPE: "tag", REF_NAME: "v0.25.0", REPOSITORY: repo, DOCKERHUB_USERNAME: "kid941005", RELEASED_TAGS: "v0.24.0\nv0.23.0\n" });
+  assert.equal(fresh.version, "0.25.0");
+  assert.equal(fresh.tags, gh + ":0.25.0," + gh + ":latest," + dh + ":0.25.0," + dh + ":latest");
+  assert.equal(fresh.publish_latest, "true");
+
+  const same = run({ REF_TYPE: "tag", REF_NAME: "v0.24.0", REPOSITORY: repo, DOCKERHUB_USERNAME: "kid941005", RELEASED_TAGS: "v0.24.0\nv0.23.0\n" });
+  assert.equal(same.publish_latest, "true", "重跑当前最高已发布版本仍应保证 latest 指向它");
+
+  const old = run({ REF_TYPE: "tag", REF_NAME: "v0.15.0", REPOSITORY: repo, DOCKERHUB_USERNAME: "kid941005", RELEASED_TAGS: "v0.24.0\nv0.23.0\n" });
+  assert.equal(old.version, "0.15.0");
+  assert.equal(old.tags, gh + ":0.15.0," + dh + ":0.15.0", "旧 tag 只可推版本号标签，不能推 latest");
+  assert.doesNotMatch(old.tags, /:latest(?:,|$)/);
+  assert.equal(old.publish_latest, "false");
+
+  const numeric = run({ REF_TYPE: "tag", REF_NAME: "v0.10.0", REPOSITORY: repo, RELEASED_TAGS: "v0.9.0\n" });
+  assert.equal(numeric.publish_latest, "true", "版本必须按数值比较（0.10.0 新于 0.9.0），不能按字典序");
+  assert.equal(numeric.tags, gh + ":0.10.0," + gh + ":latest", "未配置 Docker Hub 用户名时只推 GHCR");
+
+  const first = run({ REF_TYPE: "tag", REF_NAME: "v0.1.0", REPOSITORY: repo, RELEASED_TAGS: "" });
+  assert.equal(first.publish_latest, "true", "尚无 Release 时首个发布必须能建立 latest");
+  const resolver = fs.readFileSync(RESOLVER, "utf8");
+  assert.match(resolver, /gh release list --repo "\$\{REPOSITORY\}" --limit 1000 --json tagName,isDraft,isPrerelease/);
+  assert.match(resolver, /select\(\.isDraft == false and \.isPrerelease == false\)/, "草稿与预发布不得参与 latest 版本判定");
 });
 
 await test("CI: image 输出不可变 digest 到 job output 与 Summary，不把可变 tag 当作验收依据", () => {
@@ -343,6 +390,8 @@ await test("F07: 基础 compose.yaml 不映射 GPU 设备、默认 x264、TOKEN 
   assert.match(code, /^\s+- "127\.0\.0\.1:8787:8787"\s*$/m, "基础 compose 端口必须直接写死并只绑回环");
   assert.match(code, /^\s+PORT:\s*"8787"\s*(?:#.*)?$/m);
   assert.match(code, /^\s+HOST:\s*"0\.0\.0\.0"\s*(?:#.*)?$/m);
+  assert.match(code, /^\s+image:\s+ghcr\.io\/kid941005\/hongguo-web:latest\s*$/m, "默认镜像必须跟随 latest 别名");
+  assert.match(code, /^\s+pull_policy:\s+always\s*$/m, "正式部署每次 up 都必须查询远端最新摘要");
   assert.match(c, /必须把下面的 CHANGE_ME_ACCESS_TOKEN 改成自己的长随机口令/);
   assert.match(c, /否则容器启动时直接拒绝/);
   assert.match(c, /只读白名单/);
@@ -360,6 +409,8 @@ await test("F07: compose.host.yaml 默认 HOST 127.0.0.1、x264、TOKEN 占位�
   assert.match(code, /^\s+HOST:\s*"127\.0\.0\.1"\s*(?:#.*)?$/m, "host 模式安全默认必须监听回环 127.0.0.1");
   assert.match(code, /^\s+PORT:\s*"8787"\s*(?:#.*)?$/m);
   assert.match(code, /^\s+network_mode:\s*host\s*$/m);
+  assert.match(code, /^\s+image:\s+ghcr\.io\/kid941005\/hongguo-web:latest\s*$/m, "host 默认镜像必须跟随 latest 别名");
+  assert.match(code, /^\s+pull_policy:\s+always\s*$/m, "host 正式部署每次 up 都必须查询远端最新摘要");
   assert.doesNotMatch(code, /^\s+ports:/m);
   assert.doesNotMatch(c, /\$\{/, "host compose 不得使用 ${} 变量插值");
   assert.doesNotMatch(c, /(?:^|\s)\.env\b|env_file|DRI_RENDER_GID/m, "host compose 不得依赖或引导 .env / DRI_RENDER_GID（process.env 是容器内读取环境变量，不算）");
@@ -394,6 +445,7 @@ await test("F07/F08/F09: README 与 compose/workflow 一致（占位拒绝、回
     "TRANSCODE_ENCODER", "x264", "qsv", "44", "107", "stat -c '%g' /dev/dri/renderD128",
     "ota-release", "Required reviewers", "Rulesets", "merge-base --is-ancestor",
     "digest", "sha256", "不可变", "离线无法确认", "Required reviewers",
+    "pull_policy: always", "resolve-image-tags.sh", "OTA 永远不会升级镜像本身",
   ];
   for (const needle of needles) assert.ok(readme.includes(needle), "README 缺少: " + needle);
   assert.match(readme, /^\| TRANSCODE_ENCODER \| x264 \|/m, "README 环境变量表默认编码器必须与 compose 一致为 x264");
@@ -415,8 +467,10 @@ await test("CI: 所有 run 脚本内不直接插值 ${{ }}，version 经 env 中
   assert.match(release, /\^\[0-9\]\+\\\.\[0-9\]\+\\\.\[0-9\]\+\$/);
   assert.match(release, /不能包含换行/, "release 的 version 校验必须显式拒绝多行输入");
   const meta = block("image");
-  assert.match(meta, /case "\$\{version\}" in/);
-  assert.ok(meta.includes("*[!0-9A-Za-z._-]*"), "缺少 tag 字符白名单校验");
+  assert.match(meta, /bash scripts\/resolve-image-tags\.sh/, "image job 的版本解析必须调用已评审脚本");
+  const resolver = fs.readFileSync(RESOLVER, "utf8");
+  assert.match(resolver, /case "\$\{version\}" in/);
+  assert.ok(resolver.includes("*[!0-9A-Za-z._-]*"), "缺少 tag 字符白名单校验");
 });
 
 await test("README: UPDATE_PUBLIC_MIRRORS 默认值与环境变量表一致（0）", () => {

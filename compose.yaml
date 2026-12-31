@@ -2,7 +2,8 @@
 #
 # 用法（二选一）：
 #   1) 用现成镜像（默认）：先把下面 TOKEN 改成自己的长随机口令，再 docker compose up -d
-#   2) 从源码构建：把下面 image: 一行注释掉，取消 build: 的注释，然后 docker compose up -d --build
+#      每次 up 都会向仓库校验镜像摘要，有新发布就拉取，不会复用本机缓存的旧版本。
+#   2) 从源码构建：把下面 image: 与 pull_policy: 两行注释掉，取消 build: 的注释，然后 docker compose up -d --build
 #
 # 所有配置都直接写在本文件里，改完执行 docker compose up -d 生效。
 # 常用命令： docker compose logs -f   /   docker compose down（保留数据）
@@ -10,6 +11,10 @@
 services:
   hongguo-web:
     image: ghcr.io/kid941005/hongguo-web:latest
+    # 默认 pull_policy 是 missing：本机已有旧的 :latest 时，up 不会查询仓库，旧镜像层会一直留着。
+    # always 让正式部署每次 up 都先核对远端最新摘要；离线或从源码构建时按上面说明停用这一行。
+    # OTA 补丁只改运行层，绝不更新这里的镜像层或出厂基线。
+    pull_policy: always
     # build: .
     container_name: hongguo-web
 

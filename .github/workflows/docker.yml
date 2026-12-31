@@ -9,7 +9,9 @@ on:
 # 顶层默认零权限：写令牌只授予真正需要它的 job，校验/安装步骤拿不到写令牌。
 permissions: {}
 
-# 同一 ref 的多次触发串行执行且不取消进行中的运行（避免旧构建晚完成覆盖新标签）；不同 ref 可并行。
+# 同一 ref 的多次触发串行执行且不取消进行中的运行；不同 ref 可并行。
+# 版本号标签只指向本次构建，:latest 只随最高已发布版本前进（由 scripts/resolve-image-tags.sh 判定），
+# 因此重跑旧 tag 的 workflow 不会把 :latest 退回旧版本。
 # release job 另有全局互斥组 ota-release（见 jobs.release.concurrency），所有 tag 的 OTA 发布串行。
 concurrency:
   group: docker-${{ github.workflow }}-${{ github.ref }}
@@ -87,7 +89,7 @@ jobs:
             '
 
   # 镜像构建与推送：只有 main 分支 push（或 main 上的手动 dispatch）产出 edge；
-  # 只有 push 的 v* tag（纯 x.y.z，verify 已校验）产出同名版本号与 latest。
+  # 只有 push 的 v* tag（纯 x.y.z，verify 已校验）产出同名版本号；只有最高已发布版本额外推进 latest。
   # 其他 ref 的手动 dispatch 只跑 verify，本 job 被 if 跳过，绝不推送任何标签。
   # 本 job 只需要读仓库 + 推送 GHCR 的 packages: write，不持有 contents: write。
   image:
@@ -120,59 +122,10 @@ jobs:
           REF_TYPE: ${{ github.ref_type }}
           REF_NAME: ${{ github.ref_name }}
           REPOSITORY: ${{ github.repository }}
+          # 只读已发布 Release，决定本次是否允许推进 :latest；不参与镜像构建的凭据链。
+          GH_TOKEN: ${{ github.token }}
         run: |
-          set -eu
-          ghcr="ghcr.io/$(printf '%s' "${REPOSITORY}" | tr '[:upper:]' '[:lower:]')"
-          name="$(printf '%s' "${REPOSITORY#*/}" | tr '[:upper:]' '[:lower:]')"
-          dh_user="$(printf '%s' "${DOCKERHUB_USERNAME}" | tr '[:upper:]' '[:lower:]')"
-          dh_repo=""
-          if [ -n "${dh_user}" ]; then
-            dh_repo="docker.io/${dh_user}/${name}"
-          fi
-
-          if [ "${REF_TYPE}" = "tag" ]; then
-            version="${REF_NAME#v}"
-            # 写 GITHUB_OUTPUT 前做字符白名单校验，阻止换行/元字符注入输出与镜像 tag。
-            case "${version}" in
-              ''|.*|-*|*[!0-9A-Za-z._-]*)
-                echo "非法 tag 版本号: ${REF_NAME}" >&2
-                exit 1
-                ;;
-            esac
-            tags="${ghcr}:${version},${ghcr}:latest"
-            if [ -n "${dh_repo}" ]; then
-              tags="${tags},${dh_repo}:${version},${dh_repo}:latest"
-            fi
-          else
-            # 非 tag 只允许 main 分支产出 edge；其他分支一律失败退出，不产出可被 dispatch 的 edge 标签。
-            if [ "${REF_TYPE}" != "branch" ] || [ "${REF_NAME}" != "main" ]; then
-              echo "拒绝为非 main 分支/非 v* tag 构建镜像: ref_type=${REF_TYPE} ref=${REF_NAME}" >&2
-              exit 1
-            fi
-            version=edge
-            tags="${ghcr}:edge"
-            if [ -n "${dh_repo}" ]; then
-              tags="${tags},${dh_repo}:edge"
-            fi
-          fi
-          case "${dh_repo}" in
-            *[!a-z0-9._/-]*)
-              echo "DOCKERHUB_USERNAME 含非法字符" >&2
-              exit 1
-              ;;
-          esac
-          case "${tags}" in
-            *[!a-z0-9._/:,-]*)
-              echo "镜像标签含非法字符" >&2
-              exit 1
-              ;;
-          esac
-
-          {
-            echo "tags=${tags}"
-            echo "version=${version}"
-            echo "dockerhub=${dh_repo}"
-          } >> "$GITHUB_OUTPUT"
+          bash scripts/resolve-image-tags.sh
 
       - name: Login to GHCR
         uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
