@@ -15,6 +15,7 @@ import { mediaLibraryRoot, libraryFolderBase, writeSeriesNfo, removeSeriesFiles,
 // 内置红果：走 provider.stream 服务端解密，逐块写 MP4；
 // 第三方 JS 源：让 ffmpeg 读本站代理地址（/api/media 或 /api/hls），复用 SSRF 防护/防盗链/HLS 重写。
 const CHUNK = 4 * 1024 * 1024;
+const RETRYABLE_MEDIA_READ = /媒体 Range (?:请求失败|响应读取失败|响应不完整|.*超时)|分块读取超时/;
 // 上限约束单个下载任务最终包含的集数，不是整部剧的集数（issue #41）。
 // 上游存在 1000 集以上的短剧，默认给全集下载留出余量；超长剧可用 env 继续调大。
 const MAX_EPISODES = Number(process.env.DOWNLOAD_MAX_EPISODES || 2000) || 2000;
@@ -1547,6 +1548,34 @@ export function createDownloads({
     const total = Number(stream.total) || 0;
     if (!total) throw new Error("上游没有返回分集长度");
     episode.total = total;
+    // CDN 偶发断连不应让整集失败。重试同一分块；持续失败时重取地址，
+    // 但只有长度和编码都一致才允许接着拼接，避免混入另一份媒体。
+    const readChunk = async (start, end, options) => {
+      for (let attempt = 0; ; attempt += 1) {
+        guard.check();
+        try {
+          return await whileRunning(task, runToken, withTimeout(stream.chunk(start, end, options), 30000, "分块读取超时"));
+        } catch (error) {
+          if ((error && error.canceled) || task.canceled || guard.canceled) throw canceledError();
+          if (attempt >= 2 || !RETRYABLE_MEDIA_READ.test(String((error && error.message) || error))) throw error;
+          await whileRunning(task, runToken, new Promise((resolve) => setTimeout(resolve, 250 * (attempt + 1))));
+          guard.check();
+          if (attempt === 1 && typeof provider.invalidate === "function") {
+            try {
+              provider.invalidate(episode.epId);
+              const fresh = await whileRunning(task, runToken, open(wanted, true));
+              if (Number(fresh.total) === total && String(fresh.codec || "").toLowerCase() === episode.codec) {
+                stream = fresh;
+                episode.channel = fresh.channel || episode.channel;
+              }
+            } catch (refreshError) {
+              if ((refreshError && refreshError.canceled) || task.canceled || guard.canceled) throw canceledError();
+              // 新地址暂时取不到时，最后一次仍尝试原地址。
+            }
+          }
+        }
+      }
+    };
     if (episode.codec === "vvc") {
       let staged = null;
       const output = tmp + ".mp4";
@@ -1555,7 +1584,7 @@ export function createDownloads({
         if (free !== null && free < minFreeBytes + total) throw new Error("数据卷剩余空间不足，无法转码该集");
         const stageAbort = new AbortController();
         guard.signal.catch(() => stageAbort.abort());
-        staged = await whileRunning(task, runToken, stageVvcInput(stream, stageAbort.signal));
+        staged = await whileRunning(task, runToken, stageVvcInput({ ...stream, chunk: readChunk }, stageAbort.signal));
         guard.check();
         await runFfmpeg(task, runToken, [
           ...h264Args(staged), "-movflags", "+faststart", output,
@@ -1590,7 +1619,7 @@ export function createDownloads({
       while (offset < total) {
         guard.check();
         const end = Math.min(offset + CHUNK - 1, total - 1);
-        const chunk = Buffer.from(await whileRunning(task, runToken, withTimeout(stream.chunk(offset, end), 30000, "分块读取超时")));
+        const chunk = Buffer.from(await readChunk(offset, end));
         guard.check();
         const want = end - offset + 1;
         if (chunk.length !== want) throw new Error("分块长度不一致（" + chunk.length + "/" + want + "）");

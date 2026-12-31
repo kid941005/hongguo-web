@@ -761,6 +761,39 @@ scenario('内置 VVC 缓存未命中时仍下载所选档位并转码', async ()
   });
 });
 
+scenario('内置 VVC 下载遇瞬时 Range 错误时重试分块并刷新地址', async () => {
+  const video = vvcMp4Data();
+  let reads = 0;
+  let invalidations = 0;
+  const qualities = [];
+  const provider = {
+    invalidate() { invalidations += 1; },
+    async stream(_id, options) {
+      qualities.push(options.quality);
+      if (options.quality !== '1080p') throw new Error('不应切换到兼容源');
+      return {
+        codec: 'vvc', channel: 'official', quality: '1080p', total: video.length,
+        async chunk(start, end) {
+          reads += 1;
+          if (reads < 3) throw new Error('媒体 Range 请求失败');
+          return video.subarray(start, end + 1);
+        },
+      };
+    },
+  };
+  const episodeCache = { async open() { return null; } };
+  const kit = makeSpawnKit({ ffmpegFor: () => ({ mode: 'success', write: mp4Data('H264'), delayMs: 1 }) });
+  const catalog = catalogOf({ retryvvc: { title: 'RetryVVC', episodes: [{ id: 'vvc3', name: 'E1' }] } });
+  await withManager({ catalog, provider, episodeCache, kit }, async ({ manager }) => {
+    const created = await manager.create({ source: 'hongguo', id: 'retryvvc', quality: '1080p', merge: false });
+    await waitUntil(() => ['done', 'failed'].includes(manager.get(created.id).status), 'VVC 分块重试结束', 5000);
+    const task = manager.get(created.id);
+    check(task.status === 'done', '瞬时 Range 失败应恢复：' + JSON.stringify(task.episodes));
+    check(reads === 3 && invalidations === 1, '应重试原分块并刷新取址一次');
+    check(qualities.length === 2 && qualities.every((quality) => quality === '1080p'), '重取地址应保持所选档位');
+  });
+});
+
 scenario('P2-11 内置下载分片临时文件名含 task id 与 runToken', async () => {
   const kit = makeSpawnKit();
   const catalog = catalogOf({ tmpname: { title: '临时分片剧', builtin: true, episodes: [{ id: 'big1', name: 'E1' }] } });
