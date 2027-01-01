@@ -229,7 +229,7 @@ export async function runCluster({ root, dataDir, concurrency, workerExec = "" }
       try { const st = fs.statSync(path.join(dataDir, "config.json")); parts.push("config:" + st.size + ":" + st.mtimeMs); } catch {}
       const dir = path.join(dataDir, "sources");
       let names = [];
-      try { names = fs.readdirSync(dir).filter((name) => name.endsWith(".js")).sort(); } catch {}
+      try { names = fs.readdirSync(dir).filter((name) => name.endsWith(".js") || name.toLowerCase().endsWith(".json")).sort(); } catch {}
       for (const name of names) {
         try { const st = fs.statSync(path.join(dir, name)); parts.push(name + ":" + st.size + ":" + st.mtimeMs); } catch {}
       }

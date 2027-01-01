@@ -1,6 +1,7 @@
 import { fork } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
+import fs from "node:fs";
 import zlib from "node:zlib";
 import { Readable, Transform, Writable } from "node:stream";
 import { pipeline } from "node:stream/promises";
@@ -24,6 +25,7 @@ const WORKER_YOUNG_MB = Math.max(8, Number(process.env.SOURCE_WORKER_MAX_YOUNG_M
 const WORKER_STACK_MB = Math.max(2, Number(process.env.SOURCE_WORKER_STACK_MB) || 4);
 const WORKER_URL = new URL("./worker.mjs", import.meta.url);
 const WORKER_ENTRY = fileURLToPath(WORKER_URL);
+const HGHUBX_WORKER_ENTRY = fileURLToPath(new URL("./hghubx-worker.mjs", import.meta.url));
 const WORKER_SOURCE_DIR = path.dirname(WORKER_ENTRY);
 
 const MB = 1024 * 1024;
@@ -367,10 +369,12 @@ export function validateMeta(code) {
 // 即使 JS 沙箱被绕过，子进程也只能读取 server/sources 下的运行层代码，无法读数据目录、
 // 环境凭据或创建子进程；主进程仅通过 IPC 执行 fetch/返回结果，并强制执行限流与限长。
 export class SourceRuntime {
-  constructor({ code, meta, file }) {
+  constructor({ code, meta, file, storageFile = null }) {
     this.code = code;
     this.meta = meta;
     this.file = file;
+    // 仅 HGhubX 源使用：dataDir/source-storage 下的源级 KV 文件；为 null 时只保留内存态（自检/临时测试）。
+    this.storageFile = storageFile;
     this.worker = null;
     this.loading = null;
     this.loadCancel = null;
@@ -402,15 +406,29 @@ export class SourceRuntime {
   startWorker() {
     if (this.disposed) return Promise.reject(fail("SOURCE_LOAD", "源已释放"));
     this.terminateWorker();
+    const isHg = Boolean(this.meta && this.meta.type === "hghubx");
+    const entry = isHg ? HGHUBX_WORKER_ENTRY : WORKER_ENTRY;
     let worker;
     try {
-      worker = fork(WORKER_ENTRY, [], {
-        execArgv: [
-          "--permission",
-          "--allow-fs-read=" + WORKER_SOURCE_DIR,
+      const permissionArgs = [
+        "--permission",
+        "--allow-fs-read=" + WORKER_SOURCE_DIR,
+      ];
+      if (isHg) {
+        permissionArgs.push("--allow-worker");
+        // HGhubX 插件宿主会同步写源级 storage（临时文件 + rename），因此仅放行固定数据目录和当前源存储文件。
+        if (this.storageFile) {
+          // rename/持久化需要目录级读写；guest 没有 fs 权限，只能通过 host.storage 读写自己的固定文件。
+          const storageDir = path.dirname(this.storageFile);
+          permissionArgs.push("--allow-fs-read=" + storageDir);
+          permissionArgs.push("--allow-fs-write=" + storageDir);
+        }
+      }
+      worker = fork(entry, [], {
+        execArgv: permissionArgs.concat([
           "--max-old-space-size=" + WORKER_OLD_MB,
           "--max-semi-space-size=" + WORKER_YOUNG_MB,
-        ],
+        ]),
         env: workerEnv(),
         serialization: "advanced",
         windowsHide: true,
@@ -549,6 +567,9 @@ export class SourceRuntime {
           file: this.file,
           heartbeatMs,
           callbackTimeoutMs: positiveIntEnv("SOURCE_TIMER_CALLBACK_TIMEOUT_MS", 5000),
+          sourceType: isHg ? "hghubx" : "js",
+          manifest: isHg ? this.meta.manifest : null,
+          storageFile: isHg ? this.storageFile : null,
         }, (error) => {
           if (error) finish(fail("SOURCE_LOAD", "源脚本加载失败: " + String((error && error.message) || error)));
         });

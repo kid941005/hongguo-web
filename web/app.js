@@ -2795,7 +2795,7 @@
       var sel = $('sourceSelect'); sel.textContent = '';
       state.sources.forEach(function (s) {
         var o = document.createElement('option'); o.value = s.id;
-        o.textContent = s.name + (s.type === 'builtin' ? '' : ' · JS') + '  v' + s.version;
+        o.textContent = s.name + (s.type === 'builtin' ? '' : (s.type === 'hghubx' ? ' · JSON' : ' · JS')) + '  v' + s.version;
         if (s.id === state.source) o.selected = true;
         sel.appendChild(o);
       });
@@ -6234,7 +6234,7 @@
     var tags = document.createElement('div'); tags.className = 'srctags';
     tags.appendChild(tag(s.builtin ? '内置' : '导入', s.builtin ? 'builtin' : 'user'));
     tags.appendChild(tag('v' + s.version, 'ver'));
-    tags.appendChild(tag(s.type === 'builtin' ? '红果解密' : 'JS 源', 'kind'));
+    tags.appendChild(tag(s.type === 'builtin' ? '红果解密' : (s.type === 'hghubx' ? 'HGhubX JSON 源' : 'JS 源'), 'kind'));
     if (s.autoUpdate) tags.appendChild(tag('自动更新', 'auto'));
     if (s.lastError) {
       var errTag = tag('更新失败', 'warn');

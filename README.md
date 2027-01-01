@@ -11,7 +11,7 @@
   <img src="docs/screenshots/home.png" alt="红果短剧网页版首页" width="90%">
 </p>
 
-<p align="center"><b>把红果短剧搬进浏览器。</b><br>一个 Docker 容器，内置红果源开箱即用，也兼容糖葫芦（THLRedGuo / CatPaw）格式的单文件 JS 源。</p>
+<p align="center"><b>把红果短剧搬进浏览器。</b><br>一个 Docker 容器，内置红果源开箱即用，也兼容糖葫芦（THLRedGuo / CatPaw）格式的单文件 JS 源和 HGhubX v1 单源 JSON 包。</p>
 
 > 仅供个人学习与自用。内容版权归各平台所有，请勿用于商业分发。
 
@@ -23,7 +23,7 @@
 
 - **开箱即用。** 一个容器、一个端口，内置红果源，不需要额外配置播放器或代理。
 - **服务端兜底。** 签名取址、CENC 分块解密、Range 转发、HLS 清单重写、VVC / HEVC 转码都在容器里完成，前端拿到标准 HLS / MP4。
-- **第三方源可扩展。** 糖葫芦格式的 JS 源直接导入；播放线路支持「直连优先 / 代理优先」，源站 CORS 或防盗链失败时自动回退本站代理。
+- **第三方源可扩展。** 糖葫芦格式的 JS 源与 HGhubX v1 单源 JSON 包直接导入；播放线路支持「直连优先 / 代理优先」，源站 CORS 或防盗链失败时自动回退本站代理。
 - **一个站点看全部。** 首页、分类、搜索、推荐、猜你喜欢、详情、选集、播放、账号、历史、收藏、追更在同一套界面里，桌面与手机共用。
 - **自托管、可加固。** 数据存 SQLite，落在宿主机目录；容器默认非 root、只读根文件系统、丢弃全部 capability。
 
@@ -32,7 +32,7 @@
 | 模块 | 能力 |
 | --- | --- |
 | 内置红果 | V5 签名取址（SM3 + x-helios / x-medusa / x-ss-stub）+ CENC 分块解密 + Range 转发；360P H.264、720P VVC、1080P HEVC；支持 HEVC 的浏览器 1080P 原片直连，其余由服务端按需转成 H.264 HLS；系列剧季表切换 |
-| JS 源 | 单文件 spider，独立 worker 线程沙箱；网页内导入 / 自检 / 删除 / 自动更新；多源聚合搜索；播放失败自动换源；直连 / 代理线路一键切换 |
+| 第三方源 | 糖葫芦单文件 JS（`spider`）与 HGhubX v1 单源 JSON（`schemaVersion` / `manifest` / `code`）均可导入；各自运行在受限子进程沙箱；网页内导入 / 自检 / 删除 / 自动更新；多源聚合搜索；播放失败自动换源；直连 / 代理线路一键切换 |
 | 发现 | 首页、分类分页、搜索、推荐（多榜单真实评分合并，可按男频 / 女频偏好重排）、猜你喜欢（协同过滤 + 相似题材 + 热门兜底）、无限滚动 |
 | 播放 | HLS 多码率切档、当前分辨率徽标、0.5×–2× 倍速、全屏、上一集 / 下一集、定时关闭（5–720 分钟或播完本剧）、换集工具栏静默、常显进度、单击暂停 / 双击全屏、失败诊断、替代源 |
 | 下载 | 详情页一键下载到 NAS（服务端后台执行，关页面不中断）；选集里每集带 ⬇ 角标可单集直下；完结剧下载全集，可合并为一个长视频；保存目录可自定义；完结后可在独立媒体库目录硬链接分集并生成 Emby / 飞牛影视可识别的 NFO，详见 [下载媒体库 NFO](docs/下载媒体库NFO.md)；任务列表看进度、取消、重试、删除、生成/刷新 NFO、直接播放成品 |
@@ -97,7 +97,7 @@ curl -s http://localhost:8787/health
 正常返回：
 
 ```json
-{"service":"hongguo-web","ok":true,"version":"0.26.1","active":"hongguo","sources":5,"accounts":true,"tokenRequired":true,"update":{"available":false,"version":""}}
+{"service":"hongguo-web","ok":true,"version":"0.27.0","active":"hongguo","sources":5,"accounts":true,"tokenRequired":true,"update":{"available":false,"version":""}}
 ```
 
 也可以跑仓库自带的冒烟脚本（健康、源列表、首页、猜你喜欢、通道探针，并在未设 `TOKEN` 的只读实例上校验 `/api/metrics` 拒绝未带或伪造 `X-Forwarded-For` 的请求）：
@@ -350,7 +350,7 @@ GitHub 未认证 API 按出口 IP 限 60 次/小时；即使走不消耗 API 配
 | 关闭官方 SDK 取址 | `HONGGUO_SDK_PLAYBACK: "0"` |
 | 允许代理内网媒体 | 同时设 `ALLOW_PRIVATE_MEDIA: "1"` 与 `MEDIA_PRIVATE_ALLOWLIST`（如 `192.168.1.20,media.example.com` 或 `.example.com`）；默认拒绝，只开总开关不配白名单仍全部拒绝（防 SSRF） |
 | 改时区 | `TZ: "Asia/Shanghai"` |
-| 固定版本 | 镜像改成 `:0.26.1` |
+| 固定版本 | 镜像改成 `:0.27.0` |
 | 保护红果同步凭据 | 可选在 compose 的 `environment` 直接设置 `HG_ACCOUNT_KEY`（32 字节随机值的 64 位 hex 或 base64url）。未设置时首次启动在 `DATA_DIR` 生成 `account.key`（0600）。该服务端主密钥用于加密已连接红果账号的登录凭据，请随数据目录一并备份，不要提交到公开仓库；更换前先断开旧连接，密钥丢失或更换后旧密文无法解密，只能恢复原密钥或清除旧连接后重新扫码 |
 | 开启在线热更新 | 设置 → 系统设置；补丁源默认取镜像内 `UPDATE_REPO` 指向的 GitHub Releases |
 
@@ -559,8 +559,8 @@ ffmpeg 可用性、硬编码器（QSV/VAAPI/NVENC）探测均为异步单飞（�
 
 - 顶栏「源」→「目前数据源」切换；管理面板可查看版本 / 类型 / 是否使用中，一键启用。
 - 「自检」做连通性检查；Shift 点击内置红果会真实取流校验首块 ftyp。
-- 「＋ 新增」粘贴 HTTPS 源地址或 JS 源码；导入后先跑一次 home 自检，失败不保存。
-- 有 HTTPS 上游地址的 JS 源可开自动更新（默认关闭，需显式开启）；更新失败保留旧版本并记录原因。
+- 「＋ 新增」粘贴 HTTPS 源地址、JS 源码或 HGhubX v1 JSON 包；导入后先跑一次 home 自检，失败不保存。
+- 有 HTTPS 上游地址的第三方源可开自动更新（默认关闭，需显式开启）；更新失败保留旧版本并记录原因。
 
 ### PWA、快捷键与深链
 
@@ -591,7 +591,7 @@ Chrome / Edge 地址栏会出现「安装」；手机浏览器「添加到主屏
 
 ## 自定义 JS 源
 
-源是单个 `.js` 文件，声明一个全局 `spider` 对象。每个源跑在独立的 `worker_threads` 线程里（默认 64MB 内存上限），只通过消息通道拿到 `fetch`，碰不到 `require` / `process` / 文件系统等 Node API。
+源是单个 `.js` 文件，声明一个全局 `spider` 对象。每个源跑在独立受限子进程的 `vm` 沙箱里（默认 64MB 内存上限），只通过消息通道拿到 `fetch`，碰不到 `require` / `process` / 文件系统等 Node API。
 
 ```js
 var spider = {
@@ -650,6 +650,16 @@ var spider = {
 - 分页建议返回 `pagecount: hasMore ? page + 1 : page` 并明确 `hasMore`；写死 `page + 1` 会让前端无限翻页。
 - 可选实现 feed / rankings / recommendations / rankingBoards / seriesSeasons / danmaku 等；目前对 JS 源只调用核心方法。
 - 不得 import / require，不得访问 Node 内置模块或文件系统。
+
+## 自定义 HGhubX JSON 源
+
+也可以直接导入 **HGhubX v1 单源 JSON 包**：顶层为 `{ schemaVersion: 1, manifest: { id, name, version, apiVersion: "1", runtime: { kind: "quickjs", entry: "inline" }, catalog, network, capabilities }, code: "<内联插件 JS>" }`。插件用 `module.exports = { home, category, search, detail, playback, ... }` 导出方法，通过宿主 `host.fetch` / `host.fetchAsync` / `host.storage` / `host.crypto` / `host.htmlQuery` 访问网络与运算。
+
+- 网页「源管理 → ＋ 新增」粘贴完整 JSON 或填 HTTPS 直链即可；导入后先校验包并调用 `home` 自检，失败不保存。文件存为 `DATA_DIR/sources/<manifest.id>.json`，管理列表显示「HGhubX JSON 源」。
+- 运行在独立子进程 + `vm` 插件线程：guest 无 Node `require` / `fs` / `process` / 直接网络权限，只能通过受限 `host` 桥访问 `manifest.network.origins` / `publishOrigins` 白名单内的 HTTPS 地址；同步 `host.fetch` 由主线程转发。
+- `host.crypto` 支持常用哈希/HMAC/AES-GCM/压缩/编码，以及社区黄果边缘协议用到的 ECDH P-256 + HKDF 派生；`host.storage` 持久化到 `DATA_DIR/source-storage/<id>.json`，移除源时清理。
+- 当前适配首页、分类、搜索、详情、播放五类核心能力；`host.auth.token` 固定为空，未实现 HGhubX 账号登录、Cookie Jar、浏览器渲染与发帖/话题等扩展界面；插件 `playback` 需返回可直连的 `video_url` / `streams.main` 等 URL。
+- 完整格式、host API、映射关系与已验证边界见 [HGhubX v1 JSON 源兼容说明](docs/HGhubX源格式.md)。
 
 ## HTTP API
 
@@ -757,7 +767,7 @@ hongguo-web/
 │  ├─ provider.mjs                  # 内置红果取流编排 + 熔断
 │  ├─ official.mjs                  # V5 签名取址、设备身份、档位解析
 │  ├─ vendor/hongguo.cjs            # 红果解析核心（drpys 派生，GPL）
-│  ├─ catalog.mjs                   # 内置源与 JS 源归一成同一套 API
+│  ├─ catalog.mjs                   # 内置源与第三方 JS / HGhubX JSON 源归一成同一套 API
 │  ├─ card-meta.mjs                 # 卡片元数据缓存、详情回填与 HEIC 封面规范化
 │  ├─ media.mjs                     # /api/media 透传 + /api/hls 重写
 │  ├─ stream.mjs                    # /api/stream 解密流（Range、并发、去重）
@@ -773,7 +783,7 @@ hongguo-web/
 │  ├─ LICENSE-APACHE-2.0.txt / NOTICE-ACCOUNT-*.md # 签名移植的完整许可、来源、修改与设备注册来源说明
 │  ├─ nfo.mjs / downloads.mjs        # 下载与媒体库：标准 NFO 生成、硬链接分集、媒体库刷新
 │  ├─ selftest.mjs                  # 离线自测（1253 断言）
-│  ├─ tests/                        # 专项回归（38 套，含 account-*、NFO 与前端抽取回归）
+│  ├─ tests/                        # 专项回归（含 hghubx-runtime、account-*、NFO 与前端抽取回归）
 │  └─ scripts/smoke.mjs             # 发布冒烟
 ├─ scripts/                         # make-update-manifest.mjs / make-factory.mjs（补丁包 / 出厂基线）
 ├─ sources/builtin/                 # qimao / xifan / xingya / niuniu
@@ -826,6 +836,7 @@ hongguo-web/
 
 最新发布见 [Releases](https://github.com/kid941005/hongguo-web/releases)。main 对应 `:edge`；正式版本打 v* 标签，推送 `:版本号`，仅最高已发布版本额外推进 `:latest`（重跑旧 tag 不会让 `:latest` 倒退）。
 
+- **v0.27.0**：新增 HGhubX v1 单源 JSON 包直接导入与运行支持。`schemaVersion:1` 的 `{manifest,code}` 包可通过源管理粘贴或 HTTPS 地址安装，先校验并自检后保存为 `DATA_DIR/sources/<id>.json`；在独立受限子进程的 `worker_threads` + `vm` 中运行内联插件，提供同步/异步 `host.fetch`、HTTPS 来源白名单转发、持久 `host.storage`、`host.htmlQuery` 与 `host.crypto`（哈希、HMAC、AES、压缩、编码及 ECDH P-256 + HKDF），并将插件的 `home` / `category` / `search` / `detail` / `playback` 映射到现有目录与播放链路。支持 `.json` 源扫描、更新、自动更新开关、移除及源存储清理，网页源管理显示「HGhubX JSON 源」。新增 `server/tests/hghubx-runtime.test.mjs`；selftest 1253 assertions。当前覆盖核心目录与播放，`host.auth.token` 为空，未实现账号登录、Cookie Jar、浏览器渲染及 `decrypt` / `playlist` 扩展；真实在线验证通过 ffzyapi 包，其他公开包受上游超时未完成在线验证。
 - **v0.26.1**：修复 #54 换集或自动连播下一集后倍速回退到 1.0×。`applyRate` 现在同步写入 `defaultPlaybackRate` 与 `playbackRate`，避免浏览器加载新源时按默认 1.0× 复位；300ms 防抖仅在用户手动选择倍速时生效，不再被换集初始化误触发而拦掉早期补写事件；`playing` 后 400ms 再做一次延迟复核，覆盖 Safari 起播后延迟复位。selftest 1253 assertions。
 - **v0.26.0**：修复官方高清档在 V5 无模型时的降级，并将内置 JS 源纳入 OTA。官方取址保留现有 V5 主链，新增对齐上游 player 签名族的单集 GET 兜底；仅在 V5 无可用模型时调用一次，成功沿用现有五档清晰度与密钥派生，失败不阻断旧降级链。签名与响应解析新增回归（含真实接口强制兜底，取址验证不含整集播放）。OTA 签名补丁与出厂基线现在包含 `sources/builtin/*.js`，启动/多进程运行时自动改读运行层内置源并保留用户显式自定义的 `SOURCES_DIR`，内置源可随补丁更新、回滚与恢复出厂。首次启用内置源热更需要先运行包含新白名单的镜像；内置源仍不参与源自身的自动更新调度。
 - **v0.25.0**：修复牛牛短剧源与发布/部署版本跟随。牛牛源迁移到现行 CSJ 上游并更新列表、分类、搜索、详情与播放解析；健康检查在首页成功但无条目时不再报乐观的可用状态；前端错误空态去掉重复的“重试”，保留明确重试按钮与 toast。部署方面，compose 默认使用 `pull_policy: always`，每次 `docker compose up -d` 核对远端最新镜像，不再长期复用本机缓存的旧 `:latest`；OTA 仍只改运行层，不替代镜像升级。CI 改用 `scripts/resolve-image-tags.sh` 读取已发布稳定 Releases，只有最高版本推进 `:latest`，重跑旧 tag 不会让别名倒退；`Dockerfile` 的 `FROM` 保持官方 Node 基座，应用 `APP_VERSION` 仍由每次发布的 tag 注入。selftest 1215 assertions，36 套专项回归通过。

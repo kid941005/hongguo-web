@@ -458,12 +458,12 @@
 
 <div id="importModal" class="modal hidden">
   <div class="modal-box">
-    <h3>导入数据源（糖葫芦 / CatPawOpen 风格）</h3>
-    <p class="hint">粘贴单个 .js 源码，或填写可直链下载的 URL。脚本需含 spider 对象与 id/name 元信息，接口约定与糖葫芦一致（home / category / detail / search / play）。</p>
+    <h3>导入数据源（JS / HGhubX JSON）</h3>
+    <p class="hint">粘贴源码/JSON，或填写可直链下载的 URL。支持糖葫芦（CatPawOpen）风格的单个 <code>.js</code> 源（spider 对象），以及 HGhubX v1 单源 JSON 包（<code>schemaVersion: 1</code>，含 <code>manifest</code> 与内联 <code>code</code>）。导入后先跑一次自检，失败不保存。</p>
     <label class="lbl">源地址 URL（可选）</label>
-    <input id="impUrl" class="input" placeholder="https://…/xxx.js" />
+    <input id="impUrl" class="input" placeholder="https://…/source.js 或 https://…/source.json" />
     <label class="lbl">源源码（URL 为空时使用）</label>
-    <textarea id="impCode" class="input code" rows="10" placeholder="var spider = { id: '...', name: '...', ... }"></textarea>
+    <textarea id="impCode" class="input code" rows="10" placeholder="var spider = { id: '...', name: '...', ... }&#10;或 HGhubX v1 JSON：{&quot;schemaVersion&quot;:1,&quot;manifest&quot;:{...},&quot;code&quot;:&quot;...&quot;}"></textarea>
     <div class="modal-actions">
       <button id="btnImpCancel" class="btn ghost">取消</button>
       <button id="btnImpOk" class="btn">导入</button>
@@ -475,7 +475,7 @@
 <div id="manageModal" class="modal hidden">
   <div class="modal-box wide">
     <h3>数据源管理</h3>
-    <p class="hint">内置源随镜像与 OTA 补丁发布，不可删除；导入的 JS 源存放在数据卷 <code>/app/data/sources</code> 里，重建容器不丢。导入的 JS 源默认不自动更新，显式开启后才会检查上游；更新失败会保留旧版本。</p>
+    <p class="hint">内置源随镜像与 OTA 补丁发布，不可删除；导入的 JS / HGhubX JSON 源存放在数据卷 <code>/app/data/sources</code> 里，重建容器不丢。导入的第三方源默认不自动更新，显式开启后才会检查上游；更新失败会保留旧版本。</p>
     <div id="srcList" class="srclist"></div>
     <div class="modal-actions">
       <button id="btnCheckUpdates" class="btn ghost">检查源更新</button>

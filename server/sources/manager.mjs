@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
 import { SourceRuntime, parseMeta, validateMeta, readResponseLimited } from "./runtime.mjs";
+import { parseHgPackage, looksLikeHgPackage } from "./hghubx.mjs";
 import { fail } from "../errors.mjs";
 import { safeFetch, PRIVATE_FETCH_ALLOWED } from "../net.mjs";
 
@@ -53,6 +54,17 @@ export function isTrustedUpdateUrl(updateUrl, finalUrl) {
 // 旧版本磁盘状态里可能残留 autoUpdate:true 而没有显式标记，这里一律按关闭处理。
 function autoUpdateEnabled(saved) {
   return Boolean(saved) && saved.autoUpdate === true && saved.autoUpdateExplicit === true;
+}
+
+// 统一校验第三方源文本：以 { 开头按 HGhubX v1 JSON 包解析，否则按糖葫芦风格 JS 源校验。
+function validateAnySource(source) {
+  if (looksLikeHgPackage(source)) {
+    const parsed = parseHgPackage(source);
+    if (!parsed.ok) return { meta: { id: "", name: "", version: "", type: "hghubx" }, problems: parsed.problems };
+    return { meta: { ...parsed.meta, type: "hghubx", manifest: parsed.manifest }, problems: [] };
+  }
+  const checked = validateMeta(source);
+  return { meta: { ...checked.meta, type: "js" }, problems: checked.problems };
 }
 
 function safeFileName(id) {
@@ -126,6 +138,7 @@ export class SourceManager {
     this.builtinDir = builtinDir;
     this.dataDir = dataDir;
     this.userDir = path.join(dataDir, "sources");
+    this.storageDir = path.join(dataDir, "source-storage");
     this.configPath = path.join(dataDir, "config.json");
     this.statePath = path.join(dataDir, STATE_FILE);
     this.registry = new Map();
@@ -135,6 +148,7 @@ export class SourceManager {
     this.updateAllPromise = null;
     this.autoUpdateTimers = [];
     fs.mkdirSync(this.userDir, { recursive: true });
+    fs.mkdirSync(this.storageDir, { recursive: true });
     this.scan();
   }
 
@@ -252,28 +266,37 @@ export class SourceManager {
       let names = [];
       try { names = fs.readdirSync(directory); } catch { return; }
       for (const name of names) {
-        if (!name.endsWith(".js")) continue;
+        const isJson = name.toLowerCase().endsWith(".json");
+        if (!isJson && !name.endsWith(".js")) continue;
         const file = path.join(directory, name);
-        let code = "";
-        try { code = fs.readFileSync(file, "utf8"); } catch { continue; }
-        const meta = parseMeta(code);
-        if (!meta.id || !/^[\w.\-]{1,64}$/.test(meta.id)) continue;
-        const entry = {
-          id: meta.id,
-          name: meta.name || meta.id,
-          version: meta.version || "",
-          // 目录缓存用内容指纹判定源是否已变化（同版本覆盖安装也能立即失效）。
-          contentHash: sha256(code).slice(0, 24),
-          type: "js",
-          builtin,
-          file,
-          hasCategories: true,
-          updateUrl: meta.updateUrl || "",
-        };
+        let text = "";
+        try { text = fs.readFileSync(file, "utf8"); } catch { continue; }
+        let entry = null;
+        if (isJson) {
+          // HGhubX v1 单源包：文件内容是 JSON（schemaVersion/manifest/code），运行的是内联 code。
+          const parsed = parseHgPackage(text);
+          if (!parsed.ok) continue;
+          const meta = parsed.meta;
+          entry = {
+            id: meta.id, name: meta.name, version: meta.version,
+            contentHash: sha256(text).slice(0, 24),
+            type: "hghubx", builtin, file, manifest: parsed.manifest,
+            hasCategories: parsed.manifest.catalog.channels.length > 0,
+            updateUrl: meta.updateUrl || "",
+          };
+        } else {
+          const meta = parseMeta(text);
+          if (!meta.id || !/^[\w.\-]{1,64}$/.test(meta.id)) continue;
+          entry = {
+            id: meta.id, name: meta.name || meta.id, version: meta.version || "",
+            contentHash: sha256(text).slice(0, 24),
+            type: "js", builtin, file, hasCategories: true, updateUrl: meta.updateUrl || "",
+          };
+        }
         // 内置源优先：同 id 的用户文件会被忽略（install 也不允许覆盖内置），
         // 否则 registry 会保留 type="builtin" 却指向用户文件，形成永远走不到的死分支。
-        if (registry.has(meta.id)) continue;
-        registry.set(meta.id, entry);
+        if (registry.has(entry.id)) continue;
+        registry.set(entry.id, entry);
       }
     };
 
@@ -293,16 +316,41 @@ export class SourceManager {
     return this.registry.get(id || this.activeId) || null;
   }
 
+  isExternal(entry) {
+    return Boolean(entry) && !entry.builtin && (entry.type === "js" || entry.type === "hghubx");
+  }
+
+  storagePath(id) {
+    return path.join(this.storageDir, safeFileName(id) + ".json");
+  }
+
   runtime(id) {
     const entry = this.get(id);
-    if (!entry || entry.type !== "js") return null;
+    // 可运行源包括用户 JS、用户 HGhubX JSON，以及内置目录里的 JS 源（如 qimao/xifan）；
+    // isExternal 只用于“可安装/可更新/可移除”的判断，不能用来限制内置 JS 的运行。
+    if (!entry || (entry.type !== "js" && entry.type !== "hghubx")) return null;
     // 缓存键一律用 entry.id：get(id) 在 id 为空时会回落到 activeId，
     // 用原始 id 当键会缓存成 undefined 槽位，切源后既不命中也不释放（review S15）。
     const key = entry.id;
     let runtime = this.runtimes.get(key);
-    if (!runtime || runtime.file !== entry.file) {
-      if (runtime) this.disposeRuntime(key);
-      runtime = new SourceRuntime({ code: fs.readFileSync(entry.file, "utf8"), meta: entry, file: entry.file });
+    if (runtime && runtime.file !== entry.file) {
+      this.disposeRuntime(key);
+      runtime = null;
+    }
+    if (!runtime) {
+      const text = fs.readFileSync(entry.file, "utf8");
+      if (entry.type === "hghubx") {
+        const parsed = parseHgPackage(text);
+        if (!parsed.ok) throw fail("SOURCE_LOAD", "HGhubX 源包解析失败: " + parsed.problems.join("；"));
+        runtime = new SourceRuntime({
+          code: parsed.code,
+          meta: { ...parsed.meta, type: "hghubx", manifest: parsed.manifest },
+          file: entry.file,
+          storageFile: this.storagePath(entry.id),
+        });
+      } else {
+        runtime = new SourceRuntime({ code: text, meta: entry, file: entry.file });
+      }
       this.runtimes.set(key, runtime);
     }
     return runtime;
@@ -432,7 +480,15 @@ export class SourceManager {
   }
 
   async selfTest(code, meta, file) {
-    const runtime = new SourceRuntime({ code, meta, file });
+    let runtime;
+    if (meta && meta.type === "hghubx") {
+      const parsed = parseHgPackage(code);
+      if (!parsed.ok) throw fail("INVALID_SOURCE", parsed.problems.join("；"));
+      // 自检只用内存态 storage（不写用户数据卷），安装成功后的正式运行才绑定源级持久存储。
+      runtime = new SourceRuntime({ code: parsed.code, meta: { ...parsed.meta, type: "hghubx", manifest: parsed.manifest }, file });
+    } else {
+      runtime = new SourceRuntime({ code, meta, file });
+    }
     try {
       await runtime.call("home", [{}, false], SELF_TEST_TIMEOUT);
     } finally {
@@ -625,13 +681,16 @@ export class SourceManager {
     const source = code || (url ? await this.download(url) : "");
     if (!source) throw fail("BAD_INPUT", "请提供源代码或下载地址");
     if (Buffer.byteLength(source, "utf8") > MAX_SOURCE_BYTES) throw fail("TOO_BIG", "源文件不能超过 2 MB");
-    const { meta, problems } = validateMeta(source);
+    const { meta, problems } = validateAnySource(source);
     if (problems.length) throw fail("INVALID_SOURCE", problems.join("；"));
     const existing = this.get(meta.id);
     if (existing && existing.builtin) throw fail("PROTECTED", "内置源不能覆盖，请换一个 id");
+    if (existing && !existing.builtin && existing.type !== meta.type) {
+      throw fail("INVALID_SOURCE", "已存在同 id 的另一类型源，请先移除旧源: " + meta.id);
+    }
     // 读取旧源码用于备份；读失败（非 ENOENT）时拒绝安装，绝不在无法备份时覆盖旧源。
     let previous = null;
-    let targetFile = path.join(this.userDir, safeFileName(meta.id) + ".js");
+    let targetFile = path.join(this.userDir, safeFileName(meta.id) + (meta.type === "hghubx" ? ".json" : ".js"));
     if (existing && !existing.builtin) {
       targetFile = existing.file;
       try { previous = fs.readFileSync(existing.file, "utf8"); }
@@ -676,7 +735,7 @@ export class SourceManager {
 
   async checkUpdate(id, { force = false } = {}) {
     const entry = this.get(id);
-    if (!entry || entry.type !== "js") throw fail("NOT_JS", "不是 JS 源: " + id);
+    if (!this.isExternal(entry)) throw fail("NOT_JS", "不是第三方源: " + id);
     // 内置源随镜像与 OTA 补丁发布，更新只会写进永不生效的 data/sources 副本；直接拒绝。
     if (entry.builtin) throw fail("PROTECTED", "内置源不能自动更新: " + id);
     const saved = this.stateFor(id) || {};
@@ -697,8 +756,9 @@ export class SourceManager {
         return { id, status: "not-modified", version: entry.version };
       }
 
-      const { meta, problems } = validateMeta(fetched.text);
+      const { meta, problems } = validateAnySource(fetched.text);
       if (problems.length) throw fail("INVALID_SOURCE", "上游源不可用: " + problems.join("；"));
+      if (meta.type !== entry.type) throw fail("INVALID_SOURCE", "上游源类型与已安装源不一致");
       if (meta.id !== entry.id) throw fail("INVALID_SOURCE", "上游源 id 不一致: " + meta.id);
       const localVersion = String(entry.version || "");
       const nextVersion = String(meta.version || "");
@@ -738,7 +798,7 @@ export class SourceManager {
           throw failure;
         }
       }
-      const targetMeta = { id: entry.id, name: meta.name || entry.name, version: nextVersion };
+      const targetMeta = { ...meta, id: entry.id, name: meta.name || entry.name, version: nextVersion };
       await this.stageAndCommitSource({
         id: entry.id, source: fetched.text, meta: targetMeta, targetFile: entry.file,
         previous, hadPrevious: previous !== null, operation: "update",
@@ -783,7 +843,7 @@ export class SourceManager {
     const state = this.readState();
     const ids = [];
     for (const entry of this.registry.values()) {
-      if (entry.type !== "js" || entry.builtin) continue;
+      if (!this.isExternal(entry)) continue;
       const saved = state[entry.id] || {};
       if (!autoUpdateEnabled(saved)) continue;
       if (!(saved.url || entry.updateUrl)) continue;
@@ -833,7 +893,7 @@ export class SourceManager {
 
   setAutoUpdate(id, enabled) {
     const entry = this.get(id);
-    if (!entry || entry.type !== "js") throw fail("NOT_JS", "不是 JS 源: " + id);
+    if (!this.isExternal(entry)) throw fail("NOT_JS", "不是第三方源: " + id);
     const saved = this.stateFor(id) || {};
     const updateUrl = String(saved.url || entry.updateUrl || "").trim();
     if (!updateUrl) throw fail("BAD_INPUT", "该源没有配置上游地址");
@@ -866,6 +926,10 @@ export class SourceManager {
       }
     }
     this.disposeRuntime(entry.id);
+    if (entry.type === "hghubx") {
+      // 源移除后清理其源级 storage，避免同 id 重装时继承旧凭据/缓存。
+      try { fs.unlinkSync(this.storagePath(entry.id)); } catch (error) { if (!isMissing(error)) console.error(JSON.stringify({ event: "source_storage_cleanup_failed", id: entry.id, message: errorText(error) })); }
+    }
     let stateError = null;
     try { this.deleteState(entry.id); } catch (error) { stateError = error; }
     if (stateError) {
