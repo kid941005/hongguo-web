@@ -337,6 +337,7 @@ await test("CI: release job 仅 push 的 v* tag、needs [verify, image]、enviro
   assert.match(b, /permissions:\s*\n\s+contents: write\b/);
   assert.doesNotMatch(b, /packages: write/);
   assert.match(b, /scripts\/make-update-manifest\.mjs/);
+  assert.match(b, /scripts\/make-full-package\.mjs/, "release 必须生成每版完整出厂包");
   assert.match(b, /gh release upload/);
   assert.match(b, /gh release create/);
   assert.match(b, /OTA_SIGNING_KEY/);
@@ -374,7 +375,9 @@ await test("CI: 已存在 Release 禁止 --clobber；下载已发布资产比对
   assert.match(code, /已发布资产一致，跳过/);
   assert.ok(code.indexOf("已发布资产一致，跳过") < code.indexOf("gh release upload"), "必须先完成全部摘要校验再补传缺失资产");
   assert.match(code, /gh release upload "\$\{tag\}" \$\{missing\}/);
-  assert.match(code, /gh release create "\$\{tag\}" "\$\{patch\}" "\$\{manifest\}"/);
+  assert.match(code, /gh release create "\$\{tag\}" "\$\{patch\}" "\$\{manifest\}" "\$\{full\}"/);
+  assert.match(code, /full="dist\/hongguo-web-full-\$\{VERSION\}\.tar\.gz"/, "完整包资产必须进入不可变校验与发布清单");
+  assert.equal((code.match(/for f in "\$\{patch\}" "\$\{manifest\}" "\$\{full\}"; do/g) || []).length, 2, "存在性检查与已发布资产校验都必须包含完整包");
 });
 
 await test("F07: 基础 compose.yaml 不映射 GPU 设备、默认 x264、TOKEN 非空占位、无环境文件/变量插值、端口只绑回环", () => {

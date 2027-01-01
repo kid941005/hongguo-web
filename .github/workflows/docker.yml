@@ -205,13 +205,16 @@ jobs:
             echo "生产部署请用上面的 @sha256 digest 固定镜像；:latest / :edge 只是可变别名。"
           } >> "$GITHUB_STEP_SUMMARY"
 
-  # tag 构建额外产出「轻量热更新补丁」：web/、server/ 与 sources/builtin/*.js 运行文件的 tar.gz + 清单，
-  # 客户端在「系统设置 → 轻量热更新」里检查、下载、校验并应用。edge 构建不发补丁。
+  # tag 构建额外产出两类正式资产：
+  #   1) 完整出厂包 hongguo-web-full-<版本>.tar.gz：全部 git 跟踪源码/配置/测试/文档 + 版本元数据与本地构建配置；
+  #      任意一版都能据此重建同版本镜像，APP_VERSION 同时写进镜像与 /app/.factory 出厂基线。
+  #   2) 轻量热更新补丁 hongguo-web-patch-<版本>.tar.gz + update-manifest.json：客户端在「系统设置 → 轻量热更新」里使用。
+  # edge 构建不发补丁，也不创建 Release。
   # 只有本 job 持有 contents: write（创建 GitHub Release 并上传 OTA 资产）与 OTA 签名密钥。
   # environment: ota-release 让管理员在仓库 Settings → Environments 配置 required reviewers / 部署限制；
   # 未配置时 GitHub 会隐式创建无保护的同名环境（不会自动有审批），所以必须由管理员显式创建并配置。
   release:
-    name: Publish OTA patch (tag only)
+    name: Publish full package and OTA patch (tag only)
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     needs: [verify, image]
     runs-on: ubuntu-latest
@@ -275,6 +278,40 @@ jobs:
             "$NODE_IMAGE" \
             node scripts/make-update-manifest.mjs --version "${version}" --out dist
 
+      - name: Build full release package
+        env:
+          NODE_IMAGE: node:22.22.2-trixie-slim@sha256:55931e785da6feb47a9ed9ee54093b7710f3cbab9962708e5c4c9b5318c66451
+          REF_NAME: ${{ github.ref_name }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          set -eu
+          version="${REF_NAME#v}"
+          # 与补丁使用同一份版本白名单；完整包同样只接受纯 x.y.z。
+          if [ "$(printf '%s' "${version}" | wc -l | tr -d ' ')" -ne 0 ]; then
+            echo "完整包版本号不能包含换行: ${REF_NAME}" >&2
+            exit 1
+          fi
+          if ! printf '%s' "${version}" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "完整包版本号必须是纯 x.y.z: ${REF_NAME}" >&2
+            exit 1
+          fi
+          mkdir -p dist
+          commit="$(git rev-parse HEAD)"
+          epoch="$(git show -s --format=%ct "${commit}")"
+          # 固定 Node 容器里没有 git：由宿主 runner 的 git 给出跟踪文件清单、提交与提交时间。
+          git ls-files -z > dist/full-package-files.nul
+          docker run --rm \
+            -v "$GITHUB_WORKSPACE:/w" \
+            -w /w \
+            "$NODE_IMAGE" \
+            node scripts/make-full-package.mjs \
+              --version "${version}" \
+              --repository "${REPOSITORY}" \
+              --commit "${commit}" \
+              --source-date-epoch "${epoch}" \
+              --files-from dist/full-package-files.nul \
+              --out dist
+
       - name: Publish update assets to release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -293,7 +330,8 @@ jobs:
           tag="v${VERSION}"
           patch="dist/hongguo-web-patch-${VERSION}.tar.gz"
           manifest="dist/update-manifest.json"
-          for f in "${patch}" "${manifest}"; do
+          full="dist/hongguo-web-full-${VERSION}.tar.gz"
+          for f in "${patch}" "${manifest}" "${full}"; do
             if [ ! -f "${f}" ]; then
               echo "缺少待发布资产: ${f}" >&2
               exit 1
@@ -309,7 +347,7 @@ jobs:
             existing_dir="$(mktemp -d)"
             trap 'rm -rf "${existing_dir}"' EXIT
             missing=""
-            for f in "${patch}" "${manifest}"; do
+            for f in "${patch}" "${manifest}" "${full}"; do
               name="$(basename "${f}")"
               if gh release download "${tag}" --pattern "${name}" --dir "${existing_dir}" >/dev/null 2>&1 && [ -f "${existing_dir}/${name}" ]; then
                 local_sha="$(sha256sum "${f}" | awk '{print $1}')"
@@ -329,6 +367,6 @@ jobs:
               gh release upload "${tag}" ${missing}
             fi
           else
-            gh release create "${tag}" "${patch}" "${manifest}" \
+            gh release create "${tag}" "${patch}" "${manifest}" "${full}" \
               --title "v${VERSION}" --generate-notes
           fi

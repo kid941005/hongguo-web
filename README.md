@@ -97,7 +97,7 @@ curl -s http://localhost:8787/health
 正常返回：
 
 ```json
-{"service":"hongguo-web","ok":true,"version":"0.27.0","active":"hongguo","sources":5,"accounts":true,"tokenRequired":true,"update":{"available":false,"version":""}}
+{"service":"hongguo-web","ok":true,"version":"0.28.0","active":"hongguo","sources":5,"accounts":true,"tokenRequired":true,"update":{"available":false,"version":""}}
 ```
 
 也可以跑仓库自带的冒烟脚本（健康、源列表、首页、猜你喜欢、通道探针，并在未设 `TOKEN` 的只读实例上校验 `/api/metrics` 拒绝未带或伪造 `X-Forwarded-For` 的请求）：
@@ -160,6 +160,21 @@ rm -rf ./hongguo-data                         # 彻底清空数据（账号/历�
 **并发与不可变发布**：工作流顶层 `concurrency` 按 `github.ref` 分组且 `cancel-in-progress: false`（同一 ref 串行、不取消进行中的运行，不同 ref 可并行）；`release` job 另有全局互斥组 `ota-release`（同样不取消进行中）。已存在的 Release 资产禁止覆盖：CI 会下载已发布资产并与本次构建产物比对 SHA-256，完全一致则跳过并成功，不一致则失败退出并保留旧资产（必须提升版本号重新发布）；只有缺失的资产才补传，全程不使用 `--clobber`。
 
 > 用 digest 固定是刻意锁定某个已验收镜像，不会自动跟随最新发布；要升级时把 digest 换成新版本 image job 输出的摘要。日常跟随最新版请用仓库默认的 `:latest` 与 `pull_policy: always`。
+
+### 用完整出厂包本地构建
+
+每个正式 `v*` Release 除 OTA 补丁外，还附带 `hongguo-web-full-<版本>.tar.gz` **完整出厂包**（不是热更新输入，不能上传到 OTA）。它包含该版本全部 git 跟踪的源码、测试、文档、部署配置，以及按版本生成的 `release.json`（记录 tag、提交、提交时间）和 `compose.release.yaml`（本地构建覆盖配置）。
+
+```bash
+tar -xzf hongguo-web-full-0.28.0.tar.gz
+cd hongguo-web-0.28.0
+# 先把 compose.yaml 里的 TOKEN 改成自己的长随机口令（host 模式改 compose.host.yaml）
+docker compose -f compose.yaml -f compose.release.yaml up -d --build
+# host 网络：docker compose -f compose.host.yaml -f compose.release.yaml up -d --build
+# 需要核显硬编再追加：-f compose.gpu.yaml
+```
+
+`compose.release.yaml` 将镜像设为本地构建的 `hongguo-web:<版本>`（`pull_policy: never`），并把 `APP_VERSION=<版本>`、`UPDATE_REPO=<owner/repo>` 作为构建参数传入；因此构建出的镜像与 `/app/.factory` 出厂基线都标记为该版本，可完全脱离补丁独立运行，也可继续接收后续 OTA 补丁。完整包是从源码重建，不保证镜像 digest 与 CI 预构建镜像逐字节相同；要直接使用 CI 已验证的镜像，请用上方现成镜像或 digest。归档生成是确定性的：同一提交、版本、仓库与提交时间得到相同归档字节。
 
 ### 不克隆代码
 
@@ -261,20 +276,33 @@ docker run -d --name hongguo-web -p 127.0.0.1:8787:8787 -e PORT=8787 -e HOST=0.0
 
 窗口与间隔可在设置页修改：时段按整点设置（0–23 点，开始与结束相同表示全天，结束早于开始表示延续到次日），默认 03:00–06:00；检查间隔支持 15–1440 分钟的任意整数，默认 360 分钟。自动应用前会复核活跃播放流与转码任务，有任务时延后而不打断观看。
 
-### 发布补丁（维护者）
+### 发布完整出厂包与补丁（维护者）
 
-CI 在 push `v*` 标签（且 tag 指向的提交已合并进 `origin/main`）时自动完成：只读校验 → 构建并推送镜像（注入 `APP_VERSION`、`UPDATE_REPO`，并在 job Summary 输出不可变 digest）→ 在 `ota-release` 环境中生成 `dist/hongguo-web-patch-<版本>.tar.gz` 与 `update-manifest.json` → 创建同名 GitHub Release 并上传。**已发布的 Release 资产不可变**：Release 已存在时 CI 逐资产下载并比对 SHA-256，完全一致则跳过并成功，不一致则失败退出并保留旧资产，绝不使用 `--clobber`；只有缺失的资产才补传（同样不带 `--clobber`）。
+CI 在 push `v*` 标签（且 tag 指向的提交已合并进 `origin/main`）时自动完成：只读校验 → 构建并推送镜像（注入 `APP_VERSION`、`UPDATE_REPO`，并在 job Summary 输出不可变 digest）→ 在 `ota-release` 环境中生成三项资产 → 创建同名 GitHub Release 并上传：
 
-手动发布同样禁止覆盖已发布资产（先 `gh release view v<版本>` 确认不存在，再创建）：
+| 资产 | 用途 |
+| --- | --- |
+| `hongguo-web-full-<版本>.tar.gz` | **完整出厂包**。该版本全部 git 跟踪的源码、测试、文档与部署配置，加上生成的 `release.json`、`compose.release.yaml`。用于本地重建同版本出厂镜像，长期归档与审计。 |
+| `hongguo-web-patch-<版本>.tar.gz` | OTA 轻量热更新补丁，只含运行文件。 |
+| `update-manifest.json` | OTA 清单（含文件哈希与 Ed25519 签名），与上面的补丁配套。 |
+
+完整包与补丁分工不同：完整包是**每版都可独立构建、独立作为出厂版本**的来源快照（构建时注入该版本 `APP_VERSION`，见「用完整出厂包本地构建」）；它不是 OTA 输入，不要上传到「手动离线更新」。OTA 补丁只覆盖可写运行层，仍需从对应版本或更新版本的镜像运行，不能代替升级镜像。
+
+**已发布的 Release 资产不可变**：Release 已存在时 CI 逐资产（完整包、补丁、清单）下载并比对 SHA-256，完全一致则跳过并成功，不一致则失败退出并保留旧资产，绝不使用 `--clobber`；只有缺失的资产才补传（同样不带 `--clobber`）。v0.28.0 之前的 tag 提交不含完整包生成步骤，历史版本如需补发，须按该 tag 的源码手动生成后再作为缺失资产上传，不要覆盖任何已有资产。
+
+手动发布时先在干净的仓库检出上生成完整包与补丁，再创建 Release（签名私钥通过 `OTA_SIGNING_KEY` 环境变量提供，不要写进命令历史或仓库）：
 
 ```bash
-node scripts/make-update-manifest.mjs --version 0.16.0 --out dist
-gh release create v0.16.0 dist/hongguo-web-patch-0.16.0.tar.gz dist/update-manifest.json --title "v0.16.0" --generate-notes
+node scripts/make-full-package.mjs --version 0.28.0 --repository kid941005/hongguo-web --out dist
+node scripts/make-update-manifest.mjs --version 0.28.0 --out dist
+gh release create v0.28.0 dist/hongguo-web-full-0.28.0.tar.gz dist/hongguo-web-patch-0.28.0.tar.gz dist/update-manifest.json --title "v0.28.0" --generate-notes
 ```
+
+`make-full-package.mjs` 默认从当前干净的 git 工作树取 `git ls-files`、`HEAD` 与提交时间，工作树有未提交改动会拒绝生成；`release.json` 记录版本、tag、仓库、提交与提交时间。CI 在固定 Node 容器内通过 `--commit`、`--source-date-epoch`、`--files-from` 传入宿主机 runner 的 git 元数据。归档固定文件模式、属主与 mtime（取提交时间），按路径排序，同一输入得到相同字节；生成文件不要手改。
 
 若 Release 已存在且只缺资产，可先下载已发布资产核对 SHA-256，再用不带 `--clobber` 的 `gh release upload v<版本> <缺失文件>` 补传；内容不一致时请提升版本号重新发布，不要覆盖旧资产。
 
-约束：版本号用纯 `x.y.z`（不要预发布后缀），Release tag 为 `v<版本>`，manifest 内的 SHA-256 必须与实际包一致。
+约束：版本号用纯 `x.y.z`（不要预发布后缀），Release tag 为 `v<版本>`，manifest 内的 SHA-256 必须与实际补丁包一致。
 
 ### 发布与供应链保护（管理员 / 维护者）
 
@@ -283,7 +311,8 @@ gh release create v0.16.0 dist/hongguo-web-patch-0.16.0.tar.gz dist/update-manif
 - **触发与并发**：`push main`、`push v*`、`workflow_dispatch`。顶层 `concurrency` 按 `github.ref` 分组、`cancel-in-progress: false`；`release` job 另有全局互斥 `concurrency: group: ota-release`（同样不取消进行中）。
 - **镜像推送范围**：`image` job 仅在 `refs/heads/main` 或 `push` 的 `refs/tags/v*` 上运行；其他分支或 tag 的手动 dispatch 只跑只读 `verify`，不推送任何标签。非 tag 的标签计算只接受 `main → :edge`，其他分支直接失败退出。tag 的 `v<主>.<次>.<修>` 格式先由 `verify` 校验，非法 tag 不会进入构建。
 - **OTA 发布门禁**：`release` job 只在 `push` 的 `refs/tags/v*` 上运行，绑定 GitHub Environment `ota-release`；在接触 `OTA_SIGNING_KEY` 之前先 `git fetch origin main` 并执行 `git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/main`，非 `origin/main` 祖先的 tag 提交直接失败，不会生成签名。签名密钥只注入 `release` job 的签名步骤环境，不暴露给 `verify` / `image`。
-- **发布资产不可变**：已存在的 Release 资产按 SHA-256 比对，一致跳过、不一致失败，绝不 `--clobber`。
+- **完整出厂包随每版发布**：每个包含本功能的 `v*` tag 的 `release` job 都生成 `hongguo-web-full-<版本>.tar.gz` 并作为第三项 Release 资产；它取自同一 tag 提交的全部跟踪文件，不依赖 OTA 签名密钥，也不参与热更新。
+- **发布资产不可变**：已存在的 Release 资产（完整包、补丁、清单）按 SHA-256 比对，一致跳过、不一致失败，绝不 `--clobber`。
 - **镜像验收用 digest**：以 `image` job Summary 输出的 `ghcr.io/...@sha256:<digest>` 为准；可变 tag 只是别名。
 
 **管理员必须完成的仓库侧配置（本仓库代码无法替代，当前是否已配置未离线核实）：**
@@ -350,7 +379,7 @@ GitHub 未认证 API 按出口 IP 限 60 次/小时；即使走不消耗 API 配
 | 关闭官方 SDK 取址 | `HONGGUO_SDK_PLAYBACK: "0"` |
 | 允许代理内网媒体 | 同时设 `ALLOW_PRIVATE_MEDIA: "1"` 与 `MEDIA_PRIVATE_ALLOWLIST`（如 `192.168.1.20,media.example.com` 或 `.example.com`）；默认拒绝，只开总开关不配白名单仍全部拒绝（防 SSRF） |
 | 改时区 | `TZ: "Asia/Shanghai"` |
-| 固定版本 | 镜像改成 `:0.27.0` |
+| 固定版本 | 镜像改成 `:0.28.0` |
 | 保护红果同步凭据 | 可选在 compose 的 `environment` 直接设置 `HG_ACCOUNT_KEY`（32 字节随机值的 64 位 hex 或 base64url）。未设置时首次启动在 `DATA_DIR` 生成 `account.key`（0600）。该服务端主密钥用于加密已连接红果账号的登录凭据，请随数据目录一并备份，不要提交到公开仓库；更换前先断开旧连接，密钥丢失或更换后旧密文无法解密，只能恢复原密钥或清除旧连接后重新扫码 |
 | 开启在线热更新 | 设置 → 系统设置；补丁源默认取镜像内 `UPDATE_REPO` 指向的 GitHub Releases |
 
@@ -836,6 +865,7 @@ hongguo-web/
 
 最新发布见 [Releases](https://github.com/kid941005/hongguo-web/releases)。main 对应 `:edge`；正式版本打 v* 标签，推送 `:版本号`，仅最高已发布版本额外推进 `:latest`（重跑旧 tag 不会让 `:latest` 倒退）。
 
+- **v0.28.0**：每个正式 Release 在 OTA 补丁与清单之外新增完整出厂包 `hongguo-web-full-<版本>.tar.gz`，内含该版本全部 git 跟踪文件以及生成的 `release.json`、`compose.release.yaml`；解包后可用 `docker compose -f compose.yaml -f compose.release.yaml up -d --build` 本地构建带该版本 `APP_VERSION` 与出厂基线的镜像，历史每一版都可作为独立出厂版本。新增确定性归档生成器 `scripts/make-full-package.mjs`（版本/仓库/提交/路径校验、干净工作树门禁、无符号链接与路径穿越）与 `server/tests/p15-full-package.mjs`；CI tag 发布同时生成三项资产并全部纳入不可变校验。
 - **v0.27.0**：新增 HGhubX v1 单源 JSON 包直接导入与运行支持。`schemaVersion:1` 的 `{manifest,code}` 包可通过源管理粘贴或 HTTPS 地址安装，先校验并自检后保存为 `DATA_DIR/sources/<id>.json`；在独立受限子进程的 `worker_threads` + `vm` 中运行内联插件，提供同步/异步 `host.fetch`、HTTPS 来源白名单转发、持久 `host.storage`、`host.htmlQuery` 与 `host.crypto`（哈希、HMAC、AES、压缩、编码及 ECDH P-256 + HKDF），并将插件的 `home` / `category` / `search` / `detail` / `playback` 映射到现有目录与播放链路。支持 `.json` 源扫描、更新、自动更新开关、移除及源存储清理，网页源管理显示「HGhubX JSON 源」。新增 `server/tests/hghubx-runtime.test.mjs`；selftest 1253 assertions。当前覆盖核心目录与播放，`host.auth.token` 为空，未实现账号登录、Cookie Jar、浏览器渲染及 `decrypt` / `playlist` 扩展；真实在线验证通过 ffzyapi 包，其他公开包受上游超时未完成在线验证。
 - **v0.26.1**：修复 #54 换集或自动连播下一集后倍速回退到 1.0×。`applyRate` 现在同步写入 `defaultPlaybackRate` 与 `playbackRate`，避免浏览器加载新源时按默认 1.0× 复位；300ms 防抖仅在用户手动选择倍速时生效，不再被换集初始化误触发而拦掉早期补写事件；`playing` 后 400ms 再做一次延迟复核，覆盖 Safari 起播后延迟复位。selftest 1253 assertions。
 - **v0.26.0**：修复官方高清档在 V5 无模型时的降级，并将内置 JS 源纳入 OTA。官方取址保留现有 V5 主链，新增对齐上游 player 签名族的单集 GET 兜底；仅在 V5 无可用模型时调用一次，成功沿用现有五档清晰度与密钥派生，失败不阻断旧降级链。签名与响应解析新增回归（含真实接口强制兜底，取址验证不含整集播放）。OTA 签名补丁与出厂基线现在包含 `sources/builtin/*.js`，启动/多进程运行时自动改读运行层内置源并保留用户显式自定义的 `SOURCES_DIR`，内置源可随补丁更新、回滚与恢复出厂。首次启用内置源热更需要先运行包含新白名单的镜像；内置源仍不参与源自身的自动更新调度。
