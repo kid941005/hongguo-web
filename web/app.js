@@ -3492,6 +3492,7 @@
   // 旧版无后缀的全局倍速键不再读取/写入/回推，避免上一账号或访客的倍速串给新登录账号。
   var RATE_KEY = 'hg_rate_v1:guest', RATE_PREFIX = 'hg_rate_v1:u';
   var rateSetAt = 0;
+  var rateRecheckTimer = 0;
   // 手机浏览器原生「长按临时 2×」期间不改写 playbackRate；松手后短窗口内补回用户设定倍速。
   var nativeRateHoldUntil = 0;
   function rateKey() {
@@ -3513,10 +3514,17 @@
     return state.rate;
   }
   function rateLabel(r) { return (r === 1 ? '1.0' : String(r)) + '×'; }
-  function applyRate() {
+  function writePlaybackRate(v, rate) {
+    // defaultPlaybackRate 会参与新源加载时的复位，必须和当前设置一起写入（issue #54）。
+    try { v.defaultPlaybackRate = rate; } catch (e) {}
+    try { v.playbackRate = rate; } catch (e) {}
+  }
+  // 用户手动改倍速才启动 300ms 防抖；换集/起播初始化不更新时间戳，
+  // 否则浏览器在加载新源后复位倍速触发的早事件会被防抖窗口误拦（issue #54）。
+  function applyRate(fromUser) {
     var v = $('video');
-    rateSetAt = Date.now();
-    try { v.playbackRate = state.rate; } catch (e) {}
+    if (fromUser) rateSetAt = Date.now();
+    writePlaybackRate(v, state.rate);
     syncHlsBuffer();
     var btn = $('btnRate');
     if (btn) { btn.textContent = rateLabel(state.rate); btn.classList.toggle('on', state.rate !== 1); }
@@ -3552,7 +3560,7 @@
     writeLocalRate(r);
     // 原生播转码清单时倍速会被播放器忽略（issue #21）：先切到直连兼容线路，倍速才真的生效。
     var compatSwitched = (r !== 1 && liveRateLimited()) ? switchToCompatForRate() : false;
-    applyRate();
+    applyRate(true);
     var note = compatSwitched ? '（已切到 360P 兼容线路以启用倍速）'
       : (liveRateLimited() ? '（当前清晰度是实时转码流，倍速可能不生效）' : '');
     toast('倍速 ' + rateLabel(r) + note);
@@ -3633,8 +3641,17 @@
     if (Date.now() < nativeRateHoldUntil) return;
     if (touchUiDownAt && Date.now() - touchUiDownAt >= TOUCH_LONGPRESS_MS) return;
     if (Date.now() - rateSetAt < 300) return;
-    try { v.playbackRate = want; } catch (e) { return; }
+    writePlaybackRate(v, want);
     syncHlsBuffer();
+  }
+  // Safari 偶尔在 playing 数百毫秒后才把倍速复位成 defaultPlaybackRate；
+  // 起播后再延迟复核一次，避免换集后整集都停在 1.0×（issue #54）。
+  function scheduleRateRecheck() {
+    if (rateRecheckTimer) clearTimeout(rateRecheckTimer);
+    rateRecheckTimer = setTimeout(function () {
+      rateRecheckTimer = 0;
+      reassertRate();
+    }, 400);
   }
 
   // 档位可播性判定：codec 为 vvc/hevc 时可能本机解不了，但服务端 transcode:true 表示
@@ -5389,7 +5406,7 @@
       // 元数据已到 = 流是活的，慢提示/超时监测到此为止（真实故障由 error / hls ERROR 负责）。
       clearPlayWatchdog();
       // 有些浏览器在换源/换集后会把 playbackRate 复位，元数据就绪时按记住的倍速再设一次。
-      try { v.playbackRate = state.rate; } catch (e) {}
+      writePlaybackRate(v, state.rate);
       $('btnRate').textContent = rateLabel(state.rate);
       updateResBadge();
       updateQualityBtn();
@@ -5553,7 +5570,7 @@
     v.addEventListener('loadedmetadata', syncStageAspect);
     v.addEventListener('loadeddata', syncStageAspect);
     v.addEventListener('canplay', function () { state.buffering = false; hidePlayerLoading(); updateHud(); });
-    v.addEventListener('playing', function () { state.buffering = false; hidePlayerLoading(); syncPlayUi(); updateHud(); });
+    v.addEventListener('playing', function () { state.buffering = false; hidePlayerLoading(); syncPlayUi(); updateHud(); scheduleRateRecheck(); });
     v.addEventListener('waiting', function () { state.buffering = true; showPlayerLoading('正在缓冲…'); updateHud(); });
     v.addEventListener('stalled', function () { state.buffering = true; showPlayerLoading('正在缓冲…'); updateHud(); });
     v.addEventListener('play', function () { syncPlayUi(); var box = fsBox(); if (box) box.classList.remove('ui-sticky'); showPlayerUi(); });

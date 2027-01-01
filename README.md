@@ -39,7 +39,7 @@
 | 个人数据 | 账号登录、观看历史 / 续播、收藏、追剧提醒、新一季上线订阅与站内提醒、倍速偏好，SQLite 跨设备同步；可选用本人红果短剧官方账号扫码连接，双向同步内置红果源的观看历史与收藏 |
 | 界面 | 深色 / 浅色 / 跟随设备、响应式、手机端菜单抽屉、PWA、深链 |
 | 运维 | /health、/api/metrics、/api/alerts、缓存清理、下一集预热、访问日志、Webhook 告警、播放通道探针、在线热更新（OTA） |
-| 质量 | server/selftest.mjs 离线自测（1215 断言）+ 专项回归（35 套），CI 构建镜像前先跑离线自测、专项回归与生产依赖审计 |
+| 质量 | server/selftest.mjs 离线自测（1253 断言）+ 专项回归（38 套），CI 构建镜像前先跑离线自测、专项回归与生产依赖审计 |
 
 ## 界面
 
@@ -97,7 +97,7 @@ curl -s http://localhost:8787/health
 正常返回：
 
 ```json
-{"service":"hongguo-web","ok":true,"version":"0.26.0","active":"hongguo","sources":5,"accounts":true,"tokenRequired":true,"update":{"available":false,"version":""}}
+{"service":"hongguo-web","ok":true,"version":"0.26.1","active":"hongguo","sources":5,"accounts":true,"tokenRequired":true,"update":{"available":false,"version":""}}
 ```
 
 也可以跑仓库自带的冒烟脚本（健康、源列表、首页、猜你喜欢、通道探针，并在未设 `TOKEN` 的只读实例上校验 `/api/metrics` 拒绝未带或伪造 `X-Forwarded-For` 的请求）：
@@ -350,7 +350,7 @@ GitHub 未认证 API 按出口 IP 限 60 次/小时；即使走不消耗 API 配
 | 关闭官方 SDK 取址 | `HONGGUO_SDK_PLAYBACK: "0"` |
 | 允许代理内网媒体 | 同时设 `ALLOW_PRIVATE_MEDIA: "1"` 与 `MEDIA_PRIVATE_ALLOWLIST`（如 `192.168.1.20,media.example.com` 或 `.example.com`）；默认拒绝，只开总开关不配白名单仍全部拒绝（防 SSRF） |
 | 改时区 | `TZ: "Asia/Shanghai"` |
-| 固定版本 | 镜像改成 `:0.26.0` |
+| 固定版本 | 镜像改成 `:0.26.1` |
 | 保护红果同步凭据 | 可选在 compose 的 `environment` 直接设置 `HG_ACCOUNT_KEY`（32 字节随机值的 64 位 hex 或 base64url）。未设置时首次启动在 `DATA_DIR` 生成 `account.key`（0600）。该服务端主密钥用于加密已连接红果账号的登录凭据，请随数据目录一并备份，不要提交到公开仓库；更换前先断开旧连接，密钥丢失或更换后旧密文无法解密，只能恢复原密钥或清除旧连接后重新扫码 |
 | 开启在线热更新 | 设置 → 系统设置；补丁源默认取镜像内 `UPDATE_REPO` 指向的 GitHub Releases |
 
@@ -772,8 +772,8 @@ hongguo-web/
 │  ├─ account-sync.mjs / account-sign.cjs     # 历史与收藏双向合并引擎；独立签名移植（Apache-2.0，仅 node:crypto）
 │  ├─ LICENSE-APACHE-2.0.txt / NOTICE-ACCOUNT-*.md # 签名移植的完整许可、来源、修改与设备注册来源说明
 │  ├─ nfo.mjs / downloads.mjs        # 下载与媒体库：标准 NFO 生成、硬链接分集、媒体库刷新
-│  ├─ selftest.mjs                  # 离线自测（1215 断言）
-│  ├─ tests/                        # 专项回归（35 套，含 account-*、NFO 与前端抽取回归）
+│  ├─ selftest.mjs                  # 离线自测（1253 断言）
+│  ├─ tests/                        # 专项回归（38 套，含 account-*、NFO 与前端抽取回归）
 │  └─ scripts/smoke.mjs             # 发布冒烟
 ├─ scripts/                         # make-update-manifest.mjs / make-factory.mjs（补丁包 / 出厂基线）
 ├─ sources/builtin/                 # qimao / xifan / xingya / niuniu
@@ -826,6 +826,7 @@ hongguo-web/
 
 最新发布见 [Releases](https://github.com/kid941005/hongguo-web/releases)。main 对应 `:edge`；正式版本打 v* 标签，推送 `:版本号`，仅最高已发布版本额外推进 `:latest`（重跑旧 tag 不会让 `:latest` 倒退）。
 
+- **v0.26.1**：修复 #54 换集或自动连播下一集后倍速回退到 1.0×。`applyRate` 现在同步写入 `defaultPlaybackRate` 与 `playbackRate`，避免浏览器加载新源时按默认 1.0× 复位；300ms 防抖仅在用户手动选择倍速时生效，不再被换集初始化误触发而拦掉早期补写事件；`playing` 后 400ms 再做一次延迟复核，覆盖 Safari 起播后延迟复位。selftest 1253 assertions。
 - **v0.26.0**：修复官方高清档在 V5 无模型时的降级，并将内置 JS 源纳入 OTA。官方取址保留现有 V5 主链，新增对齐上游 player 签名族的单集 GET 兜底；仅在 V5 无可用模型时调用一次，成功沿用现有五档清晰度与密钥派生，失败不阻断旧降级链。签名与响应解析新增回归（含真实接口强制兜底，取址验证不含整集播放）。OTA 签名补丁与出厂基线现在包含 `sources/builtin/*.js`，启动/多进程运行时自动改读运行层内置源并保留用户显式自定义的 `SOURCES_DIR`，内置源可随补丁更新、回滚与恢复出厂。首次启用内置源热更需要先运行包含新白名单的镜像；内置源仍不参与源自身的自动更新调度。
 - **v0.25.0**：修复牛牛短剧源与发布/部署版本跟随。牛牛源迁移到现行 CSJ 上游并更新列表、分类、搜索、详情与播放解析；健康检查在首页成功但无条目时不再报乐观的可用状态；前端错误空态去掉重复的“重试”，保留明确重试按钮与 toast。部署方面，compose 默认使用 `pull_policy: always`，每次 `docker compose up -d` 核对远端最新镜像，不再长期复用本机缓存的旧 `:latest`；OTA 仍只改运行层，不替代镜像升级。CI 改用 `scripts/resolve-image-tags.sh` 读取已发布稳定 Releases，只有最高版本推进 `:latest`，重跑旧 tag 不会让别名倒退；`Dockerfile` 的 `FROM` 保持官方 Node 基座，应用 `APP_VERSION` 仍由每次发布的 tag 注入。selftest 1215 assertions，36 套专项回归通过。
 - **v0.24.0**：下载完成可生成 Emby / 飞牛影视可识别的标准 NFO。设置保持原下载目录与合并长视频不变，新增独立 `DATA_DIR/media-library/<剧名>/tvshow.nfo` 与 `Season 01/<剧名> - S01E01 - <集名>.mp4/.nfo`；分集优先硬链接原始文件（零额外空间），跨文件系统等无法硬链接时自动复制兜底。NFO 写入剧名、简介、题材、封面（仅 http/https）、未知保留的完结状态、每集标题与集号；不编造年份、评分、演员，不联网刮削。默认自动生成（`DOWNLOAD_NFO=0` 可关），下载完成/追加/重试/删除任务后刷新，任务列表可手动「生成/刷新 NFO」（`POST /api/downloads/:id/nfo`）；写盘失败只影响媒体库状态并给出固定提示，不损坏已下载视频；删除任务会同步清理不再受管的媒体库副本。受管媒体库清单（v2）保存在带归属标记的剧集目录内，每个条目由本机媒体库清单密钥的 HMAC 签名并绑定文件身份，清单读写统一上限 8 MiB（可容纳 2000 集共 4001 条；因每文件落盘即全量重签重写，大剧集生成较慢），清理前逐条预检且只删验签与身份吻合的文件，刷新失败不覆盖旧身份，待登记占位目标仍存在、被替换等未决项会保留归属与清单并拒绝清理；任务下载根与每个任务目录也有归属标记；清单损坏、含无法验证条目、密钥或清单缺失时，删除同样保留归属标记与文件（刷新可重建清单/密钥修复）；媒体库逐层拒绝符号链接/junction，创建下载只新建真实目录且不复用同名用户目录，刷新/删除只按验签且身份匹配的磁盘清单清理，篡改状态、清单或追加伪造条目都不会触发越界写入或删除；切换下载子目录后重启会恢复带合法标记的历史下载根，旧任务不丢失；无法证明归属而需跳过的旧任务先将覆盖前原始 tasks.json 原样另存为仅本机可读的 tasks.json.skipped-*.json 备份再继续，不明的目录或临时文件原地保留；升级时仅对命名与已完成文件都有证据的旧任务做只读接管（补 `.hongguo-download-legacy`，不升级为可写或可递归删除的归属）：仍可读取、生成 NFO，但重试须新建下载，删除任务只移除记录并保留旧目录与文件；证据不足的任务记录跳过（迁移资格逐任务核验，同父目录的合法任务不能为伪造任务背书），不删除任何不明文件；下载目录与媒体库不得互相包含（Windows 大小写等价），保存为链接的下载根回退安全默认，并发设置更新串行合并；自动开关关闭时待生成项改为「仅手动」，重启时仅对已启用且待生成的项幂等补做。新增 `server/nfo.mjs`、`server/tests/p10-nfo.mjs`、`server/tests/p11-nfo-hardening.mjs` 与详细指南 [下载媒体库 NFO](docs/下载媒体库NFO.md)；selftest 1215 assertions，35 套专项回归通过。仅离线验证文件布局、NFO 内容与实际 Emby / 飞牛导入未做端到端测试。

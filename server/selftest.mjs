@@ -2292,6 +2292,76 @@ section("手机倍速与起播档位（issue #21）");
   eq(desk.liveRateLimited(), false, "hls.js 播转码清单不算倍速失效");
 }
 
+section("切集与自动连播后倍速保持（issue #54）");
+
+{
+  const appSource = fs.readFileSync(path.join(HERE, "..", "web", "app.js"), "utf8");
+  const rateFrom = appSource.indexOf("  var RATES = [0.5, 0.75, 1, 1.25, 1.5, 2];");
+  const rateTo = appSource.indexOf("  // 档位可播性判定", rateFrom);
+  ok(rateFrom > 0 && rateTo > rateFrom, "app.js 能找到倍速应用、补写与延迟复核代码段");
+  const rateSlice = appSource.slice(rateFrom, rateTo);
+  ok(rateSlice.includes("function writePlaybackRate") && rateSlice.includes("function scheduleRateRecheck"),
+    "倍速代码段包含同步 defaultPlaybackRate 与延迟复核函数");
+
+  let now = 5000;
+  let timerId = 0;
+  const timers = new Map();
+  const storage = new Map();
+  const video = { playbackRate: 1, defaultPlaybackRate: 1 };
+  const btn = { textContent: "", classList: { toggle() {} } };
+  const state = { rate: 1.5, user: null, hlsMode: false, hlsLive: false };
+  const $ = (id) => id === "video" ? video : (id === "btnRate" ? btn : null);
+  const factory = new Function(
+    "state", "$", "window", "localStorage", "toast", "syncHlsBuffer", "syncRateMenu",
+    "touchUiDownAt", "TOUCH_LONGPRESS_MS", "setTimeout", "clearTimeout", "Date",
+    rateSlice + "\n return { applyRate, setRate, reassertRate, scheduleRateRecheck, rateSetAtValue: function () { return rateSetAt; } };"
+  );
+  const api = factory(state, $, {}, { getItem: (k) => storage.get(k) || null, setItem: (k, v) => storage.set(k, String(v)) },
+    () => {}, () => {}, () => {}, 0, 600,
+    (fn, ms) => { const id = ++timerId; timers.set(id, { fn, ms }); return id; },
+    (id) => { timers.delete(id); }, { now: () => now });
+
+  // 起播/换集初始化：同步 defaultPlaybackRate，且不能开启用户手动改倍速的 300ms 防抖。
+  api.applyRate();
+  eq(video.defaultPlaybackRate, 1.5, "applyRate 同步 defaultPlaybackRate 供新源加载后沿用");
+  eq(video.playbackRate, 1.5, "applyRate 同步当前 playbackRate");
+  eq(api.rateSetAtValue(), 0, "换集/起播初始化不更新时间戳");
+  video.playbackRate = 1;
+  now = 5050;
+  api.reassertRate();
+  eq(video.playbackRate, 1.5, "换集后 300ms 内出现的复位事件也能立即补回倍速");
+  eq(video.defaultPlaybackRate, 1.5, "补写倍速时同步 defaultPlaybackRate");
+
+  // 用户手动选择倍速仍保留 300ms 防抖。
+  now = 6000;
+  api.setRate(2);
+  eq(video.playbackRate, 2, "手动选择倍速立即生效");
+  video.playbackRate = 1;
+  now = 6100;
+  api.reassertRate();
+  eq(video.playbackRate, 1, "用户刚改倍速的 300ms 防抖窗口仍生效");
+  now = 6301;
+  api.reassertRate();
+  eq(video.playbackRate, 2, "防抖窗口结束后补回用户设定倍速");
+
+  // playing 后 400ms 延迟复核；重复起播只保留一个定时器；Safari 延迟复位也能补回。
+  api.scheduleRateRecheck();
+  api.scheduleRateRecheck();
+  eq(timers.size, 1, "连续起播事件只保留一个延迟复核定时器");
+  const entry = [...timers.entries()][0];
+  eq(entry[1].ms, 400, "playing 后延迟 400ms 复核倍速");
+  timers.delete(entry[0]);
+  video.playbackRate = 1;
+  now = 7000;
+  entry[1].fn();
+  eq(video.playbackRate, 2, "playing 后延迟复位也能补回设定倍速");
+  eq(video.defaultPlaybackRate, 2, "延迟复核后 defaultPlaybackRate 仍为设定倍速");
+  eq(api.rateSetAtValue(), 6000, "初始化与延迟复核不篡改用户手动防抖时间戳");
+
+  ok(/v\.addEventListener\('playing', function \(\) \{[\s\S]{0,260}?scheduleRateRecheck\(\);/.test(appSource),
+    "playing 事件注册会触发延迟复核");
+}
+
 section("自动连播控制层保持静默（issue #38）");
 
 {
