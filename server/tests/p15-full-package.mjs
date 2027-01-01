@@ -15,7 +15,6 @@ const APP_ROOT = path.resolve(HERE, "..", "..");
 const SCRIPT = path.join(APP_ROOT, "scripts", "make-full-package.mjs");
 const { buildFullPackage } = await import(pathToFileURL(SCRIPT).href);
 const NODE = process.execPath;
-const GIT = process.platform === "win32" ? "C:/Program Files/Git/cmd/git.exe" : "git";
 const TAR = process.platform === "win32" ? "C:/Program Files/Git/usr/bin/tar.exe" : "tar";
 const TMP = fs.mkdtempSync(path.join(os.tmpdir(), "hg-full-package-"));
 const FIXTURE = path.join(TMP, "fixture");
@@ -157,19 +156,37 @@ await test("compose.release.yaml：本地同版本镜像、禁用拉取、注入
   ok(c.includes("-f compose.gpu.yaml"));
 });
 
-await test("系统 tar 可完整解包并逐字节还原（含中文/空格/超长路径/二进制）", () => {
-  ok(fs.existsSync(TAR), "测试需要 tar：" + TAR);
-  fs.writeFileSync(path.join(TMP, "package.tar.gz"), built.archive);
-  const r = spawnSync(TAR, ["-xzf", "package.tar.gz", "-C", "extract"], { cwd: (fs.mkdirSync(path.join(TMP, "extract")), TMP), encoding: "utf8" });
-  eq(r.status, 0, "tar 解包失败：" + r.stderr);
-  const root = path.join(TMP, "extract", "hongguo-web-" + VERSION);
-  for (const rel of FILES) eq(fs.readFileSync(path.join(root, ...rel.split("/"))), SOURCE[rel], "解包内容：" + rel);
-  eq(JSON.parse(fs.readFileSync(path.join(root, "release.json"), "utf8")), JSON.parse(JSON.stringify(built.release)));
-  eq(fs.readFileSync(path.join(root, "compose.release.yaml"), "utf8"), built.compose);
-  const names = [];
-  const walk = (dir, rel) => { for (const d of fs.readdirSync(dir, { withFileTypes: true })) { const p = rel ? rel + "/" + d.name : d.name; if (d.isDirectory()) walk(path.join(dir, d.name), p); else names.push(p); } };
-  walk(root, "");
-  eq(names.sort(), [...FILES, "compose.release.yaml", "release.json"].sort());
+await test("归档可完整解包并逐字节还原（含中文/空格/超长路径/二进制）", () => {
+  // CI 的固定 node:22 镜像没有 tar，因此用纯 Node 解出归档并逐字节校验；有系统 tar 时再做一次交叉验证。
+  const rootName = "hongguo-web-" + VERSION;
+  const verifyTree = (root) => {
+    for (const rel of FILES) eq(fs.readFileSync(path.join(root, ...rel.split("/"))), SOURCE[rel], "解包内容：" + rel);
+    eq(JSON.parse(fs.readFileSync(path.join(root, "release.json"), "utf8")), JSON.parse(JSON.stringify(built.release)));
+    eq(fs.readFileSync(path.join(root, "compose.release.yaml"), "utf8"), built.compose);
+    const names = [];
+    const walk = (dir, rel) => { for (const d of fs.readdirSync(dir, { withFileTypes: true })) { const p = rel ? rel + "/" + d.name : d.name; if (d.isDirectory()) walk(path.join(dir, d.name), p); else names.push(p); } };
+    walk(root, "");
+    eq(names.sort(), [...FILES, "compose.release.yaml", "release.json"].sort());
+  };
+  const entries = parseTar(zlib.gunzipSync(built.archive));
+  const nodeOut = path.join(TMP, "extract-node");
+  for (const e of entries) {
+    ok(e.path.startsWith(rootName + "/"), "条目必须位于版本根目录");
+    const parts = e.path.split("/");
+    ok(parts.every((part) => part !== "" && part !== "." && part !== ".."), "拒绝越界条目路径");
+    const abs = path.join(nodeOut, ...parts);
+    fs.mkdirSync(path.dirname(abs), { recursive: true });
+    fs.writeFileSync(abs, e.data);
+  }
+  verifyTree(path.join(nodeOut, rootName));
+  const probe = spawnSync(TAR, ["--version"], { encoding: "utf8" });
+  if (!probe.error && probe.status === 0) {
+    fs.writeFileSync(path.join(TMP, "package.tar.gz"), built.archive);
+    fs.mkdirSync(path.join(TMP, "extract-tar"), { recursive: true });
+    const r = spawnSync(TAR, ["-xzf", "package.tar.gz", "-C", "extract-tar"], { cwd: TMP, encoding: "utf8" });
+    eq(r.status, 0, "tar 解包失败：" + r.stderr);
+    verifyTree(path.join(TMP, "extract-tar", rootName));
+  }
 });
 
 await test("参数与路径防护：版本/仓库/提交/时间/文件清单与生成文件冲突全部拒绝", () => {
@@ -212,7 +229,8 @@ await test("参数与路径防护：版本/仓库/提交/时间/文件清单与�
 });
 
 await test("CLI：真实仓库文件、显式提交参数、NUL 清单与绝对输出目录；日志 SHA-256 与产物一致", () => {
-  const commit = require0(spawnSync(GIT, ["rev-parse", "HEAD"], { cwd: APP_ROOT, encoding: "utf8" }), "git rev-parse HEAD").trim();
+  // 显式提供提交与时间：CI 固定容器没有 git 二进制，--files-from 模式也不得依赖 git。
+  const commit = COMMIT;
   ok(/^[0-9a-f]{40}$/.test(commit));
   const list = path.join(TMP, "files.nul");
   const repoFiles = ["README.md", "compose.yaml", "compose.host.yaml", "server/package.json", ".github/workflows/docker.yml", "scripts/make-full-package.mjs"];
@@ -257,8 +275,6 @@ await test("工作流与文档：tag 发布同时生成完整包并作为第三�
   ok(readme.includes("release.json"));
 });
 
-// spawnSync 失败时给出可读信息的小助手。
-function require0(r, label) { if (r.status !== 0) throw new Error(label + " 失败：" + String(r.stderr || r.error || "")); return r.stdout; }
 
 fs.rmSync(TMP, { recursive: true, force: true });
 console.log("p15-full-package: " + passed + " passed, " + failures.length + " failed, " + assertions + " assertions");
