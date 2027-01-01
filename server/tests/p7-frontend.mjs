@@ -528,17 +528,19 @@ await test('P7-FE-09 下载面板渲染：行带 data-dl-id、按钮带 data-dl-
     mkTask('t-fail', 'failed', { error: '上游 403', progress: { done: 1, total: 3, failed: 1, bytes: 100, percent: 33 } }),
     mkTask('t-q', 'queued', { progress: { done: 0, total: 2, failed: 0, bytes: 0, percent: 0 } }),
     mkTask('t-cancel', 'canceled', { merged: { status: 'done', bytes: 10, duration: 1, file: '/x' } }),
+    mkTask('t-partial', 'done', { episodes: [{ status: 'done' }, { status: 'failed' }], error: '1 集下载失败（可重试）', merged: { status: 'skipped', error: '有分集下载失败，已按设置跳过合并' } }),
   ];
   rt.ctx.renderDownloads(tasks);
   const box = rt.box;
-  assert.equal(box.children.length, 5);
+  assert.equal(box.children.length, 6);
   const row = (i) => box.children[i];
-  assert.deepEqual(box.children.map((r) => r.getAttribute('data-dl-id')), ['t-run', 't-done', 't-fail', 't-q', 't-cancel']);
+  assert.deepEqual(box.children.map((r) => r.getAttribute('data-dl-id')), ['t-run', 't-done', 't-fail', 't-q', 't-cancel', 't-partial']);
   assert.deepEqual(actList(row(0)), ['cancel:取消']);
   assert.deepEqual(actList(row(1)), ['merged:▶ 长视频', 'nfo:生成 NFO', 'delete:删除']);
   assert.deepEqual(actList(row(2)), ['nfo:生成 NFO', 'retry:重试', 'delete:删除']);
   assert.deepEqual(actList(row(3)), ['cancel:取消'], '排队中与运行中一致：只能取消，不能显示必被服务端 BUSY 拒绝的删除');
   assert.deepEqual(actList(row(4)), ['merged:▶ 长视频', 'nfo:生成 NFO', 'retry:重试', 'delete:删除']);
+  assert.deepEqual(actList(row(5)), ['nfo:生成 NFO', 'retry:重试', 'delete:删除']);
   for (const b of box.querySelectorAll('[data-dl-act]')) { assert.equal(b.tagName, 'BUTTON'); assert.equal(b.type, 'button'); assert.equal(b.getAttribute('tabindex'), null); }
   assert.equal(row(0).querySelector('.histtitle').textContent, '剧-t-run');
   assert.equal(row(0).querySelector('.dlbadge').textContent, '状态:running');
@@ -690,12 +692,12 @@ const DL_DETAIL = {
 };
 function dlModalRuntime() {
   const doc = makeDoc();
-  const ids = ['dDownload', 'dlTitle', 'dlHint', 'dlQualityWrap', 'dlQuality', 'dlMerge', 'dlScopeAll', 'dlScopeOne', 'dlMsg', 'btnDlOk', 'downloadModal'];
+  const ids = ['dDownload', 'dlTitle', 'dlHint', 'dlQualityWrap', 'dlQuality', 'dlMerge', 'dlMergeOnlyComplete', 'dlMergeOnlyCompleteWrap', 'dlScopeAll', 'dlScopeOne', 'dlMsg', 'btnDlOk', 'downloadModal'];
   const els = {};
   for (const id of ids) {
     const e = doc.createElement('div'); e.id = id;
     if (id === 'downloadModal') e.className = 'modal hidden';
-    if (id === 'dlMerge') { e.checked = false; e.disabled = false; }
+    if (id === 'dlMerge' || id === 'dlMergeOnlyComplete') { e.checked = false; e.disabled = false; }
     if (id === 'dlQuality') e.value = 'auto';
     els[id] = e;
   }
@@ -762,6 +764,8 @@ await test('P7-FE-13 下载弹窗与提交：提示集数/范围/合并默认值
   assert.equal(els.dlScopeOne.textContent, '仅当前集（第 51 集）');
   assert.equal(els.dlMerge.checked, true);
   assert.equal(els.dlMerge.disabled, false);
+  assert.equal(els.dlMergeOnlyComplete.checked, false);
+  assert.equal(els.dlMergeOnlyCompleteWrap.classList.contains('hidden'), false);
   assert.equal(rt.ctx.dlScope, 'all');
   assert.ok(els.dlScopeAll.classList.contains('active'));
   assert.equal(rt.calls.closeMenus, 1);
@@ -772,6 +776,7 @@ await test('P7-FE-13 下载弹窗与提交：提示集数/范围/合并默认值
   assert.equal(els.dlScopeAll.textContent, '全集（1 集）');
   assert.equal(els.dlScopeOne.textContent, '仅当前集（第 11 集）');
   assert.equal(els.dlMerge.checked, false);
+  assert.equal(els.dlMergeOnlyCompleteWrap.classList.contains('hidden'), true);
   // 提交：线路 1（5 集），全集合并且选 1080p
   rt.ctx.state.line = 1;
   rt.ctx.openDownloadModal();
@@ -801,6 +806,7 @@ await test('P7-FE-13 下载弹窗与提交：提示集数/范围/合并默认值
   rt.ctx.setDlScope('one');
   assert.equal(els.dlMerge.disabled, true);
   assert.equal(els.dlMerge.checked, false);
+  assert.equal(els.dlMergeOnlyCompleteWrap.classList.contains('hidden'), true);
   assert.ok(els.dlScopeOne.classList.contains('active'));
   rt.ctx.submitDownload();
   await flush();
@@ -843,6 +849,27 @@ await test('P7-FE-13 下载弹窗与提交：提示集数/范围/合并默认值
   assert.equal(els.downloadModal.classList.contains('hidden'), true, '无剧集时不得打开弹窗');
   assert.equal(rt.calls.post.length, postsBeforeEmpty);
   assert.ok(rt.calls.toast[rt.calls.toast.length - 1].includes('没有可下载的分集'));
+});
+
+await test('下载合并子选项只在全集合并时提交，并在重新打开弹窗时重置', async () => {
+  const rt = dlModalRuntime();
+  rt.ctx.state.detail = JSON.parse(JSON.stringify(DL_DETAIL));
+  rt.ctx.state.line = 1;
+  rt.ctx.openDownloadModal();
+  rt.els.dlMergeOnlyComplete.checked = true;
+  rt.ctx.submitDownload();
+  await flush();
+  assert.deepEqual(plain(rt.calls.post[0]), ['/api/downloads', { source: 'src', id: 'd1', mode: 'all', merge: true, mergeOnlyComplete: true, quality: 'auto' }]);
+  assert.equal(rt.calls.toast.at(-1), '已开始下载全集，所有集数成功后合并为长视频');
+  rt.ctx.openDownloadModal();
+  assert.equal(rt.els.dlMergeOnlyComplete.checked, false);
+  rt.els.dlMerge.checked = false;
+  rt.ctx.updateDlMergeOption();
+  assert.equal(rt.els.dlMergeOnlyCompleteWrap.classList.contains('hidden'), true);
+  rt.els.dlMergeOnlyComplete.checked = true;
+  rt.ctx.submitDownload();
+  await flush();
+  assert.equal(rt.calls.post[1][1].mergeOnlyComplete, undefined);
 });
 
 await test('P7-FE-14 单集下载 quickDownloadEp：按当前线路取集（越界不提交）、busy 去重、成功/失败复位角标', async () => {

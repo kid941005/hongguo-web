@@ -307,13 +307,13 @@ scenario('P2-11 并发 create 只建一个任务且追加不重复', async () =>
   });
 });
 
-async function patchTasksTmpWriter(delayMs, action) {
+async function patchTasksTmpWriter(delayMs, action, stateFile) {
   const original = fsp.writeFile;
   let active = 0;
   let maxActive = 0;
   fsp.writeFile = async function patchedWriteFile(file, ...rest) {
     const name = path.basename(String(file));
-    const target = name.startsWith('tasks.json.') && name.endsWith('.tmp');
+    const target = name.startsWith('tasks.json.') && name.endsWith('.tmp') && (!stateFile || String(file).startsWith(stateFile + '.'));
     if (target) {
       active += 1;
       maxActive = Math.max(maxActive, active);
@@ -338,7 +338,8 @@ scenario('P2-11 并发 save 单飞且 dirty 合并', async () => {
   const catalog = catalogOf({ s2: { title: '并发保存剧', episodes: [{ id: 'e1', name: '第一集' }, { id: 'e2', name: '第二集' }] } });
   const provider = successProvider({ e1: mp4Data('ONE'), e2: mp4Data('TWO') });
   await withManager({ catalog, provider, kit }, async ({ manager, dir }) => {
-    const patcher = await patchTasksTmpWriter(80);
+    // 其它场景的后台定时保存可能尚未结束，只统计本 manager 的状态文件。
+    const patcher = await patchTasksTmpWriter(80, null, path.join(dir, 'downloads', 'tasks.json'));
     try {
       const base = { source: 'hongguo', id: 's2', quality: 'auto' };
       const results = await Promise.all(
@@ -554,6 +555,76 @@ scenario('P2-11 半截 tasks.json 保留 .corrupt 备份并重建可恢复', asy
     if (second) await cleanupManager(second.manager, dir);
     await fsp.rm(dir, { recursive: true, force: true, maxRetries: 8, retryDelay: 40 }).catch(() => {});
   }
+});
+
+scenario('全集仅在所有分集成功后合并；失败重试成功后自动合并', async () => {
+  const kit = makeSpawnKit({ probeFor: ({ base }) => ({ codec: 'h264', width: 640, height: 360, duration: base === 'Complete.mp4' ? 6 : 2 }) });
+  const catalog = catalogOf({ complete: { title: 'Complete', episodes: ['ep1', 'ep2', 'ep3'] } });
+  const good = successProvider();
+  let thirdAvailable = false;
+  const streamed = [];
+  const provider = {
+    async stream(epId) {
+      streamed.push(epId);
+      if (epId === 'ep3' && !thirdAvailable) throw new Error('分集暂不可用');
+      return good.stream(epId);
+    },
+  };
+  await withManager({ catalog, provider, kit }, async ({ manager, dir }) => {
+    const created = await manager.create({ source: 'hongguo', id: 'complete', mode: 'all', merge: true, mergeOnlyComplete: true, quality: 'auto' });
+    await waitUntil(() => manager.get(created.id).status === 'done', '部分下载完成', 5000);
+    let task = manager.get(created.id);
+    check(task.mergeOnlyComplete === true, '任务应返回仅全部成功时合并的设置');
+    check(task.episodes.filter((ep) => ep.status === 'done').length === 2, '首轮应成功 2 集');
+    check(task.merged.status === 'skipped' && /失败/.test(task.merged.error), '失败时应跳过合并并说明原因');
+    check(streamed.filter((id) => id === 'ep1').length === 1 && streamed.filter((id) => id === 'ep2').length === 1, '首轮应各取流一次');
+    check(kit.ffmpegCalls.length === 0, '失败时不应启动合并');
+    await waitIdle(manager);
+    const saved = JSON.parse(await fsp.readFile(path.join(dir, 'downloads', 'tasks.json'), 'utf8'));
+    check(saved.tasks.some((entry) => entry.id === created.id && entry.mergeOnlyComplete === true), '任务设置应持久化');
+    thirdAvailable = true;
+    await manager.retry(created.id);
+    await waitUntil(() => manager.get(created.id).status === 'done' || manager.get(created.id).status === 'failed', '重试后完成', 5000);
+    task = manager.get(created.id);
+    check(task.merged.status === 'done', '重试后应合并成功，实际 ' + JSON.stringify({ status: task.status, error: task.error, episodes: task.episodes, merged: task.merged }));
+    check(task.episodes.every((ep) => ep.status === 'done'), '重试后全部分集应成功');
+    check(streamed.filter((id) => id === 'ep1').length === 1 && streamed.filter((id) => id === 'ep2').length === 1, '重试不应再次下载已有文件');
+    check(kit.ffmpegCalls.length === 1, '重试后应只合并一次');
+  });
+});
+
+scenario('重试校验已完成分集文件，仅补下丢失或失败的分集', async () => {
+  const catalog = catalogOf({ missing: { title: 'Missing', episodes: ['ep1', 'ep2', 'ep3'] } });
+  const good = successProvider();
+  const streamed = [];
+  let thirdAvailable = false;
+  const provider = {
+    async stream(epId) {
+      streamed.push(epId);
+      if (epId === 'ep3' && !thirdAvailable) throw new Error('分集暂不可用');
+      return good.stream(epId);
+    },
+  };
+  await withManager({ catalog, provider, kit: makeSpawnKit() }, async ({ manager, dir }) => {
+    const created = await manager.create({ source: 'hongguo', id: 'missing', mode: 'all', merge: false, quality: 'auto' });
+    await waitUntil(() => manager.get(created.id).status === 'done', '部分下载完成', 5000);
+    await waitIdle(manager);
+    const before = manager.get(created.id);
+    const state = JSON.parse(await fsp.readFile(path.join(dir, 'downloads', 'tasks.json'), 'utf8'));
+    const raw = state.tasks.find((entry) => entry.id === created.id);
+    const kept = path.join(before.dir, raw.episodes[0].file);
+    const missing = path.join(before.dir, raw.episodes[1].file);
+    const keptStat = await fsp.stat(kept);
+    await fsp.rm(missing);
+    thirdAvailable = true;
+    await manager.retry(created.id);
+    await waitUntil(() => manager.get(created.id).status === 'done' && manager.get(created.id).episodes.every((ep) => ep.status === 'done'), '缺失分集补下', 5000);
+    check(streamed.filter((id) => id === 'ep1').length === 1, '现存已完成文件不得重新取流');
+    check(streamed.filter((id) => id === 'ep2').length === 2, '丢失的已完成文件应重新下载');
+    check(streamed.filter((id) => id === 'ep3').length >= 2, '失败分集应重新下载');
+    check((await fsp.stat(kept)).mtimeMs === keptStat.mtimeMs, '现存已完成文件不得改写');
+    check((await fsp.stat(missing)).size > 0, '丢失的分集应恢复到磁盘');
+  });
 });
 
 scenario('P3-5 合并前 probe 失败不得合并', async () => {

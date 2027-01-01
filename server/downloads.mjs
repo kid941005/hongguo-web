@@ -799,6 +799,7 @@ export function createDownloads({
       cover: task.cover || "",
       quality: task.quality,
       merge: !!task.merge,
+      mergeOnlyComplete: !!task.mergeOnlyComplete,
       finished: !!task.finished,
       status: task.status,
       error: task.error || "",
@@ -1109,6 +1110,7 @@ export function createDownloads({
         cleanEpisodes.push(ep);
       }
       task.episodes = cleanEpisodes;
+      task.mergeOnlyComplete = task.merge === true && task.mergeOnlyComplete === true;
       if (!task.merged || typeof task.merged !== "object") {
         task.merged = { status: "none", file: "", bytes: 0, error: "", mode: "" };
       } else if (task.merged.status === "done" && !isPlainFileName(task.merged.file)) {
@@ -1922,7 +1924,9 @@ export function createDownloads({
         }
         guard.check();
         const doneCount = task.episodes.filter((ep) => ep.status === "done").length;
-        if (task.merge && doneCount >= 2) await merge(task, runToken);
+        if (task.merge && task.mergeOnlyComplete && doneCount !== task.episodes.length) {
+          task.merged = { status: "skipped", file: "", bytes: 0, error: "有分集下载失败，已按设置跳过合并；重试全部成功后将自动合并", mode: "" };
+        } else if (task.merge && doneCount >= 2) await merge(task, runToken);
         guard.check();
         const stat = statusOfTask(task);
         task.status = stat.done > 0 ? "done" : "failed";
@@ -2086,6 +2090,7 @@ export function createDownloads({
         builtin,
         quality,
         merge: merged && indexes.length >= 2,
+        mergeOnlyComplete: merged && indexes.length >= 2 && body.mergeOnlyComplete === true,
         lineFlag: line.flag || "flag",
         mode: indexes.length === detail.episodes.length ? "all" : "episodes",
         status: "queued",
@@ -2172,8 +2177,9 @@ export function createDownloads({
       if (task.status === "running" || task.status === "merging" || task.status === "queued") {
         throw fail("BUSY", "任务正在进行中的应用中");
       }
-      if (task.status !== "failed" && task.status !== "canceled" && task.status !== "interrupted") {
-        throw fail("BAD_INPUT", "只有失败、已取消或已中断的任务可以重试");
+      const hasFailedEpisodes = task.episodes.some((ep) => ep.status === "failed");
+      if (task.status !== "failed" && task.status !== "canceled" && task.status !== "interrupted" && !(task.status === "done" && hasFailedEpisodes)) {
+        throw fail("BAD_INPUT", "只有失败、部分分集失败、已取消或已中断的任务可以重试");
       }
       if ((await taskDirAccess(task.dir)) === "legacy") {
         throw fail("BAD_INPUT", "旧版任务目录仅只读接管，不能重试写入；请保留旧文件并新建下载任务");
@@ -2184,6 +2190,17 @@ export function createDownloads({
         if (seriesKeyOf(other.source, other.seriesId || other.id) !== key) continue;
         if (other.status === "queued" || other.status === "running" || other.status === "merging") {
           throw fail("BUSY", "这部剧已有任务正在进行中");
+        }
+      }
+      // 以磁盘文件为准：已完成且大小吻合的分集不再取流；状态仍为 done 但文件丢失/截断的分集需要补下。
+      const missingDone = new Set();
+      for (const ep of task.episodes) {
+        if (ep.status !== "done") continue;
+        const file = isPlainFileName(ep.file) ? path.join(task.dir, ep.file) : "";
+        const stat = file ? await fsp.lstat(file).catch(() => null) : null;
+        const expectedBytes = Number(ep.bytes) || 0;
+        if (!stat || !stat.isFile() || stat.size === 0 || (expectedBytes > 0 && stat.size !== expectedBytes)) {
+          missingDone.add(ep);
         }
       }
       const snapshot = {
@@ -2201,7 +2218,7 @@ export function createDownloads({
       task.merged = { status: "none", file: "", bytes: 0, error: "", mode: "" };
       task.library = { status: nfoEnabled ? "pending" : "disabled", dir: (task.library && task.library.dir) || "", episodes: 0, error: "", mode: "", at: 0 };
       for (const ep of task.episodes) {
-        if (ep.status !== "done") {
+        if (ep.status !== "done" || missingDone.has(ep)) {
           ep.status = "pending";
           ep.bytes = 0;
           ep.error = "";
@@ -2319,7 +2336,7 @@ export function createDownloads({
   // 只读文件服务：支持 Range 与 HEAD，播放器/浏览器可直接拖动进度。
   async function serveFile(req, res, id, index) {
     const task = get(id);
-    if (index === "merged" && task.merged.status !== "done") throw fail("NOT_FOUND", task.merged.status === "skipped" ? "分集编码不一致，未合并长视频" : "合并文件不存在");
+    if (index === "merged" && task.merged.status !== "done") throw fail("NOT_FOUND", task.merged.status === "skipped" ? (task.merged.error || "未合并长视频") : "合并文件不存在");
     const realDir = await realSafeTaskDir(task);
     if (!realDir) throw fail("NOT_FOUND", "文件不存在");
     const file = fileOf(task, index);

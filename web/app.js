@@ -1524,6 +1524,10 @@
     b.title = d.finished ? '已完结：下载全部 ' + n + ' 集（可合并为长视频）' : '下载当前已更新的 ' + n + ' 集';
   }
 
+  function updateDlMergeOption() {
+    $('dlMergeOnlyCompleteWrap').classList.toggle('hidden', dlScope !== 'all' || !$('dlMerge').checked);
+  }
+
   function setDlScope(scope) {
     dlScope = scope === 'one' ? 'one' : 'all';
     var a = $('dlScopeAll'), o = $('dlScopeOne');
@@ -1531,6 +1535,7 @@
     if (o) o.classList.toggle('active', dlScope === 'one');
     var m = $('dlMerge'); if (m && dlScope === 'one') m.checked = false;
     if (m) m.disabled = dlScope === 'one';
+    updateDlMergeOption();
   }
 
   function openDownloadModal() {
@@ -1545,6 +1550,7 @@
     $('dlQualityWrap').style.display = d.builtin === false ? 'none' : '';
     $('dlQuality').value = d.builtin === false ? 'auto' : dlQualityChoice();
     $('dlMerge').checked = eps.length >= 2;
+    $('dlMergeOnlyComplete').checked = false;
     $('dlScopeAll').textContent = (d.finished ? '全集（' : '当前更新（') + eps.length + ' 集）';
     $('dlScopeOne').textContent = '仅当前集（第 ' + (currentEpIndex(eps.length) + 1) + ' 集）';
     setDlScope('all');
@@ -1561,7 +1567,10 @@
     var eps = line.episodes || [];
     var body = { source: state.viewSource || d.source, id: d.id, mode: 'all' };
     if (dlScope === 'one') { body.mode = 'episodes'; body.episodes = [currentEpIndex(eps.length)]; }
-    else body.merge = $('dlMerge').checked && eps.length >= 2;
+    else {
+      body.merge = $('dlMerge').checked && eps.length >= 2;
+      if (body.merge && $('dlMergeOnlyComplete').checked) body.mergeOnlyComplete = true;
+    }
     if (d.builtin !== false) {
       body.quality = $('dlQuality').value || 'auto';
       try { localStorage.setItem('hg_dl_quality', body.quality); } catch (e) { /* 忽略隐私模式写入失败 */ }
@@ -1571,7 +1580,7 @@
     postJson('/api/downloads', body).then(function () {
       $('btnDlOk').disabled = false;
       closeDownloadModal();
-      toast(dlScope === 'one' ? '已开始下载当前集' : (body.merge ? '已开始下载全集，完成后合并为长视频' : '已开始下载全集'));
+      toast(dlScope === 'one' ? '已开始下载当前集' : (body.merge ? (body.mergeOnlyComplete ? '已开始下载全集，所有集数成功后合并为长视频' : '已开始下载全集，完成后合并为长视频') : '已开始下载全集'));
       openDownloads();
     }).catch(function (e) {
       $('btnDlOk').disabled = false;
@@ -1819,6 +1828,7 @@
       var failedEp = (t.episodes || []).filter(function (e) { return e.status === 'failed' && e.error; })[0];
       var note = (t.error || '') || (failedEp && failedEp.error) || (t.merged && t.merged.status === 'skipped' ? t.merged.error : '') || ((t.episodes || []).filter(function (e) { return e.fallback; })[0] || {}).fallback || '';
       if (note) { var nb = document.createElement('div'); nb.className = 'dlfailure'; nb.textContent = note; info.appendChild(nb); }
+      if (t.merged && t.merged.status === 'skipped' && t.merged.error && note !== t.merged.error) { var mergeNote = document.createElement('div'); mergeNote.className = 'dlfailure'; mergeNote.textContent = t.merged.error; info.appendChild(mergeNote); }
       if (lib.status === 'failed' && lib.error) { var nf = document.createElement('div'); nf.className = 'dlfailure'; nf.textContent = '媒体库 NFO：' + lib.error; info.appendChild(nf); }
       if (lib.status === 'done' && lib.dir) {
         var ml = document.createElement('div'); ml.className = 'dlpath dlmedialib';
@@ -1845,7 +1855,7 @@
           if (!window.confirm('取消下载「' + (t.title || '') + '」？已下载的分集文件会保留。')) return;
           postJson('/api/downloads/' + encodeURIComponent(t.id) + '/cancel', {}).then(function () { toast('已请求取消'); refreshDownloads(); }).catch(function (e) { toast(e.message); });
         }, 'cancel'));
-      } else if (!t.legacyDir && (t.status === 'failed' || t.status === 'interrupted' || t.status === 'canceled')) {
+      } else if (!t.legacyDir && (t.status === 'failed' || t.status === 'interrupted' || t.status === 'canceled' || (t.status === 'done' && (t.episodes || []).some(function (e) { return e.status === 'failed'; })))) {
         acts.appendChild(dlAction('重试', '', function () {
           postJson('/api/downloads/' + encodeURIComponent(t.id) + '/retry', {}).then(function () { toast('已重新排队'); refreshDownloads(); }).catch(function (e) { toast(e.message); });
         }, 'retry'));
@@ -6623,6 +6633,7 @@
   $('dDownload').addEventListener('click', openDownloadModal);
   $('dlScopeAll').addEventListener('click', function () { setDlScope('all'); });
   $('dlScopeOne').addEventListener('click', function () { setDlScope('one'); });
+  $('dlMerge').addEventListener('change', updateDlMergeOption);
   $('btnDlOk').addEventListener('click', submitDownload);
   $('btnDlCancel').addEventListener('click', closeDownloadModal);
   $('btnDlRefresh').addEventListener('click', refreshDownloads);
