@@ -307,6 +307,7 @@ html.player-open,html.player-open body{overflow:hidden;overscroll-behavior:none}
 .modal-box h3{margin:0 0 8px;font-size:16px}
 .hint{color:var(--muted);font-size:12.5px;line-height:1.6;margin:0 0 14px}
 .lbl{display:block;font-size:12.5px;color:var(--muted);margin:12px 0 6px}
+.dlmerge-sub{margin:4px 0 6px 22px}
 .input{width:100%}
 .code{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12px;resize:vertical}
 .modal-actions{display:flex;justify-content:flex-end;gap:10px;margin-top:16px}
