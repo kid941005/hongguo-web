@@ -265,8 +265,10 @@ await test("工作流与文档：tag 发布同时生成完整包并作为第三�
   const release = wf.slice(wf.indexOf("  release:"));
   ok(release.includes("name: Publish full package and OTA patch (tag only)"));
   ok(release.includes("node scripts/make-full-package.mjs"));
-  ok(release.includes("--files-from dist/full-package-files.nul"));
-  ok(release.includes("git ls-files -z > dist/full-package-files.nul"));
+  // 补丁步骤的 root 容器会创建 root 拥有的 dist；文件清单必须写在工作区根目录，不能再写 dist（否则 runner 重定向报 Permission denied）。
+  ok(release.includes("--files-from full-package-files.nul"));
+  ok(release.includes("git ls-files -z > full-package-files.nul"));
+  ok(!release.includes("> dist/full-package-files.nul") && !release.includes("--files-from dist/full-package-files.nul"));
   ok(release.includes("gh release create \"${tag}\" \"${patch}\" \"${manifest}\" \"${full}\""));
   ok(release.indexOf("Build update patch") < release.indexOf("Build full release package") && release.indexOf("Build full release package") < release.indexOf("Publish update assets to release"));
   const readme = fs.readFileSync(path.join(APP_ROOT, "README.md"), "utf8");

@@ -299,7 +299,8 @@ jobs:
           commit="$(git rev-parse HEAD)"
           epoch="$(git show -s --format=%ct "${commit}")"
           # 固定 Node 容器里没有 git：由宿主 runner 的 git 给出跟踪文件清单、提交与提交时间。
-          git ls-files -z > dist/full-package-files.nul
+          # dist 可能由上一步 root 容器创建而当前 runner 用户不可写；清单放在 runner 拥有的工作区根目录，容器经 /w 读取。
+          git ls-files -z > full-package-files.nul
           docker run --rm \
             -v "$GITHUB_WORKSPACE:/w" \
             -w /w \
@@ -309,7 +310,7 @@ jobs:
               --repository "${REPOSITORY}" \
               --commit "${commit}" \
               --source-date-epoch "${epoch}" \
-              --files-from dist/full-package-files.nul \
+              --files-from full-package-files.nul \
               --out dist
 
       - name: Publish update assets to release
