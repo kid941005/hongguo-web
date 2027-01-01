@@ -116,14 +116,15 @@ async function run() {
   try { const h3 = await r3.call("home", [{}, false], 15000); assert.equal(h3.list[0].vod_name, "测试剧 1"); } finally { r3.dispose(); }
 
   // 3. 宿主白名单与请求头限制（不发起真实网络）
-  const probeCode = `async function home(input) { const out = {}; const probe = (key, req) => { try { host.fetch(req); out[key] = "allowed"; } catch (e) { out[key] = e.code || e.message; } }; probe("origin", { url: "https://evil.example.com/x" }); probe("scheme", { url: "http://api.example.com/x" }); probe("header", { url: "https://api.example.com/x", headers: { Host: "evil" } }); probe("wildApex", { url: "https://wild.example.com/x", method: "TRACE" }); probe("wildPort", { url: "https://sub.wild.example.com:8443/x", method: "TRACE" }); probe("wildSub", { url: "https://sub.wild.example.com/x", method: "TRACE" }); probe("publish", { url: "https://pub.example.net/x", method: "TRACE" }); probe("media", { url: "https://cdn.example.net/x", method: "TRACE" }); return { items: [{ id: 1, title: JSON.stringify(out) }] }; } module.exports = { home };`;
+  const probeCode = `async function home(input) { const out = {}; const probe = (key, req) => { try { host.fetch(req); out[key] = "allowed"; } catch (e) { out[key] = e.code || e.message; } }; probe("origin", { url: "https://evil.example.com/x" }); probe("scheme", { url: "http://api.example.com/x" }); probe("header", { url: "https://api.example.com/x", method: "TRACE", headers: { Host: "evil" } }); probe("wildApex", { url: "https://wild.example.com/x", method: "TRACE" }); probe("wildPort", { url: "https://sub.wild.example.com:8443/x", method: "TRACE" }); probe("wildSub", { url: "https://sub.wild.example.com/x", method: "TRACE" }); probe("publish", { url: "https://pub.example.net/x", method: "TRACE" }); probe("media", { url: "https://cdn.example.net/x", method: "TRACE" }); return { items: [{ id: 1, title: JSON.stringify(out) }] }; } module.exports = { home };`;
   const probe = new SourceRuntime({ code: probeCode, file: "probe.js", meta: { id: "probe", type: "hghubx", manifest: { id: "probe", name: "probe", version: "1.0.0", catalog: { channels: [] }, network: { origins: ["https://api.example.com", "https://*.wild.example.com"], publishOrigins: ["https://pub.example.net"], mediaOrigins: ["https://cdn.example.net"] } } } });
   try {
     const res = await probe.call("home", [{}, false], 15000);
     const flags = JSON.parse(res.list[0].vod_name);
     assert.equal(flags.origin, "ORIGIN_NOT_ALLOWED");
     assert.equal(flags.scheme, "INSECURE_URL");
-    assert.equal(flags.header, "FORBIDDEN_HEADER");
+    // 上游宿主契约：Host 等 6 个传输头静默丢弃，不再抛 FORBIDDEN_HEADER；走到方法校验说明请求头已放行。
+    assert.equal(flags.header, "METHOD_NOT_ALLOWED");
     // 通配只匹配严格子域且不带端口；publishOrigins 可用于脚本请求，mediaOrigins 不开放给 host.fetch。
     assert.equal(flags.wildApex, "ORIGIN_NOT_ALLOWED");
     assert.equal(flags.wildPort, "ORIGIN_NOT_ALLOWED");

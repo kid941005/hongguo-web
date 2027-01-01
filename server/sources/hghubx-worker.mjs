@@ -10,13 +10,21 @@ const MAX_STORAGE_KEYS = 2000;
 const MAX_STORAGE_VALUE = 128 * 1024;
 const TOKEN_PREFIX = "hg1.";
 const FETCH_METHODS = new Set(["GET", "POST", "HEAD", "PUT", "DELETE"]);
-const FORBIDDEN_HEADERS = new Set(["host", "connection", "keep-alive", "transfer-encoding", "upgrade", "proxy-authorization", "cookie"]);
+// 上游宿主契约：这 6 个逐跳/传输头由宿主静默丢弃，不抛错；Cookie 走独立的 cookies 管线。
+const DROPPED_TRANSPORT_HEADERS = new Set(["host", "connection", "keep-alive", "transfer-encoding", "upgrade", "proxy-authorization"]);
+const MAX_COOKIE_COUNT = 32;
+const MAX_COOKIE_NAME_BYTES = 128;
+const MAX_COOKIE_VALUE_BYTES = 4096;
+const MAX_COOKIE_HEADER_BYTES = 8192;
+const COOKIE_NAME_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
 
 let thread = null;
 let port = null;
 let signal = null;
 let manifest = null;
 let allowedOrigins = [];
+let cookieOrigins = [];
+const cookieJar = new Map();
 let storageFile = null;
 const storage = new Map();
 let availableMethods = new Set();
@@ -52,20 +60,29 @@ function normalizePattern(origin) {
   return String(origin == null ? "" : origin).trim().replace(/\/+$/, "").toLowerCase();
 }
 
-function originAllowed(url) {
+function originMatches(patterns, url) {
   let parsed;
   try { parsed = new URL(String(url)); } catch { return false; }
   if (parsed.protocol !== "https:") return false;
   if (parsed.username || parsed.password) return false;
   const origin = parsed.origin.toLowerCase();
   const hostname = parsed.hostname.toLowerCase();
-  for (const pattern of allowedOrigins) {
+  for (const pattern of patterns) {
     if (!pattern.includes("*")) { if (origin === pattern) return true; continue; }
     const match = /^https:\/\/\*\.([^\/:*]+)$/.exec(pattern);
     // 与上游 origin_entry_matches 一致：通配仅匹配严格子域（不含基域本身），且不接受显式端口。
     if (match && !parsed.port && hostname.length > match[1].length && hostname.endsWith("." + match[1])) return true;
   }
   return false;
+}
+
+function originAllowed(url) {
+  return originMatches(allowedOrigins, url);
+}
+
+// Cookie 只对业务 origins 生效：publishOrigins（发布/上传）与 mediaOrigins 一律不发送、不采集。
+function cookieAllowed(url) {
+  return originMatches(cookieOrigins, url);
 }
 
 function loadStorage() {
@@ -125,7 +142,8 @@ function normalizeRequestHeaders(input) {
   if (keys.length > 64) throw fail("请求头数量过多", "INVALID_INPUT");
   for (const key of keys) {
     const lower = key.toLowerCase();
-    if (FORBIDDEN_HEADERS.has(lower)) throw fail("不允许设置请求头: " + key, "FORBIDDEN_HEADER");
+    if (DROPPED_TRANSPORT_HEADERS.has(lower)) continue;
+    if (lower === "cookie") continue; // 统一由 cookies 管线合并与限额，见 fetchForGuest
     if (!/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(key)) throw fail("请求头名称无效: " + key, "INVALID_HEADER");
     const value = input[key];
     if (value === undefined || value === null) continue;
@@ -135,19 +153,163 @@ function normalizeRequestHeaders(input) {
   return out;
 }
 
-function cookieHeaderOf(cookies) {
-  if (cookies === undefined || cookies === null) return "";
-  if (typeof cookies === "string") return cookies.trim().slice(0, 8192);
-  if (typeof cookies === "object" && !Array.isArray(cookies)) {
-    const parts = [];
-    for (const [key, value] of Object.entries(cookies)) {
-      if (!key || value === undefined || value === null) continue;
-      parts.push(key + "=" + String(value));
-      if (parts.length >= 64) break;
+function cookieNameValid(name) {
+  return typeof name === "string" && name.length > 0 && Buffer.byteLength(name, "utf8") <= MAX_COOKIE_NAME_BYTES && COOKIE_NAME_RE.test(name);
+}
+
+function cookieValueValid(value) {
+  return typeof value === "string" && Buffer.byteLength(value, "utf8") <= MAX_COOKIE_VALUE_BYTES && !/[\r\n;]/.test(value);
+}
+
+// cookies 入参接受 Record<string,string|null> 或 "k=v; ..." 串；null/空值不发送，__proto__ 等名字按普通数据校验。
+function parseRequestCookies(input) {
+  const pairs = [];
+  if (input === undefined || input === null) return pairs;
+  if (typeof input === "string") {
+    for (const part of input.split(";")) {
+      const eq = part.indexOf("=");
+      if (eq < 0) continue;
+      const name = part.slice(0, eq).trim();
+      const value = part.slice(eq + 1).trim();
+      if (!name || !value) continue;
+      if (!cookieNameValid(name) || !cookieValueValid(value)) continue;
+      pairs.push([name, value]);
     }
-    return parts.join("; ");
+    return pairs;
   }
-  return "";
+  if (typeof input === "object" && !Array.isArray(input)) {
+    for (const [name, raw] of Object.entries(input)) {
+      if (raw === undefined || raw === null) continue;
+      const value = String(raw);
+      if (!value) continue;
+      if (!cookieNameValid(name) || !cookieValueValid(value)) continue;
+      pairs.push([name, value]);
+    }
+  }
+  return pairs;
+}
+
+function putCookie(map, name, value) {
+  if (map.has(name)) map.delete(name);
+  map.set(name, value);
+}
+
+// Jar 按 origin 隔离（host-only 语义）：A 源设置的 Cookie 绝不会被带给另一个业务 origin 或 publishOrigin。
+function jarFor(origin) {
+  let jar = cookieJar.get(origin);
+  if (!jar) { jar = new Map(); cookieJar.set(origin, jar); }
+  return jar;
+}
+
+// 合并 jar 与显式 Cookie：显式 cookies 参数 > headers.Cookie > jar。
+function composeCookieHeader(jar, explicitPairs) {
+  const map = new Map();
+  for (const [name, value] of jar) if (value) putCookie(map, name, value);
+  for (const [name, value] of explicitPairs) putCookie(map, name, value);
+  while (map.size > MAX_COOKIE_COUNT) map.delete(map.keys().next().value);
+  const parts = [];
+  let bytes = 0;
+  for (const [name, value] of map) {
+    if (!value) continue;
+    const part = name + "=" + value;
+    const added = Buffer.byteLength(part, "utf8") + (parts.length ? 2 : 0);
+    if (bytes + added > MAX_COOKIE_HEADER_BYTES) break;
+    parts.push(part);
+    bytes += added;
+  }
+  return parts.join("; ");
+}
+
+// runtime 会把多个 Set-Cookie 用 ", " 合并成单值；按“逗号后紧跟 name=”切分，避开 Expires 的日期逗号与引号内逗号。
+function splitSetCookieHeader(value) {
+  if (Array.isArray(value)) return value.flatMap((item) => splitSetCookieHeader(String(item)));
+  if (typeof value !== "string" || !value.trim()) return [];
+  const out = [];
+  let current = "";
+  let quoted = false;
+  for (let i = 0; i < value.length; i += 1) {
+    const ch = value[i];
+    if (ch === "\n" || ch === "\r") { out.push(current); current = ""; continue; }
+    if (quoted) {
+      current += ch;
+      if (ch === "\\" && i + 1 < value.length) { current += value[i + 1]; i += 1; }
+      else if (ch === '"') quoted = false;
+      continue;
+    }
+    if (ch === '"') { quoted = true; current += ch; continue; }
+    if (ch === "," && /^[ \t]*[^;,\s=]+=/.test(value.slice(i + 1))) { out.push(current); current = ""; continue; }
+    current += ch;
+  }
+  out.push(current);
+  return out.map((item) => item.trim()).filter(Boolean);
+}
+
+function parseSetCookie(line, now) {
+  const semi = line.indexOf(";");
+  const pair = (semi < 0 ? line : line.slice(0, semi)).trim();
+  const eq = pair.indexOf("=");
+  if (eq <= 0) return null;
+  const name = pair.slice(0, eq).trim();
+  const value = pair.slice(eq + 1).trim();
+  if (!cookieNameValid(name) || !cookieValueValid(value)) return null;
+  let maxAge = null;
+  let expires = null;
+  if (semi >= 0) {
+    for (const attr of line.slice(semi + 1).split(";")) {
+      const aeq = attr.indexOf("=");
+      const aname = (aeq < 0 ? attr : attr.slice(0, aeq)).trim().toLowerCase();
+      const avalue = aeq < 0 ? "" : attr.slice(aeq + 1).trim();
+      if (aname === "max-age" && /^-?\d+$/.test(avalue)) maxAge = Number(avalue);
+      else if (aname === "expires" && expires === null) { const t = Date.parse(avalue); if (Number.isFinite(t)) expires = t; }
+    }
+  }
+  let cleared = value === "";
+  if (maxAge !== null) cleared = maxAge <= 0;
+  else if (expires !== null) cleared = expires <= now;
+  return { name, value: cleared ? "" : value };
+}
+
+function collectResponseCookies(jar, rawHeaders, now) {
+  const touched = new Map();
+  const sources = [];
+  for (const [key, value] of Object.entries(rawHeaders || {})) {
+    const lower = String(key).toLowerCase();
+    if (lower === "set-cookie" || lower === "set-cookie2") sources.push(value);
+  }
+  for (const value of sources) {
+    for (const line of splitSetCookieHeader(value)) {
+      const parsed = parseSetCookie(line, now);
+      if (!parsed) continue;
+      if (parsed.value) {
+        if (jar.has(parsed.name)) jar.delete(parsed.name);
+        jar.set(parsed.name, parsed.value);
+        while (jar.size > MAX_COOKIE_COUNT) jar.delete(jar.keys().next().value);
+      } else {
+        jar.delete(parsed.name);
+      }
+      putCookie(touched, parsed.name, parsed.value);
+    }
+  }
+  return touched;
+}
+
+function responseCookiesOut(touched, jar) {
+  const cookies = Object.create(null);
+  const parts = [];
+  let bytes = 0;
+  for (const [name, value] of touched) {
+    Object.defineProperty(cookies, name, { value, enumerable: true, writable: true, configurable: true });
+    if (!value) continue;
+    // cookies 保留本次所有收到的 Set-Cookie（含被 Jar 淘汰的项，保持既有契约）；cookieHeader 则必须是
+    // 本次仍然生效的值：已被后续 Set-Cookie 覆盖/清除，或因超过 32 个被 Jar 淘汰的最旧项不再声称生效。
+    if (!jar || jar.get(name) !== value) continue;
+    const part = name + "=" + value;
+    const added = Buffer.byteLength(part, "utf8") + (parts.length ? 2 : 0);
+    if (parts.length >= MAX_COOKIE_COUNT || bytes + added > MAX_COOKIE_HEADER_BYTES) continue;
+    parts.push(part);
+    bytes += added;
+  }
+  return { cookies, cookieHeader: parts.join("; ") };
 }
 
 function toBuffer(value) {
@@ -191,13 +353,17 @@ async function fetchForGuest(payload, callId, op) {
   const method = op === "browser" ? "GET" : String(req.method || "GET").toUpperCase();
   if (!FETCH_METHODS.has(method)) throw fail("host.fetch 不支持方法: " + method, "METHOD_NOT_ALLOWED");
   let headers = normalizeRequestHeaders(req.headers);
-  const cookies = cookieHeaderOf(req.cookies);
-  if (cookies && method !== "HEAD") {
-    let merged = cookies;
-    for (const key of Object.keys(headers)) if (key.toLowerCase() === "cookie") merged = merged ? headers[key] + "; " + merged : headers[key];
-    for (const key of Object.keys(headers)) if (key.toLowerCase() === "cookie") delete headers[key];
-    headers.Cookie = merged;
+  // 显式 Cookie：先 headers.Cookie，再 cookies 参数（同名以后者为准），与 jar 合并后统一限额。
+  const explicitPairs = [];
+  if (req.headers && typeof req.headers === "object" && !Array.isArray(req.headers)) {
+    for (const key of Object.keys(req.headers)) if (key.toLowerCase() === "cookie") explicitPairs.push(...parseRequestCookies(req.headers[key]));
   }
+  explicitPairs.push(...parseRequestCookies(req.cookies));
+  const cookieEnabled = cookieAllowed(parsed.toString());
+  const initialOrigin = parsed.origin.toLowerCase();
+  const jar = cookieEnabled ? jarFor(initialOrigin) : null;
+  const initialCookieHeader = jar ? composeCookieHeader(jar, explicitPairs) : "";
+  if (initialCookieHeader) Object.defineProperty(headers, "Cookie", { value: initialCookieHeader, enumerable: true, writable: true, configurable: true });
   let body;
   if (method !== "GET" && method !== "HEAD") {
     if (req.bodyB64 !== undefined && req.bodyB64 !== null && req.bodyB64 !== "") {
@@ -220,12 +386,21 @@ async function fetchForGuest(payload, callId, op) {
   let currentHeaders = Object.assign({}, headers);
   let currentBody = body;
   let result = null;
+  const responseCookies = new Map();
+  // 一旦重定向离开初始 origin，本次请求剩余的所有跳（含同 origin 与返回初始 origin）都不再收发 Cookie。
+  let leftInitialOrigin = false;
   for (let hop = 0; hop <= 5; hop += 1) {
     if (!originAllowed(currentUrl)) throw fail("重定向目标不在 manifest.network 来源白名单内", "ORIGIN_NOT_ALLOWED");
     const remaining = Math.max(500, deadline - Date.now());
     result = await parentFetch({ url: currentUrl, method: currentMethod, headers: currentHeaders, body: currentBody, redirect: "manual", timeoutMs: Math.min(timeout, remaining) }, callId);
     const status = Number(result && result.status) || 0;
     const respHeaders = (result && result.headers && typeof result.headers === "object") ? result.headers : {};
+    // 仅初始业务 origin 的同源响应可写入 Cookie；跨 origin、publishOrigins、mediaOrigins 不采集。
+    let hopOrigin = "";
+    try { hopOrigin = new URL(currentUrl).origin.toLowerCase(); } catch {}
+    if (jar && !leftInitialOrigin && hopOrigin === initialOrigin) {
+      for (const [name, value] of collectResponseCookies(jar, respHeaders, Date.now())) putCookie(responseCookies, name, value);
+    }
     const location = respHeaders.location || respHeaders.Location || "";
     const isRedirect = status === 301 || status === 302 || status === 303 || status === 307 || status === 308;
     if (redirect !== "follow" || !isRedirect || !location) break;
@@ -240,8 +415,16 @@ async function fetchForGuest(payload, callId, op) {
       nextMethod = "GET"; nextBody = undefined; dropBodyHeaders(nextHeaders);
     }
     let sameOrigin = false;
-    try { sameOrigin = new URL(nextUrl).origin === new URL(currentUrl).origin; } catch {}
+    let nextOrigin = "";
+    try { const nextU = new URL(nextUrl); sameOrigin = nextU.origin === new URL(currentUrl).origin; nextOrigin = nextU.origin.toLowerCase(); } catch {}
+    if (nextOrigin !== initialOrigin) leftInitialOrigin = true;
     if (!sameOrigin) stripSensitiveHeaders(nextHeaders);
+    else if (jar && !leftInitialOrigin) {
+      // 同源重定向：用已合并新 Set-Cookie 的 jar 重算下一跳 Cookie（显式 Cookie 继续携带）。
+      for (const key of Object.keys(nextHeaders)) if (key.toLowerCase() === "cookie") delete nextHeaders[key];
+      const nextCookie = composeCookieHeader(jar, explicitPairs);
+      if (nextCookie) Object.defineProperty(nextHeaders, "Cookie", { value: nextCookie, enumerable: true, writable: true, configurable: true });
+    }
     currentUrl = nextUrl; currentMethod = nextMethod; currentBody = nextBody; currentHeaders = nextHeaders;
   }
   const status = Number(result && result.status) || 0;
@@ -255,7 +438,8 @@ async function fetchForGuest(payload, callId, op) {
   const buf = toBuffer(result && result.bytes);
   if (buf.length > MAX_RESPONSE_BYTES) throw fail("上游响应超过 2MB 上限", "RESPONSE_TOO_LARGE");
   const text = responseType === "base64" ? "" : (result && typeof result.text === "string" ? result.text : buf.toString("utf8"));
-  const out = { ok: status >= 200 && status < 300, status, url: currentUrl, headers: outHeaders, cookies: {}, cookieHeader: "", text };
+  const outCookie = responseCookiesOut(responseCookies, jar);
+  const out = { ok: status >= 200 && status < 300, status, url: currentUrl, headers: outHeaders, cookies: outCookie.cookies, cookieHeader: outCookie.cookieHeader, text };
   if (responseType === "base64") out.bodyBase64 = buf.toString("base64");
   return out;
 }
@@ -612,6 +796,13 @@ function boot(message) {
     const pattern = normalizePattern(item);
     if (pattern && !allowedOrigins.includes(pattern)) allowedOrigins.push(pattern);
   }
+  // Cookie Jar 只绑定业务 origins，publishOrigins 不参与收发；每次启动/重载源时清空（内存级，不落盘）。
+  cookieOrigins = [];
+  for (const item of origins) {
+    const pattern = normalizePattern(item);
+    if (pattern && !cookieOrigins.includes(pattern)) cookieOrigins.push(pattern);
+  }
+  cookieJar.clear();
   const baseOrigin = origins.map(normalizePattern).find((value) => value && !value.includes("*")) || "";
   const manifestId = manifest && manifest.id ? String(manifest.id) : "hghubx-source";
   const hostConfig = {

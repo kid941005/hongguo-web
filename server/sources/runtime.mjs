@@ -666,6 +666,12 @@ export class SourceRuntime {
         if (record.abortReason) throw record.abortReason;
         const headers = {};
         response.headers.forEach((value, key) => { headers[key] = value; });
+        // Node/undici 的 Headers.forEach 会把多个 Set-Cookie 逐条回调，对象赋值只剩最后一条；
+        // 用 getSetCookie() 取全量并按 ", " 合并保留（旧实现没有该 API 时保持 forEach 结果）。
+        if (typeof response.headers.getSetCookie === "function") {
+          const setCookies = response.headers.getSetCookie();
+          if (Array.isArray(setCookies) && setCookies.length) headers["set-cookie"] = setCookies.join(", ");
+        }
         send({
           ok: true,
           result: {

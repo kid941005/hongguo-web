@@ -195,6 +195,15 @@ async function waitFinal(manager, id, timeoutMs = 5000) {
     await sleep(10);
   }
 }
+async function waitLibrary(manager, id, timeoutMs = 5000) {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const task = manager.get(id);
+    if (task.library && task.library.status === 'done') return task;
+    if (Date.now() >= deadline) throw new Error('等待目录整理完成超时 ' + id + ' status=' + task.status + ' library=' + JSON.stringify(task.library));
+    await sleep(10);
+  }
+}
 async function cleanup(dir, manager) {
   try { await manager.ready; } catch {}
   for (let i = 0; i < 40 && manager && manager.active() > 0; i += 1) await sleep(25);
@@ -322,26 +331,41 @@ await scenario('P7-DL-4 磁盘余量不足：下载不启动 ffmpeg，合并不�
   } finally { await cleanup(ctx.dir, ctx.manager); }
 });
 
-await scenario('P7-DL-5 合并成品不覆盖同名分集或同剧其它任务已有成品', async () => {
-  // A：剧名恰好等于第一集文件名（去掉 .mp4），旧逻辑会写出 001-E1.mp4 覆盖分集。
+await scenario('P7-DL-5 合集后任务目录只留规范长视频：不覆盖同名分集，同目录多任务共享最新合集', async () => {
+  // A：剧名恰好等于第一集文件名（去掉 .mp4），旧的合并命名会覆盖分集；新语义下成品用带 task id 的独立文件名，随后原始分集被清理。
   const kitA = makeSpawnKit({ probeFor: ({ base }) => ({ codec: 'h264', width: 640, height: 360, duration: base.includes('-merged-') ? 4 : 2 }) });
   const providerA = successProvider({ e1: mp4Data('EONE'), e2: mp4Data('ETWO') });
   const ctxA = makeManager({ catalog: catalogOf({ coll: { title: '001-E1', episodes: ['e1', 'e2'] } }), provider: providerA, kit: kitA });
   try {
     await ctxA.manager.ready;
     const created = await ctxA.manager.create({ source: 'builtin', id: 'coll', merge: true });
-    const task = await waitFinal(ctxA.manager, created.id);
-    check(task.status === 'done' && task.merged.status === 'done', '合并应成功：' + JSON.stringify({ status: task.status, merged: task.merged, error: task.error }));
+    await waitFinal(ctxA.manager, created.id);
+    const task = await waitLibrary(ctxA.manager, created.id);
+    check(task.status === 'done' && task.merged.status === 'done', '合并应成功：' + JSON.stringify({ status: task.status, merged: task.merged, error: task.error, library: task.library }));
     const taskDir = path.join(ctxA.dir, 'downloads', '001-E1');
-    const mergedName = path.basename(fs.readdirSync(taskDir).find((name) => name.includes('-merged-')) || '');
-    check(!!mergedName && mergedName.includes(task.id), '冲突时合并成品应使用带 task id 的独立文件名：' + JSON.stringify(fs.readdirSync(taskDir)));
-    check(fs.readFileSync(path.join(taskDir, '001-E1.mp4')).equals(mp4Data('EONE')), '第一集文件不得被合并成品覆盖');
-    check(fs.readFileSync(path.join(taskDir, mergedName)).length === 32, '合并成品应存在且为 ffmpeg 输出');
+    check(task.dir === taskDir, '任务目录应为 downloads/001-E1：' + task.dir);
+    const visible = fs.readdirSync(taskDir).filter((name) => !name.startsWith('.hongguo-'));
+    const mergedName = '001-E1-merged-' + task.id + '.mp4';
+    check(visible.includes(mergedName), '剧名撞上分集文件名时合并成品应使用带 task id 的独立文件名：' + JSON.stringify(visible));
+    check(visible.includes('movie.nfo'), '合集应生成 movie.nfo：' + JSON.stringify(visible));
+    check(visible.length === 2, '合集任务目录只保留规范长视频与 movie.nfo（分集 raw/nfo/临时文件不保留）：' + JSON.stringify(visible));
+    check(!visible.includes('001-E1.mp4') && !visible.includes('002-E2.mp4') && !visible.includes('001-E1.nfo') && !visible.includes('002-E2.nfo'), '原始分集文件与同名 NFO 应已清理：' + JSON.stringify(visible));
+    check(task.library.mode === 'movie' && task.library.dir === taskDir && task.library.file === mergedName, 'library 应指向任务目录里的独立合集文件：' + JSON.stringify(task.library));
+    check(task.library.episodes === 2, 'library.episodes 应记录 2 集：' + task.library.episodes);
+    check(task.merged.file === '/api/downloads/' + task.id + '/file', '公开 merged 应提供 /file 播放地址：' + JSON.stringify(task.merged));
+    check(task.episodes.length === 2 && task.episodes.every((ep) => ep.purged === true && ep.bytes === 0 && ep.file === ''), '合集成功后各集应标记 purged=true、bytes=0 且分集播放地址为空：' + JSON.stringify(task.episodes.map((ep) => ({ purged: ep.purged, bytes: ep.bytes, file: ep.file }))));
+    const mergedBytes = fs.readFileSync(path.join(taskDir, mergedName));
+    check(mergedBytes.length === 32 && mergedBytes.equals(Buffer.alloc(32)), '合并成品应为 ffmpeg 输出（32 字节默认 A 内容）：' + mergedBytes.length + ' 字节');
     const served = await captureServe(ctxA.manager, task.id, 'merged');
-    check(served.status === 200 && served.body.length === 32, '合并成品应可通过 /file 提供');
+    check(served.status === 200 && served.body.length === 32 && served.body.equals(Buffer.alloc(32)), '规范长视频应可通过 /api/downloads/:id/file/merged 播放');
+    let epErr = null;
+    try { await captureServe(ctxA.manager, task.id, 0); } catch (error) { epErr = error; }
+    check(epErr && epErr.code === 'NOT_FOUND', '合集成功后原始分集播放入口应 NOT_FOUND：' + (epErr && epErr.code));
+    check(!fs.existsSync(path.join(ctxA.dir, 'media-library')), '不再创建 media-library 硬链镜像目录');
   } finally { await cleanup(ctxA.dir, ctxA.manager); }
 
-  // B：同一部剧先后两个任务共用目录，第二个任务的合并成品不得覆盖第一个任务的长视频。
+  // B：同一部剧先后两个任务共用目录，都合并成功。新语义只保留一个规范长视频（最新任务产物），旧合集文件被清理，
+  // 两个任务 library 都指向该规范文件，公开 merged 均可用共享 library.file 播放（不再各自保留重复成品）。
   const kitB = makeSpawnKit({
     ffmpegFor: ({ n }) => ({ mode: 'success', write: Buffer.alloc(32, n === 1 ? 0x41 : 0x42), delayMs: 1 }),
     probeFor: ({ base }) => ({ codec: 'h264', width: 640, height: 360, duration: base.includes('-merged-') || base === 'SameTitle.mp4' ? 4 : 2 }),
@@ -351,25 +375,41 @@ await scenario('P7-DL-5 合并成品不覆盖同名分集或同剧其它任务�
   try {
     await ctxB.manager.ready;
     const first = await ctxB.manager.create({ source: 'builtin', id: 'same', merge: true });
-    const firstTask = await waitFinal(ctxB.manager, first.id);
+    await waitFinal(ctxB.manager, first.id);
+    const firstTask = await waitLibrary(ctxB.manager, first.id);
     check(firstTask.merged.status === 'done', '第一个任务合并应成功：' + JSON.stringify(firstTask.merged) + ' ' + firstTask.error);
     const taskDir = path.join(ctxB.dir, 'downloads', 'SameTitle');
     check(fs.existsSync(path.join(taskDir, 'SameTitle.mp4')), '无冲突时沿用 剧名.mp4：' + JSON.stringify(fs.readdirSync(taskDir)));
     const firstBytes = fs.readFileSync(path.join(taskDir, 'SameTitle.mp4'));
-    check(firstBytes[0] === 0x41, '第一个成品应为 A 内容');
+    check(firstBytes.length === 32 && firstBytes[0] === 0x41, '第一个成品应为 A 内容（32 字节）');
+    check(firstTask.library.mode === 'movie' && firstTask.library.dir === taskDir && firstTask.library.file === 'SameTitle.mp4', '第一个任务 library 应指向 SameTitle.mp4：' + JSON.stringify(firstTask.library));
+    check(fs.readdirSync(taskDir).filter((name) => !name.startsWith('.hongguo-')).length === 2, '第一个任务整理后目录应只有 SameTitle.mp4 与 movie.nfo：' + JSON.stringify(fs.readdirSync(taskDir)));
     const second = await ctxB.manager.create({ source: 'builtin', id: 'same', merge: true });
     check(second.id !== firstTask.id, '已完成后再 create 应生成新任务');
-    const secondTask = await waitFinal(ctxB.manager, second.id);
-    check(secondTask.merged.status === 'done', '第二个任务合并应成功：' + JSON.stringify(secondTask.merged) + ' ' + secondTask.error);
-    const names = fs.readdirSync(taskDir);
-    const secondMerged = names.find((name) => name.includes('-merged-') && name.includes(second.id));
-    check(!!secondMerged, '第二个任务的成品应带独立文件名：' + JSON.stringify(names));
-    check(fs.readFileSync(path.join(taskDir, 'SameTitle.mp4')).equals(firstBytes), '第一个任务的成品不得被第二个任务覆盖');
-    check(fs.readFileSync(path.join(taskDir, secondMerged))[0] === 0x42, '第二个成品内容应为 B');
+    await waitFinal(ctxB.manager, second.id);
+    const secondTask = await waitLibrary(ctxB.manager, second.id);
+    check(secondTask.status === 'done' && secondTask.merged.status === 'done', '第二个任务合并应成功：' + JSON.stringify({ status: secondTask.status, merged: secondTask.merged, error: secondTask.error }));
+    check(secondTask.dir === taskDir, '同剧第二个任务应复用同一任务目录：' + secondTask.dir);
+    const visible = fs.readdirSync(taskDir).filter((name) => !name.startsWith('.hongguo-'));
+    const secondMerged = 'SameTitle-merged-' + secondTask.id + '.mp4';
+    check(visible.includes(secondMerged), '第二个任务的成品应带独立文件名：' + JSON.stringify(visible));
+    check(visible.includes('movie.nfo') && visible.length === 2, '合集目录只保留一个规范长视频与 movie.nfo：' + JSON.stringify(visible));
+    check(!visible.includes('SameTitle.mp4'), '旧任务合集文件应被清理，不再重复保存：' + JSON.stringify(visible));
+    const secondBytes = fs.readFileSync(path.join(taskDir, secondMerged));
+    check(secondBytes.length === 32 && secondBytes[0] === 0x42, '规范合集内容应为第二个任务的 B 输出');
+    check(secondTask.library.status === 'done' && secondTask.library.mode === 'movie' && secondTask.library.dir === taskDir && secondTask.library.file === secondMerged, '第二个任务 library 应指向规范合集：' + JSON.stringify(secondTask.library));
+    check(secondTask.merged.bytes === 32, '第二个任务 publicTask.merged.bytes 应为 32：' + JSON.stringify(secondTask.merged));
+    check(secondTask.merged.file === '/api/downloads/' + second.id + '/file', '第二个任务 publicTask.merged 播放地址：' + JSON.stringify(secondTask.merged));
+    const firstAfter = ctxB.manager.get(first.id);
+    check(firstAfter.library.status === 'done' && firstAfter.library.mode === 'movie' && firstAfter.library.dir === taskDir && firstAfter.library.file === secondMerged, '第一个任务 library 应共享指向规范合集：' + JSON.stringify(firstAfter.library));
+    check(firstAfter.merged.status === 'done' && firstAfter.merged.file === '/api/downloads/' + first.id + '/file', '第一个任务 publicTask.merged 应可用共享 library.file 播放：' + JSON.stringify(firstAfter.merged));
+    check(firstAfter.merged.bytes === 0, '共享合集的 publicTask.merged.bytes 为 0（不重复计费/不分集重复）：' + firstAfter.merged.bytes);
+    check(firstAfter.episodes.every((ep) => ep.purged === true && ep.bytes === 0 && ep.file === ''), '第一个任务被清理的分集应标记 purged：' + JSON.stringify(firstAfter.episodes.map((ep) => ({ purged: ep.purged, bytes: ep.bytes, file: ep.file }))));
     const servedFirst = await captureServe(ctxB.manager, firstTask.id, 'merged');
-    check(servedFirst.status === 200 && servedFirst.body[0] === 0x41, '第一个任务仍应读到自己的成品');
+    check(servedFirst.status === 200 && servedFirst.body.length === 32 && servedFirst.body[0] === 0x42, '第一个任务应能播放共享的规范合集（B 内容）');
     const servedSecond = await captureServe(ctxB.manager, secondTask.id, 'merged');
-    check(servedSecond.status === 200 && servedSecond.body[0] === 0x42, '第二个任务应读到自己的成品');
+    check(servedSecond.status === 200 && servedSecond.body.length === 32 && servedSecond.body[0] === 0x42, '第二个任务应读到自己的规范合集');
+    check(!fs.existsSync(path.join(ctxB.dir, 'media-library')), '不再创建 media-library 硬链镜像目录');
   } finally { await cleanup(ctxB.dir, ctxB.manager); }
 });
 

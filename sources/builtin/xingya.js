@@ -21,7 +21,14 @@ const meta = {
 
 const HOST = "https://app.whjzjx.cn";
 const LOGIN_HOST = "https://u.shytkjgs.com";
-const DEVICE = "24250683a3bdb3f118dff25ba4b1cba1a";
+// 上游 login 以 device 作为匿名账号标识。写死的 device 对应账号会被上游封禁，
+// 之后所有接口返回 { code: "FromValidate", msg: "账号已被禁用" }；
+// 因此每次运行时生成新的 32 位十六进制设备号，并可被重登时轮换。
+function makeDevice() {
+  let id = "";
+  for (let i = 0; i < 32; i += 1) id += Math.floor(Math.random() * 16).toString(16);
+  return id;
+}
 const UA = "okhttp/3.12.11";
 const PAGE_SIZE = 24;
 const MAX_PAGE = 50;
@@ -31,6 +38,9 @@ const states = new Map();
 
 let token = "";
 let tokenAt = 0;
+let device = makeDevice();
+let authVersion = 0;
+let loginPromise = null;
 
 const text = (v) => (v === null || v === undefined ? "" : String(v));
 const number = (v) => {
@@ -59,35 +69,59 @@ function packPage(state, page, list, hasMore, pageCount) {
   return result;
 }
 
-async function login() {
-  const res = await fetch(LOGIN_HOST + "/user/v1/account/login", {
-    method: "POST",
-    headers: {
-      "User-Agent": "okhttp/4.10.0",
-      "platform": "1",
-      "Content-Type": "application/json"
-    },
-    body: JSON.stringify({ device: DEVICE }),
-    timeoutMs: 15000
-  });
-  const raw = await res.text();
-  if (!res.ok) throw failure("星芽登录返回 HTTP " + res.status, "HTTP_" + res.status);
-  let data = null;
-  try { data = JSON.parse(raw); } catch (e) { throw failure("星芽登录返回非 JSON", "INVALID_RESPONSE"); }
-  const value = data && data.data && data.data.token;
-  if (!value) throw failure("星芽登录失败", "LOGIN_FAILED");
-  token = text(value);
-  tokenAt = Date.now();
-  return token;
+// 同一实例只允许一个在途登录。device 在创建 Promise 前同步捕获，避免并发失败时
+// 各请求轮换全局 device，却拿到同一个在途登录返回的另一代 token。
+function loginOnce() {
+  if (loginPromise) return loginPromise;
+  const currentDevice = device;
+  loginPromise = (async () => {
+    try {
+      const res = await fetch(LOGIN_HOST + "/user/v1/account/login", {
+        method: "POST",
+        headers: {
+          "User-Agent": "okhttp/4.10.0",
+          "platform": "1",
+          "Content-Type": "application/json"
+        },
+        body: JSON.stringify({ device: currentDevice }),
+        timeoutMs: 15000
+      });
+      const raw = await res.text();
+      if (!res.ok) throw failure("星芽登录返回 HTTP " + res.status, "HTTP_" + res.status);
+      let data = null;
+      try { data = JSON.parse(raw); } catch (e) { throw failure("星芽登录返回非 JSON", "INVALID_RESPONSE"); }
+      const value = data && data.data && data.data.token;
+      if (!value) throw failure("星芽登录失败", "LOGIN_FAILED");
+      token = text(value);
+      tokenAt = Date.now();
+      authVersion += 1;
+      return token;
+    } finally {
+      loginPromise = null;
+    }
+  })();
+  return loginPromise;
 }
 
 async function ensureToken(force) {
   if (!force && token && Date.now() - tokenAt < TOKEN_TTL) return token;
-  return await login();
+  return await loginOnce();
+}
+
+// seenVersion 是发起请求时所用 token 的代号。若其它并发请求已换成新一代 token，
+// 本次直接复用；否则只轮换一次 device，清除旧 token 后共用同一在途登录。
+async function refreshAuth(seenVersion) {
+  if (loginPromise) return await loginPromise;
+  if (authVersion !== seenVersion && token) return token;
+  device = makeDevice();
+  token = "";
+  tokenAt = 0;
+  return await loginOnce();
 }
 
 async function requestJson(url, options, retried) {
   const current = await ensureToken(false);
+  const authSeen = authVersion;
   const opts = options || {};
   const headers = Object.assign({}, opts.headers || {}, {
     "User-Agent": UA,
@@ -106,9 +140,9 @@ async function requestJson(url, options, retried) {
   try { data = JSON.parse(raw); } catch (e) { throw failure("星芽接口返回非 JSON", "INVALID_RESPONSE"); }
   const code = text(data && data.code).toLowerCase(); // 上游 code 有 0/'0'/'ok' 多种写法，统一归一化再判
   if (data && data.code !== undefined && data.code !== null && data.code !== "" && code !== "ok" && code !== "0") {
-    // token 过期时自动重登一次
-    if (!retried && /Unauthorized|签名失败/i.test(text(data.code) + text(data.msg))) {
-      await ensureToken(true);
+    // token 过期或 device 账号被上游禁用时：换设备号重登并重试一次。
+    if (!retried && /Unauthorized|签名失败|FromValidate|账号已被禁用/i.test(text(data.code) + " " + text(data.msg))) {
+      await refreshAuth(authSeen);
       return await requestJson(url, options, true);
     }
     throw failure(text(data.msg) || "星芽接口拒绝请求", "REJECTED");
@@ -145,6 +179,8 @@ function init(extend) {
   states.clear();
   token = "";
   tokenAt = 0;
+  authVersion += 1;
+  device = makeDevice();
 }
 
 async function home(filter) {

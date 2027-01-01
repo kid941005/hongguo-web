@@ -490,7 +490,7 @@ scenario('P2-11 完成态 retry 拒绝且同 series 活跃时 failed retry 返�
         await manager.retry(doneTask.id);
         record(false, 'done 任务 retry 应被拒绝，实际成功');
       } catch (error) {
-        record(/只有失败|仅失败|只能重试|可以重试/.test(String(error.message)), 'done 任务 retry 错误信息不符：' + String(error.message));
+        record(/没有待重试|待重试|只有失败|仅失败|只能重试|可以重试/.test(String(error.message)), 'done 任务 retry 错误信息不符：' + String(error.message));
       }
       check(manager.get(doneTask.id).status === 'done', 'retry 被拒后 done 任务状态不应变化');
 
@@ -621,7 +621,10 @@ scenario('P3-5 #47 编码/分辨率不一致默认走 compat 归一化后合并'
   const provider = successProvider({ m1: mp4Data('M1'), m2: mp4Data('M2') });
   await withManager({ catalog, provider, kit }, async ({ manager }) => {
     const created = await manager.create({ source: 'hongguo', id: 'compatmix', quality: 'auto' });
-    await waitUntil(() => ['done', 'failed'].includes(manager.get(created.id).status), 'compat 合并任务结束', 8000);
+    await waitUntil(() => {
+      const t = manager.get(created.id);
+      return t.status === 'failed' || (t.status === 'done' && t.library && t.library.status === 'done');
+    }, 'compat 合并任务结束并整理合集目录', 8000);
     const task = manager.get(created.id);
     check(task.merged.status === 'done', '混合编码/分辨率应归一化后合并为 done，实际 ' + task.merged.status + ' error=' + task.merged.error);
     check(task.merged.mode === 'compat', '合并模式应标为 compat，实际 ' + task.merged.mode);
@@ -640,9 +643,18 @@ scenario('P3-5 #47 编码/分辨率不一致默认走 compat 归一化后合并'
     check(path.dirname(listArg) === task.dir && path.basename(listArg).startsWith('.concat-' + task.id + '-'), 'concat 清单应位于任务目录：' + listArg);
     const normLines = listContent.trim().split(/\r?\n/);
     check(normLines.length === 2 && normLines.every((line) => line.includes('.norm-')), 'concat 清单应只引用两个归一化临时文件：' + listContent);
-    const names = fs.readdirSync(task.dir);
+    const names = fs.readdirSync(task.dir).filter((name) => !name.startsWith('.hongguo-'));
     check(!names.some((name) => name.startsWith('.norm-') || name.includes('.part.mp4') || name.endsWith('.txt')), '合并完成后不得残留归一化/分片/清单临时文件：' + JSON.stringify(names));
-    check(names.includes('CompatMix.mp4') && names.includes('001-E1.mp4') && names.includes('002-E2.mp4'), '应保留每集原文件并生成合并成品：' + JSON.stringify(names));
+    // 新语义：合集成功后在任务目录只保留规范长视频 + movie.nfo，分集 raw/nfo 与 tvshow.nfo 被清理（不再有 media-library 硬链镜像）。
+    check(names.includes('CompatMix.mp4') && names.includes('movie.nfo'), '合集模式应保留规范长视频与 movie.nfo：' + JSON.stringify(names));
+    check(names.length === 2, '合集任务目录只应有规范长视频与 movie.nfo：' + JSON.stringify(names));
+    check(!names.some((name) => /^(001-E1|002-E2)\.(mp4|nfo)$/.test(name) || name === 'tvshow.nfo'), '合集成功后分集 raw mp4、分集 nfo 与 tvshow.nfo 应被清除：' + JSON.stringify(names));
+    check(task.library.status === 'done' && task.library.mode === 'movie' && task.library.dir === task.dir && task.library.file === 'CompatMix.mp4', 'library 应为 movie 模式并指向任务目录里的规范长视频：' + JSON.stringify(task.library));
+    check(task.library.episodes === 2, 'library.episodes 应记录已下载分集数 2：' + task.library.episodes);
+    check(task.merged.status === 'done' && task.merged.file === '/api/downloads/' + task.id + '/file', '公开 merged 应提供本任务播放地址：' + JSON.stringify(task.merged));
+    check(task.episodes.length === 2 && task.episodes.every((ep) => ep.purged === true && ep.bytes === 0 && ep.file === ''), '合集成功后分集应标记 purged=true、bytes=0 且无分集播放地址：' + JSON.stringify(task.episodes.map((ep) => ({ purged: ep.purged, bytes: ep.bytes, file: ep.file }))));
+    check(!fs.existsSync(path.join(task.dir, '..', '..', 'media-library')), '不再创建 media-library 硬链镜像目录');
+    check(fs.readFileSync(path.join(task.dir, 'CompatMix.mp4')).length === 32, '规范长视频应为 ffmpeg 合并输出');
   });
 });
 

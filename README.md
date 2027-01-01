@@ -35,7 +35,7 @@
 | 第三方源 | 糖葫芦单文件 JS（`spider`）与 HGhubX v1 单源 JSON（`schemaVersion` / `manifest` / `code`）均可导入；各自运行在受限子进程沙箱；网页内导入 / 自检 / 删除 / 自动更新；多源聚合搜索；播放失败自动换源；直连 / 代理线路一键切换 |
 | 发现 | 首页、分类分页、搜索、推荐（多榜单真实评分合并，可按男频 / 女频偏好重排）、猜你喜欢（协同过滤 + 相似题材 + 热门兜底）、无限滚动 |
 | 播放 | HLS 多码率切档、当前分辨率徽标、0.5×–2× 倍速、全屏、上一集 / 下一集、定时关闭（5–720 分钟或播完本剧）、换集工具栏静默、常显进度、单击暂停 / 双击全屏、失败诊断、替代源 |
-| 下载 | 详情页一键下载到 NAS（服务端后台执行，关页面不中断）；选集里每集带 ⬇ 角标可单集直下；完结剧下载全集，可合并为一个长视频；保存目录可自定义；完结后可在独立媒体库目录硬链接分集并生成 Emby / 飞牛影视可识别的 NFO，详见 [下载媒体库 NFO](docs/下载媒体库NFO.md)；任务列表看进度、取消、重试、删除、生成/刷新 NFO、直接播放成品 |
+| 下载 | 详情页一键下载到 NAS（服务端后台执行，关页面不中断）；选集里每集带 ⬇ 角标可单集直下；内置红果支持 1–8 路分块多线程与每任务保存位置；完结合并后只保留一份正片并在唯一剧目录生成电影 NFO/本地封面，无有效合集才保留分集与剧集 NFO，详见 [下载目录、NFO 与封面](docs/下载媒体库NFO.md)；任务列表看进度、取消、重试、删除、生成/刷新 NFO、直接播放成品 |
 | 个人数据 | 账号登录、观看历史 / 续播、收藏、追剧提醒、新一季上线订阅与站内提醒、倍速偏好，SQLite 跨设备同步；可选用本人红果短剧官方账号扫码连接，双向同步内置红果源的观看历史与收藏 |
 | 界面 | 深色 / 浅色 / 跟随设备、响应式、手机端菜单抽屉、PWA、深链 |
 | 运维 | /health、/api/metrics、/api/alerts、缓存清理、下一集预热、访问日志、Webhook 告警、播放通道探针、在线热更新（OTA） |
@@ -513,7 +513,8 @@ ffmpeg 可用性、硬编码器（QSV/VAAPI/NVENC）探测均为异步单飞（�
 | DOWNLOAD_MAX_MERGE_MB | 0 | 合并输出大小上限（MB）；`0` 表示自动取 `DOWNLOAD_MAX_EPISODE_MB × 本次已下载集数`；预计或实际超过上限时拒绝合并并保留每集文件 |
 | DOWNLOAD_MIN_FREE_MB | 512 | 下载与合并前要求数据卷保留的最小剩余空间（MB）；不足时拒绝/中止，合并失败保留每集文件 |
 | DOWNLOAD_FFMPEG_POLL_MS | 500 | ffmpeg 进度与超时轮询间隔（毫秒，最小 50） |
-| DOWNLOAD_NFO | 1 | 下载完成后是否自动在 `DATA_DIR/media-library` 维护 Emby / 飞牛媒体库（硬链接分集 + 标准 NFO）；设为 `0` 仅关闭自动生成，仍可在任务面板手动生成或刷新 |
+| DOWNLOAD_THREADS | 4 | 内置红果单任务的并发分块线程数默认值（1–8）；每个任务可在下载弹窗覆盖。JS 源固定 1 线程 |
+| DOWNLOAD_NFO | 1 | 下载完成后是否自动在唯一任务目录生成 NFO 与本地封面；设为 `0` 仅关闭自动生成，仍保留「有合集只留合集、否则保留分集」的目录整理，且可在任务面板手动生成或刷新 |
 
 ### JS 源沙箱与监控
 
@@ -566,9 +567,9 @@ ffmpeg 可用性、硬编码器（QSV/VAAPI/NVENC）探测均为异步单飞（�
 - **清晰度**：内置红果可选自动 / 1080p / 720p / 540p / 480p / 360p / 兼容（H.264）。同一部剧不同分集可能混 HEVC 与 H.266（VVC），VVC 档会自动改下 360P 兼容版，任务里会写明原因。
 - **追加**：同一部剧已经有任务在下载时，再点其它集不会报「该剧已有视频下载中」，而是把这一集追加进正在跑的任务（已经在队列里/已下完的集会自动跳过）。
 - **合并**：勾选「合并为一个长视频」时，全部集下载完成后用 ffmpeg 拼接成 `<剧名>.mp4`。分集编码、分辨率、像素格式、帧率、SAR 或音频参数完全一致时走 `-c copy` 无损快路径；任一项不一致时自动走兼容模式（`merged.mode=compat`）：逐集归一化为 H.264 + yuv420p + AAC 48kHz 双声道（分辨率取各集最大、帧率取最高、无音轨补静音），再无损拼接并校验成品时长，分集原文件始终保留。兼容模式峰值磁盘约为原分集 3.2 倍；设为 `DOWNLOAD_MERGE_COMPAT=0` 可恢复「不一致则跳过合并」。
-- **文件位置**：`DATA_DIR/<保存目录>/<剧名>/`，每集 `NNN-<集名>.mp4`；同一部剧后续再下载都写回这个目录（不再出现多个带随机后缀的目录），只有同名不同剧才追加 `-2`、`-3`。默认保存目录是 `downloads`，可在下载任务面板的「保存目录」里改成任意相对子路径（如 `短剧/红果`），实际绝对路径会实时显示；改目录只影响新任务，已有任务仍指向各自原目录。Docker 部署时 `DATA_DIR` 就是挂载出来的 NAS 目录，所以下载直接落在 NAS 上。
-- **任务面板**：显示进度、体积、失败原因与绝对路径；进行中可取消，失败 / 中断可重试，完成后可删除或点「▶ 长视频」直接在网页里播放。
-- **Emby / 飞牛媒体库 NFO**：默认在 `DATA_DIR/media-library/<剧名>/tvshow.nfo` 与 `Season 01/<剧名> - S01E01 - <集名>.mp4/.nfo` 生成独立媒体库，分集优先硬链接原始下载文件（零额外空间），不支持时复制兜底；原始下载目录与合并长视频不变。设置默认开启，下载完成、追加分集、重试或删任务后刷新；任务列表可点击「生成 NFO / 刷新 NFO」，手动操作不受自动开关影响。把媒体服务器指向 `DATA_DIR/media-library` 并自行扫描即可。刷新和删除只处理本功能带归属标记目录中、由带 HMAC 签名的磁盘受管清单验签并核对真实文件身份后才确认的媒体库硬链接/副本与 NFO，不递归清空整个目录，会保留用户自建或修改/替换过的其它文件；写前只给尚未有效登记的目标写待写占位（此阶段不可删除），已有有效身份的同名条目在本次真正落盘并重新登记前保持不变，每落盘一个文件即记录其真实身份；删除/清理先由签名清单逐条预检，清单损坏、密钥丢失、待登记目标仍存在、被替换或无法证明归属时保留归属证据、清单与全部待清理文件并报错，刷新修复后可继续清理，绝不误删用户内容。签名密钥在 DATA_DIR 下的 .hongguo-nfo-library.key（服务端首次生成，随数据卷一起保管，不暴露给媒体服务器）。下载根与任务目录同样有归属标记，从未知用户目录/链接或伪造状态不会触发越界写入或删除；详细字段、限制与故障排查见 [下载媒体库 NFO](docs/下载媒体库NFO.md)。
+- **文件位置与线程**：`DATA_DIR/<保存位置>/<剧名>/`；弹窗可为本次任务选择 `DATA_DIR` 内的相对保存子目录（默认沿用设置），拒绝绝对路径、`..` 与链接，Docker 其他磁盘须先在 Compose volumes 映射。内置红果可选每任务 1/2/4/8 个并发分块线程（默认 4，也可用 `DOWNLOAD_THREADS` 设置），单块 4 MiB 独立 Range、固定偏移写入并在全部校验完成后原子换名；JS 源仍为单 ffmpeg。`DOWNLOAD_CONCURRENCY` 是同时运行的任务数，不是单文件线程数。
+- **任务面板**：显示进度、体积、线程、实际唯一保存目录、失败原因；进行中可取消，失败 / 中断可重试，完成后可删除或点「▶ 长视频」直接在网页里播放。
+- **唯一目录、NFO 与封面**：不再生成 `DATA_DIR/media-library` 镜像或硬链接。合并校验成功时，剧目录只保留规范合集 `.mp4`、`movie.nfo`（介绍来自短剧详情，不是单集标题）与本地封面；其他分集正片/旧 NFO 会清理。没有有效合集时才保留分集、`tvshow.nfo`、每集同名 NFO 与封面。同一剧同目录的多个任务共享一份规范合集并通过任务/API 正常播放；删最后一个任务才清目录。元数据只写来源真实提供的剧情、标签、年份、首播日期、地区、评分、演员、导演等；封面尝试从详情封面链接受限下载并校验图片类型，已有用户 `poster.*` 不覆盖，失败不编造。把 Emby / 飞牛指向实际下载根扫描即可；旧版受管硬链接镜像按原签名清单校验清理，旧布局自动迁移，只读历史目录不改写。详细字段、限制与故障排查见 [下载目录、NFO 与封面](docs/下载媒体库NFO.md)。
 - **注意**：下载与转码共用 CPU / 带宽，默认一次跑 1 个任务（`DOWNLOAD_CONCURRENCY`）；下载期间自动更新会等待任务结束。第三方源单集下载与合并由 ffmpeg 执行，受 `DOWNLOAD_FFMPEG_TIMEOUT_MS` / `DOWNLOAD_MERGE_TIMEOUT_MS`（默认 30 / 60 分钟）、`DOWNLOAD_MAX_EPISODE_MB`（默认 4096）、`DOWNLOAD_MAX_MERGE_MB`（默认 0 即单集上限 × 集数）和 `DOWNLOAD_MIN_FREE_MB`（默认 512MB 余量）约束，超限会中止并清理临时文件，合并失败保留每集文件。
 
 ### 账号、收藏与追剧
@@ -687,7 +688,7 @@ var spider = {
 - 网页「源管理 → ＋ 新增」粘贴完整 JSON 或填 HTTPS 直链即可；导入后先校验包并调用 `home` 自检，失败不保存。文件存为 `DATA_DIR/sources/<manifest.id>.json`，管理列表显示「HGhubX JSON 源」。
 - 运行在独立子进程 + `vm` 插件线程：guest 无 Node `require` / `fs` / `process` / 直接网络权限，只能通过受限 `host` 桥访问 `manifest.network.origins` / `publishOrigins` 白名单内的 HTTPS 地址；同步 `host.fetch` 由主线程转发。
 - `host.crypto` 支持常用哈希/HMAC/AES-GCM/压缩/编码，以及社区黄果边缘协议用到的 ECDH P-256 + HKDF 派生；`host.storage` 持久化到 `DATA_DIR/source-storage/<id>.json`，移除源时清理。
-- 当前适配首页、分类、搜索、详情、播放五类核心能力；`host.auth.token` 固定为空，未实现 HGhubX 账号登录、Cookie Jar、浏览器渲染与发帖/话题等扩展界面；插件 `playback` 需返回可直连的 `video_url` / `streams.main` 等 URL。
+- 当前适配首页、分类、搜索、详情、播放五类核心能力；`host.auth.token` 固定为空，未实现 HGhubX 账号登录、浏览器渲染与发帖/话题等扩展界面；`host.fetch` 已提供仅限内存的 host-only Cookie Jar（带来源隔离与重定向退出策略，不持久化、不读浏览器 Cookie）；插件 `playback` 需返回可直连的 `video_url` / `streams.main` 等 URL。
 - 完整格式、host API、映射关系与已验证边界见 [HGhubX v1 JSON 源兼容说明](docs/HGhubX源格式.md)。
 
 ## HTTP API
@@ -766,15 +767,15 @@ var spider = {
 | GET/HEAD | /api/stream/:epId?q=&at=&vvc= | 内置红果分集流（服务端解密 + Range）；q 支持 auto / 1080p / 720p / 540p / 480p / 360p / compat |
 | GET | /api/tc/:epId/:q/index.m3u8 | 内置红果 VVC / HEVC 档的服务端 HLS 转码清单 |
 | GET | /api/tc/:epId/:q/:file | 转码清单里的 init.mp4 / seg_NNNNN.m4s（支持 Range） |
-| GET/POST | /api/downloads | 下载任务列表（含 `nfo` 开关与 `nfoDir`）/ 新建：`{ source, id, mode: "all" / "episodes", episodes: [0,1], merge, quality }` |
+| GET/POST | /api/downloads | 下载任务列表（含 `nfo` 开关与 `nfoDir` 旧字段）/ 新建：`{ source, id, mode: "all" / "episodes", episodes: [0,1], merge, quality, threads, subdir }`；内置红果 `threads` 为 1–8 整数，`subdir` 为 DATA_DIR 下本次保存子目录 |
 | GET | /api/downloads/:id | 单个任务详情（进度、分集状态、合并结果、绝对路径） |
 | POST | /api/downloads/:id/cancel | 取消进行中的任务 |
 | POST | /api/downloads/:id/retry | 重试失败 / 中断 / 已取消的任务 |
-| POST | /api/downloads/:id/nfo | 手动生成 / 刷新已完成分集的媒体库与 NFO（无已完成分集 400，写盘失败 502 `DOWNLOAD_NFO_FAILED`） |
+| POST | /api/downloads/:id/nfo | 手动生成 / 刷新唯一剧目录的 NFO 与封面（无可用成品 400，写盘失败 502 `DOWNLOAD_NFO_FAILED`） |
 | DELETE | /api/downloads/:id | 删除任务及其文件 |
 | GET/HEAD | /api/downloads/:id/file | 合并后的长视频（支持 Range） |
 | GET/HEAD | /api/downloads/:id/episodes/:index | 单集文件（支持 Range，index 为该集的稳定原始序号，不是当前任务数组下标） |
-| GET/POST | /api/downloads/settings | 读取 / 保存下载目录与自动 NFO：`{ subdir: "短剧/红果", nfo: true }`（两者均可选、至少一项；目录相对 DATA_DIR，禁止 `..` 逃逸，且不得已与媒体库互相包含） |
+| GET/POST | /api/downloads/settings | 读取 / 保存默认下载目录、自动 NFO 与默认线程：`{ subdir: "短剧/红果", nfo: true, threads: 4 }`（均可选、至少一项；目录相对 DATA_DIR，禁止 `..` 逃逸，且不得已与媒体库互相包含；线程 1–8） |
 
 常见错误码：BAD_INPUT / BAD_JSON / BAD_URL（400）、UNAUTHORIZED / TOKEN_REQUIRED（401）、PROTECTED（403）、NOT_FOUND（404）、USER_EXISTS（409）、CODEC_UNSUPPORTED（415）、RATE_LIMITED（429）、BUSY / UPSTREAM_COOLDOWN / UPSTREAM_EMPTY（503）、TIMEOUT（504），其余上游问题 502。OTA 相关：UPDATE_NOT_CONFIGURED（503）、UPDATE_BUSY / UPDATE_NO_UPDATE（409）、UPDATE_BAD_MANIFEST / UPDATE_BAD_PATCH / UPDATE_DOWNLOAD（502）。凡「过一会儿再来」的码都带 Retry-After。
 
@@ -865,6 +866,7 @@ hongguo-web/
 
 最新发布见 [Releases](https://github.com/kid941005/hongguo-web/releases)。main 对应 `:edge`；正式版本打 v* 标签，推送 `:版本号`，仅最高已发布版本额外推进 `:latest`（重跑旧 tag 不会让 `:latest` 倒退）。
 
+- **v0.29.0**：内置红果下载支持单文件 1–8 路分块多线程；下载弹窗支持每任务指定 `DATA_DIR` 相对保存位置与线程数；合并完成的 NFO 改为记载短剧详情介绍并尝试保存本地封面、写入来源真实提供的补充元数据；合并成功后只保留唯一合集，无有效合集才保留分集；不再创建硬链接镜像/重复剧目录，NFO/封面/合集同在一个任务目录，旧版本镜像自动迁移清理。黄果 HGhubX 适配补全 Cookie Jar、多条 Set-Cookie 与逐跳请求头契约。星芽短剧改为每实例随机匿名设备并在账号禁用/签名失效时重登重试一次。版本号 `0.29.0`。
 - **v0.28.0**：每个正式 Release 在 OTA 补丁与清单之外新增完整出厂包 `hongguo-web-full-<版本>.tar.gz`，内含该版本全部 git 跟踪文件以及生成的 `release.json`、`compose.release.yaml`；解包后可用 `docker compose -f compose.yaml -f compose.release.yaml up -d --build` 本地构建带该版本 `APP_VERSION` 与出厂基线的镜像，历史每一版都可作为独立出厂版本。新增确定性归档生成器 `scripts/make-full-package.mjs`（版本/仓库/提交/路径校验、干净工作树门禁、无符号链接与路径穿越）与 `server/tests/p15-full-package.mjs`；CI tag 发布同时生成三项资产并全部纳入不可变校验。
 - **v0.27.0**：新增 HGhubX v1 单源 JSON 包直接导入与运行支持。`schemaVersion:1` 的 `{manifest,code}` 包可通过源管理粘贴或 HTTPS 地址安装，先校验并自检后保存为 `DATA_DIR/sources/<id>.json`；在独立受限子进程的 `worker_threads` + `vm` 中运行内联插件，提供同步/异步 `host.fetch`、HTTPS 来源白名单转发、持久 `host.storage`、`host.htmlQuery` 与 `host.crypto`（哈希、HMAC、AES、压缩、编码及 ECDH P-256 + HKDF），并将插件的 `home` / `category` / `search` / `detail` / `playback` 映射到现有目录与播放链路。支持 `.json` 源扫描、更新、自动更新开关、移除及源存储清理，网页源管理显示「HGhubX JSON 源」。新增 `server/tests/hghubx-runtime.test.mjs`；selftest 1253 assertions。当前覆盖核心目录与播放，`host.auth.token` 为空，未实现账号登录、Cookie Jar、浏览器渲染及 `decrypt` / `playlist` 扩展；真实在线验证通过 ffzyapi 包，其他公开包受上游超时未完成在线验证。
 - **v0.26.1**：修复 #54 换集或自动连播下一集后倍速回退到 1.0×。`applyRate` 现在同步写入 `defaultPlaybackRate` 与 `playbackRate`，避免浏览器加载新源时按默认 1.0× 复位；300ms 防抖仅在用户手动选择倍速时生效，不再被换集初始化误触发而拦掉早期补写事件；`playing` 后 400ms 再做一次延迟复核，覆盖 Safari 起播后延迟复位。selftest 1253 assertions。

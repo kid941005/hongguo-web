@@ -7,12 +7,16 @@ import { withTimeout } from "./util.mjs";
 import { probeMp4Head } from "./mp4.mjs";
 import { byteRange } from "./stream.mjs";
 import { fail } from "./errors.mjs";
-import { mediaLibraryRoot, libraryFolderBase, writeSeriesNfo, removeSeriesFiles, normalizeNfoText, normalizeNfoTags, isLibraryFolderName } from "./nfo.mjs";
+import { mediaLibraryRoot, removeSeriesFiles, normalizeNfoText, normalizeNfoTags, isLibraryFolderName, buildMovieNfo, buildTvshowNfo, buildEpisodeNfo } from "./nfo.mjs";
+import { fetchPoster, existingPoster } from "./download-artwork.mjs";
 
 // 下载任务：把剧集落盘到数据卷（NAS 挂载点就是 DATA_DIR），支持「全集」与「合并为一个长视频」。
 // 内置红果：走 provider.stream 服务端解密，逐块写 MP4；
 // 第三方 JS 源：让 ffmpeg 读本站代理地址（/api/media 或 /api/hls），复用 SSRF 防护/防盗链/HLS 重写。
 const CHUNK = 4 * 1024 * 1024;
+// 单集分块并发连接数（仅内置源支持 Range 并行；JS/ffmpeg 单进程固定 1）。
+const clampThreads = (value) => Math.max(1, Math.min(8, Math.floor(Number(value)) || 1));
+const DEFAULT_THREADS = clampThreads(process.env.DOWNLOAD_THREADS || 4);
 // 上限约束单个下载任务最终包含的集数，不是整部剧的集数（issue #41）。
 // 上游存在 1000 集以上的短剧，默认给全集下载留出余量；超长剧可用 env 继续调大。
 const MAX_EPISODES = Number(process.env.DOWNLOAD_MAX_EPISODES || 2000) || 2000;
@@ -32,7 +36,10 @@ function safeName(value, fallback = "download") {
 
 // 保存目录：相对 DATA_DIR 的子路径（NAS 上的挂载目录），不允许 ../ 逃逸。
 function normalizeSubdir(value) {
-  const raw = String(value == null ? "" : value).replace(/\\/g, "/").trim();
+  const given = String(value == null ? "" : value).trim();
+  // 只接受相对 DATA_DIR 的子路径。POSIX 根、Windows 盘符与 UNC 一律拒绝，而不是悄悄剥掉前导斜杠后改写位置。
+  if (/^(?:[\\/]|[A-Za-z]:)/.test(given)) return null;
+  const raw = given.replace(/\\/g, "/");
   if (!raw) return "downloads";
   const parts = raw.split("/").filter((part) => part && part !== ".");
   if (!parts.length || parts.some((part) => part === ".." || /[\u0000-\u001f\u007f]/.test(part))) return null;
@@ -187,6 +194,8 @@ export function createDownloads({
   spawn: spawnProcess = spawn,
 }) {
   const dataRoot = path.resolve(dataDir);
+  // 默认线程数可由 /api/downloads/settings 持久化；环境变量只决定新数据卷的初值。
+  let defaultThreads = DEFAULT_THREADS;
   // 任务状态固定放 DATA_DIR/downloads，避免改保存目录后历史任务丢失；实际文件放可配置子目录。
   const stateDir = path.join(dataRoot, "downloads");
   const stateFile = path.join(stateDir, "tasks.json");
@@ -227,24 +236,56 @@ export function createDownloads({
     return true;
   }
   async function ensureRootDir(dir) {
-    let stat = null;
-    try { stat = await fsp.lstat(dir); } catch (error) { if (!error || error.code !== "ENOENT") throw error; }
-    if (!stat) {
-      await fsp.mkdir(dir, { recursive: true });
-      stat = await fsp.lstat(dir);
-    }
-    if (stat.isSymbolicLink() || !stat.isDirectory()) throw new Error("下载根目录不能是符号链接或普通文件");
+    // 下载根必须是任务目录的父级，绝不能是已有任务目录本身或其子目录：否则删除该根下新任务会递归删掉别的任务成品。
+    const footprint = (value) => [comparablePath(path.resolve(value)), comparablePath(canonicalPathSync(value))];
+    const insideTask = (candidate) => Array.from(tasks.values()).some((task) => {
+      if (!task.dir) return false;
+      const taskPaths = footprint(task.dir);
+      return footprint(candidate).some((dir) => taskPaths.some((owned) => samePath(owned, dir) || isPathInside(owned, dir)));
+    });
+    const absDir = path.resolve(dataRoot, dir);
+    // 所有拒绝条件都必须在创建目录之前检查：失败的 create/settings 请求不能留下空目录或标记。
+    if (!isPathInside(dataRoot, absDir)) throw new Error("下载根目录越出数据目录");
+    if (insideTask(absDir)) throw new Error("下载根目录不能是已有任务目录或其子目录");
     const realData = await fsp.realpath(dataRoot);
-    const realDir = await fsp.realpath(dir);
-    if (!samePath(realData, realDir) && !isPathInside(realData, realDir)) throw new Error("下载根目录越出数据目录");
-    if (pathsOverlap(realDir, libraryRoot)) throw new Error("下载根目录不能与媒体库重叠");
-    const marker = path.join(dir, DOWNLOAD_ROOT_MARKER);
-    let markerStat = null;
-    try { markerStat = await fsp.lstat(marker); } catch (error) { if (!error || error.code !== "ENOENT") throw error; }
-    if (!markerStat) await fsp.writeFile(marker, DOWNLOAD_ROOT_MARKER_TEXT, { flag: "wx" });
-    else if (markerStat.isSymbolicLink() || !markerStat.isFile()) throw new Error("下载根目录标记不合法");
-    else if ((await fsp.readFile(marker, "utf8")) !== DOWNLOAD_ROOT_MARKER_TEXT) throw new Error("下载根目录标记不匹配");
-    downloadRoots.add(path.resolve(dir));
+    const canonicalDir = canonicalPathSync(absDir);
+    if (!isPathInside(realData, canonicalDir)) throw new Error("下载根目录越出数据目录");
+    if (pathsOverlap(canonicalDir, libraryRoot)) throw new Error("下载根目录不能与媒体库重叠");
+    if (insideTask(canonicalDir)) throw new Error("下载根目录不能是已有任务目录或其子目录");
+    const createdDirs = [];
+    let markerWritten = false;
+    try {
+      let stat = await lstatOrNull(absDir);
+      if (!stat) {
+        // 只记录本次真正缺失、即将由本次 mkdir 创建的路径；失败时按最深优先只 rmdir 这些空目录。
+        let cursor = absDir;
+        while (await lstatOrNull(cursor) === null) {
+          createdDirs.push(cursor);
+          const parent = path.dirname(cursor);
+          if (samePath(parent, cursor)) break;
+          cursor = parent;
+        }
+        await fsp.mkdir(absDir, { recursive: true });
+        stat = await fsp.lstat(absDir);
+      }
+      if (stat.isSymbolicLink() || !stat.isDirectory()) throw new Error("下载根目录不能是符号链接或普通文件");
+      const realDir = await fsp.realpath(absDir);
+      if (!isPathInside(realData, realDir)) throw new Error("下载根目录越出数据目录");
+      if (pathsOverlap(realDir, libraryRoot)) throw new Error("下载根目录不能与媒体库重叠");
+      if (insideTask(realDir)) throw new Error("下载根目录不能是已有任务目录或其子目录");
+      const marker = path.join(absDir, DOWNLOAD_ROOT_MARKER);
+      const markerStat = await lstatOrNull(marker);
+      if (!markerStat) {
+        await fsp.writeFile(marker, DOWNLOAD_ROOT_MARKER_TEXT, { flag: "wx" });
+        markerWritten = true;
+      } else if (markerStat.isSymbolicLink() || !markerStat.isFile()) throw new Error("下载根目录标记不合法");
+      else if ((await fsp.readFile(marker, "utf8")) !== DOWNLOAD_ROOT_MARKER_TEXT) throw new Error("下载根目录标记不匹配");
+      downloadRoots.add(absDir);
+    } catch (error) {
+      if (markerWritten) await fsp.unlink(path.join(absDir, DOWNLOAD_ROOT_MARKER)).catch(() => {});
+      for (const created of createdDirs) await fsp.rmdir(created).catch(() => {});
+      throw error;
+    }
   }
 
   // 数据卷剩余可用字节；文件系统不支持 statfs 时返回 null（不做磁盘判断）。
@@ -385,7 +426,7 @@ export function createDownloads({
 
   // 新任务只能使用本次原子 mkdir 成功创建的目录；同名旧目录/文件/链接一律跳过，绝不复用。
   // 同剧已有任务时沿用已带归属标记的同一目录。返回 created 用于创建任务失败时只回滚本次新建的目录。
-  async function allocateTaskDir(source, seriesId, title, id) {
+  async function allocateTaskDir(source, seriesId, title, id, targetRoot = rootDir) {
     const key = seriesKeyOf(source, seriesId);
     for (const task of tasks.values()) {
       if (!task.dir || seriesKeyOf(task.source, task.seriesId || task.id) !== key) continue;
@@ -399,8 +440,12 @@ export function createDownloads({
     const base = safeName(title, "download");
     const stem = FOLDER_SUFFIX ? base + "-" + String(id).slice(-6) : base;
     for (let n = 1; n <= 10000; n += 1) {
-      const dir = path.join(rootDir, n === 1 ? stem : stem + "-" + n);
+      const dir = path.join(targetRoot, n === 1 ? stem : stem + "-" + n);
       if (!isSafeTaskDir(dir) || trustedParentOf(dir) === "") continue;
+      // 任务目录之间永不重叠，也不能包含另一个下载根（含尚未落盘的并发保留目录）。
+      if (Array.from(tasks.values()).some((task) => task.dir && pathsOverlap(dir, task.dir))) continue;
+      if (Array.from(downloadRoots).some((root) => samePath(dir, root) || isPathInside(dir, root))) continue;
+      if (Array.from(reservedDirs).some((reserved) => pathsOverlap(dir, reserved))) continue;
       try { await fsp.mkdir(dir); }
       catch (error) { if (error && (error.code === "EEXIST" || error.code === "ENOTDIR")) continue; throw error; }
       try {
@@ -455,6 +500,10 @@ export function createDownloads({
         else log(JSON.stringify({ event: "downloads_saved_dir_rejected", reason: "symlink_file_or_unsafe_boundary" }));
       }
       if (parsed && typeof parsed.nfo === "boolean") nfoEnabled = parsed.nfo;
+      if (parsed && parsed.threads !== undefined && parsed.threads !== null) {
+        const savedThreads = Number(parsed.threads);
+        if (Number.isInteger(savedThreads) && savedThreads >= 1 && savedThreads <= 8) defaultThreads = savedThreads;
+      }
     } catch { /* 没有设置文件就用默认目录 */ }
     rootDir = path.join(dataRoot, subdir);
   }
@@ -467,7 +516,7 @@ export function createDownloads({
   }
 
   function getSettings() {
-    return { subdir, dir: rootDir, base: dataRoot, defaultSubdir, nfo: nfoEnabled, nfoDir: libraryRoot };
+    return { subdir, dir: rootDir, base: dataRoot, defaultSubdir, nfo: nfoEnabled, nfoDir: libraryRoot, threads: defaultThreads };
   }
 
   function setSettings(body) {
@@ -481,6 +530,7 @@ export function createDownloads({
     await load();
     let next = subdir;
     let nextNfo = nfoEnabled;
+    let nextThreads = defaultThreads;
     let changed = false;
     // 兼容旧客户端/脚本的 { dir: "..." } 写法；subdir 优先于旧字段。
     if (body && (body.subdir !== undefined || body.dir !== undefined)) {
@@ -493,6 +543,13 @@ export function createDownloads({
       nextNfo = body.nfo;
       changed = true;
     }
+    if (body && body.threads !== undefined) {
+      const value = body.threads;
+      const parsed = typeof value === "number" || (typeof value === "string" && value.trim() !== "") ? Number(value) : NaN;
+      if (!Number.isInteger(parsed) || parsed < 1 || parsed > 8) throw fail("BAD_INPUT", "下载线程数必须是 1–8 的整数");
+      nextThreads = parsed;
+      changed = true;
+    }
     if (!changed) throw fail("BAD_INPUT", "缺少要保存的设置");
     const target = path.join(dataRoot, next);
     if (samePath(target, dataRoot) || !isPathInside(dataRoot, target)) {
@@ -501,7 +558,6 @@ export function createDownloads({
     if (pathsOverlap(target, libraryRoot)) {
       throw fail("BAD_INPUT", "保存目录不能与 NFO 媒体库目录（media-library）重叠");
     }
-    await fsp.mkdir(target, { recursive: true });
     if (!isPathInside(canonicalPathSync(dataRoot), canonicalPathSync(target))) {
       throw fail("BAD_INPUT", "保存目录必须真实位于数据目录内且不能与媒体库重叠");
     }
@@ -509,7 +565,7 @@ export function createDownloads({
     catch { throw fail("BAD_INPUT", "保存目录不能是符号链接、链接到媒体库或含冲突标记的目录"); }
     const tmp = settingsFile + "." + process.pid + "." + (++saveSeq) + "." + crypto.randomBytes(4).toString("hex") + ".tmp";
     try {
-      await fsp.writeFile(tmp, JSON.stringify({ subdir: next, nfo: nextNfo }, null, 2));
+      await fsp.writeFile(tmp, JSON.stringify({ subdir: next, nfo: nextNfo, threads: nextThreads }, null, 2));
       const handle = await fsp.open(tmp, "r+");
       try {
         await handle.sync();
@@ -526,10 +582,13 @@ export function createDownloads({
     subdir = next;
     rootDir = target;
     nfoEnabled = nextNfo;
+    defaultThreads = nextThreads;
     // 开关切换后更新已完成任务的展示状态：关闭时待生成改为“仅手动”，重新开启时恢复待生成。
     if (previousNfo !== nextNfo) {
       for (const task of tasks.values()) {
-        if (task.status !== "done" || !(task.episodes || []).some((ep) => ep && ep.status === "done" && ep.file)) continue;
+        if (task.status !== "done") continue;
+        const finishedLayout = (task.episodes || []).some((ep) => ep && ep.status === "done" && (ep.file || ep.purged)) || (task.merged && task.merged.status === "done");
+        if (!finishedLayout) continue;
         if (!nextNfo && task.library && task.library.status === "pending") task.library = { status: "disabled", dir: "", episodes: 0, error: "", mode: "", at: Date.now() };
         else if (nextNfo && task.library && task.library.status === "disabled") task.library = { status: "pending", dir: "", episodes: 0, error: "", mode: "", at: Date.now() };
       }
@@ -678,91 +737,253 @@ export function createDownloads({
     throw new Error("没有可用的媒体库剧集目录名");
   }
 
-  // 把同一部剧所有任务里已完成的分集整理进固定媒体库目录；同一集号有多个任务时优先最近更新的任务。
-  // 调用方负责在成功/失败后保存任务状态（本函数只在首次分配目录名时先持久化映射）。
-  function reconcileSeriesLibrary(key) {
+  // 一剧一目录：全集长视频与分集不再并存。合并成功者优先作为唯一正片，
+  // 清理分集副本；没有有效长视频时才保留分集。NFO 与封面直接写在该下载目录，
+  // 不再创建硬链接镜像。旧 media-library 受管镜像在此按签名清单安全清理并迁移。
+  async function unlinkPlainIfExists(dir, name) {
+    if (!isPlainFileName(name)) return;
+    const file = path.join(dir, name);
+    try {
+      const st = await fsp.lstat(file);
+      if (st.isFile() && !st.isSymbolicLink()) await fsp.unlink(file);
+    } catch (error) { if (!error || error.code !== "ENOENT") throw error; }
+  }
+  async function writeTextAtomic(dir, name, text) {
+    const target = path.join(dir, name);
+    const tmp = path.join(dir, ".hg-nfo-" + process.pid + "-" + crypto.randomBytes(6).toString("hex") + ".tmp");
+    try {
+      const old = await lstatOrNull(target);
+      if (old && (old.isSymbolicLink() || !old.isFile())) throw new Error("NFO 目标不是普通文件");
+      await fsp.writeFile(tmp, text, { flag: "wx", mode: 0o644 });
+      await fsp.rename(tmp, target);
+    } catch (error) {
+      await fsp.rm(tmp, { force: true }).catch(() => {});
+      throw error;
+    }
+  }
+  async function fileExistsPlain(file) {
+    try { const st = await fsp.lstat(file); return st.isFile() && !st.isSymbolicLink(); } catch { return false; }
+  }
+  function plainFileInfoSync(file) {
+    try { const st = fs.lstatSync(file); return st.isFile() && !st.isSymbolicLink() ? st : null; } catch { return null; }
+  }
+  function nfoMetaOf(ordered) {
+    const first = (read, ok = Boolean) => {
+      for (const task of ordered) { const value = read(task); if (ok(value)) return value; }
+      return undefined;
+    };
+    return {
+      title: String(first((t) => t.title, (v) => typeof v === "string" && v.trim()) || "短剧"),
+      description: first((t) => t.description, (v) => typeof v === "string" && v.trim()) || "",
+      tags: first((t) => t.tags, (v) => Array.isArray(v) && v.length) || [],
+      cover: first((t) => t.cover, (v) => typeof v === "string" && v.trim()) || "",
+      finished: first((t) => t.finished, (v) => typeof v === "boolean"),
+      year: first((t) => t.year, (v) => typeof v === "string" && v.trim()),
+      area: first((t) => t.area, (v) => typeof v === "string" && v.trim()),
+      rating: first((t) => t.rating, (v) => Number.isFinite(Number(v)) && Number(v) > 0),
+      actors: first((t) => t.actors, (v) => Array.isArray(v) && v.length) || [],
+      director: first((t) => t.director, (v) => typeof v === "string" && v.trim()),
+      premiered: first((t) => t.premiered, (v) => typeof v === "string" && v.trim()),
+    };
+  }
+  // 合集实际收录的分集索引。旧版本没有记录时只能从状态保守推断：
+  // 已归档（purged）的分集确定进入过旧合集；若尚未归档过，则视为合并后、首次整理前的状态，取当前 done 集数。
+  // 仍保留原始文件的 done 分集不能仅凭任务状态认定已被旧合集收录，否则部分失败重试新下载的分集会被误删。
+  function mergedCoverageOf(task) {
+    const ex = task && task.merged && task.merged.coveredIndexes;
+    if (Array.isArray(ex)) return new Set(ex.filter((index) => Number.isInteger(index)));
+    const done = (task && task.episodes || []).filter((ep) => ep && ep.status === "done" && Number.isInteger(ep.index));
+    const purged = new Set(done.filter((ep) => ep.purged === true).map((ep) => ep.index));
+    return purged.size ? purged : new Set(done.map((ep) => ep.index));
+  }
+
+  function reconcileSeriesLibrary(key, { writeNfo = true } = {}) {
     return withLibraryLock(key, async () => {
       const group = Array.from(tasks.values()).filter((task) => seriesKeyOf(task.source, task.seriesId || task.id) === key);
       const ordered = group.slice().sort((a, b) => (Number(b.updatedAt) || 0) - (Number(a.updatedAt) || 0) || (Number(b.createdAt) || 0) - (Number(a.createdAt) || 0));
-      let entry = librarySeries.get(key) || null;
-      const done = new Map();
+      // 旧版本把同一批文件硬链接到 media-library；按受管签名清理旧镜像，然后彻底移除映射。
+      const oldEntry = librarySeries.get(key);
+      if (oldEntry) {
+        await removeSeriesFiles({ libraryRoot, folder: oldEntry.folder, entry: oldEntry });
+        librarySeries.delete(key);
+        await save().catch(() => {});
+      }
+      if (!ordered.length) return { removed: true, dir: "", episodes: 0, mode: "" };
+      const byDir = new Map();
       for (const task of ordered) {
-        for (const ep of task.episodes || []) {
-          if (!ep || ep.status !== "done" || !ep.file || !Number.isInteger(ep.index) || ep.index < 0 || done.has(ep.index)) continue;
-          done.set(ep.index, { index: ep.index, name: ep.name || "", rawFile: path.join(task.dir, ep.file) });
-        }
+        if (!task.dir) continue;
+        const k = comparablePath(task.dir);
+        if (!byDir.has(k)) byDir.set(k, { dir: task.dir, list: [] });
+        byDir.get(k).list.push(task);
       }
-      if (!done.size) {
-        // 已经没有已完成分集（例如删除任务或只剩未下载项）：清理该剧的媒体库副本与映射。
-        if (entry) {
-          // 仅按上次登记的受管文件清单清理普通文件；绝不对整个剧集目录递归删除，用户放入的海报/字幕/额外分集必须保留。
-          const oldDir = libraryDirOf(entry.folder);
-          if (oldDir) await removeSeriesFiles({ libraryRoot, folder: entry.folder, entry });
-          librarySeries.delete(key);
+      let last = { dir: "", episodes: 0, mode: "", managed: [] };
+      for (const { dir, list } of byDir.values()) {
+        const access = await taskDirAccess(dir);
+        if (access !== "full") {
+          // 旧版只读接管目录绝不改写或清理；保持其历史文件只读可用。
+          for (const task of list) if (task.legacyDir) task.library = { status: "disabled", dir: "", episodes: 0, error: "", mode: "", file: "", at: 0 };
+          continue;
         }
-        for (const task of group) {
-          if (task.library && task.library.status === "done") task.library = { status: nfoEnabled ? "pending" : "disabled", dir: "", episodes: 0, error: "", mode: "", at: 0 };
+        // 同一目录可以先后完成部分集数不同的合集。规范合集必须优先覆盖更多已下载分集，不能只按任务时间取最新：
+        // 后完成的 2 集合集不能取代已经完整的 4 集合集，否则旧分集已归档清理时会把前两集一并弄丢。
+        const coverageOf = (task) => new Set((task.episodes || []).filter((ep) => ep && ep.status === "done" && Number.isInteger(ep.index)).map((ep) => ep.index));
+        const candidates = [];
+        for (const task of list) {
+          if (!task.merged || task.merged.status !== "done" || !isPlainFileName(task.merged.file)) continue;
+          if (await fileExistsPlain(path.join(dir, task.merged.file))) {
+            const st = await fsp.stat(path.join(dir, task.merged.file));
+            if (st.size > 0) candidates.push({
+              task,
+              coverage: mergedCoverageOf(task),
+              info: { file: task.merged.file, bytes: st.size, duration: Number(task.merged.duration) || 0, codec: task.merged.codec || "", mode: task.merged.mode || "" },
+              order: [Number(task.updatedAt) || 0, Number(task.createdAt) || 0],
+            });
+          }
         }
-        return { removed: true, dir: "", episodes: 0, mode: "" };
-      }
-      const metaTask = ordered[0];
-      const title = String(metaTask.title || metaTask.seriesId || "短剧");
-      if (!entry) {
-        entry = { folder: pickLibraryFolder(title, key), files: [], tvshow: false };
-        librarySeries.set(key, entry);
-        try {
-          await save();
-        } catch (error) {
-          if (librarySeries.get(key) === entry) librarySeries.delete(key);
-          throw error;
+        candidates.sort((a, b) => b.coverage.size - a.coverage.size || b.order[0] - a.order[0] || b.order[1] - a.order[1] || a.info.file.localeCompare(b.info.file));
+        const canonicalEntry = candidates[0] || null;
+        const canonical = canonicalEntry ? canonicalEntry.info : null;
+        const meta = nfoMetaOf(list);
+        const eps = new Map();
+        for (const task of list) for (const ep of task.episodes || []) {
+          if (!ep || ep.status !== "done" || !isPlainFileName(ep.file) || !Number.isInteger(ep.index) || eps.has(ep.index)) continue;
+          eps.set(ep.index, ep);
         }
+        let poster = await existingPoster(dir);
+        if (canonical) {
+          const canonicalFile = canonical.file;
+          const ownMergedOf = (task) => candidates.find((candidate) => candidate.task === task) || null;
+          const coveredByCanonical = (task, indexes = coverageOf(task)) => indexes.size > 0 && Array.from(indexes).every((index) => canonicalEntry.coverage.has(index));
+          const isActive = (task) => task.status === "queued" || task.status === "running" || task.status === "merging";
+          const removedNfos = new Set();
+          const selfContained = new Map();
+          // 只有真实被规范合集（或本任务保留的独立合集）收录的分集才能折叠；部分失败重试新下的分集不在旧合集里，
+          // 必须作为原始分集保留，不能被“当前任务 done 的集数”误判为已包含。
+          // 互不包含的部分合集各自保留成品，绝不为了“只剩一个文件”删掉别的任务独有的剧集。
+          for (const task of list) {
+            if (isActive(task)) continue;
+            const indexes = coverageOf(task);
+            const covered = coveredByCanonical(task, indexes);
+            const own = ownMergedOf(task);
+            const keepOwn = !covered && !!own && own.info.file !== canonicalFile;
+            const folded = new Set(canonicalEntry.coverage);
+            if (keepOwn) for (const index of own.coverage) folded.add(index);
+            for (const ep of task.episodes || []) {
+              if (!ep || ep.status !== "done" || ep.purged || !isPlainFileName(ep.file)) continue;
+              if (!Number.isInteger(ep.index) || !folded.has(ep.index)) continue;
+              await unlinkPlainIfExists(dir, ep.file);
+              if (/\.mp4$/i.test(ep.file)) removedNfos.add(ep.file.replace(/\.mp4$/i, ".nfo"));
+              ep.purged = true;
+              ep.bytes = 0;
+            }
+            if (keepOwn) {
+              // 这个任务自己的合集独立覆盖其全部分集；即使不是本目录最大合集，也保留并可单独播放。
+              selfContained.set(task, own);
+              continue;
+            }
+            if (task.merged && task.merged.status === "done" && task.merged.file !== canonicalFile) {
+              if (isPlainFileName(task.merged.file)) await unlinkPlainIfExists(dir, task.merged.file);
+              const partial = indexes.size > 0 && indexes.size < canonicalEntry.coverage.size;
+              task.merged = { status: "skipped", file: "", bytes: 0, error: partial ? "本剧同目录已有覆盖更完整分集的全集长视频，本次部分合集已移除" : "本剧同目录的另一个全集长视频已保留，重复合集已移除", mode: "" };
+            }
+          }
+          let status = "disabled";
+          if (writeNfo) {
+            if (!poster) poster = await fetchPoster({ dir, cover: meta.cover });
+            await writeTextAtomic(dir, "movie.nfo", buildMovieNfo({ ...meta, poster }));
+            status = "done";
+          }
+          const at = status === "done" ? Date.now() : 0;
+          const liveRaw = [];
+          const seenLive = new Set();
+          for (const task of list) {
+            if (isActive(task)) continue;
+            for (const ep of task.episodes || []) {
+              if (!ep || ep.status !== "done" || ep.purged || !isPlainFileName(ep.file) || !/\.mp4$/i.test(ep.file)) continue;
+              if (seenLive.has(ep.file) || !(await fileExistsPlain(path.join(dir, ep.file)))) continue;
+              seenLive.add(ep.file);
+              liveRaw.push(ep);
+            }
+          }
+          // 保留与规范合集互不包含的原始分集；它们仍是可播放的单集布局，不能因同目录有电影 NFO 而失去自己的 NFO。
+          if (writeNfo) {
+            if (liveRaw.length) {
+              await writeTextAtomic(dir, "tvshow.nfo", buildTvshowNfo({ ...meta, poster }));
+              for (const ep of liveRaw) await writeTextAtomic(dir, ep.file.replace(/\.mp4$/i, ".nfo"), buildEpisodeNfo({ name: ep.name, title: ep.name, index: ep.index, seriesTitle: meta.title }));
+            } else {
+              await unlinkPlainIfExists(dir, "tvshow.nfo");
+            }
+          }
+          // 只移除已归档分集的旧 NFO，保留仍存在的原始分集及其元数据。
+          for (const name of removedNfos) if (!seenLive.has(name.replace(/\.nfo$/i, ".mp4"))) await unlinkPlainIfExists(dir, name);
+          for (const task of list) {
+            if (isActive(task)) continue;
+            const indexes = coverageOf(task);
+            const covered = coveredByCanonical(task, indexes);
+            const own = selfContained.get(task);
+            const ownCandidate = ownMergedOf(task);
+            const taskRaw = liveRaw.filter((ep) => (task.episodes || []).includes(ep));
+            if (covered || (ownCandidate && ownCandidate.info.file === canonicalFile)) {
+              task.library = { status, dir, episodes: canonicalEntry.coverage.size, error: "", mode: "movie", file: canonicalFile, at };
+            } else if (own) {
+              task.library = { status, dir, episodes: own.coverage.size, error: "", mode: "movie", file: own.info.file, at };
+            } else if (taskRaw.length) {
+              task.library = { status: writeNfo ? "done" : "disabled", dir, episodes: taskRaw.length, error: "", mode: "episodes", file: "", at: writeNfo ? Date.now() : 0 };
+            }
+          }
+          const managed = ["movie.nfo"];
+          if (writeNfo && liveRaw.length) managed.push("tvshow.nfo", ...liveRaw.map((ep) => ep.file.replace(/\.mp4$/i, ".nfo")));
+          if (poster) managed.push(poster);
+          last = { dir, episodes: canonicalEntry.coverage.size, mode: "movie", managed, file: canonicalFile };
+          continue;
+        }
+        // 没有有效合集：保留分集，tvshow.nfo 与每集同名 NFO 直接放在同一个目录。
+        const present = [];
+        for (const [index, ep] of eps) {
+          if (!ep.purged && await fileExistsPlain(path.join(dir, ep.file))) present.push({ index, ep });
+          else if (!ep.purged) { ep.purged = true; ep.bytes = 0; }
+        }
+        if (!present.length) continue;
+        let status = "disabled";
+        const managed = [];
+        if (writeNfo) {
+          if (!poster) poster = await fetchPoster({ dir, cover: meta.cover });
+          await writeTextAtomic(dir, "tvshow.nfo", buildTvshowNfo({ ...meta, poster }));
+          for (const { ep } of present) await writeTextAtomic(dir, ep.file.replace(/\.mp4$/i, ".nfo"), buildEpisodeNfo({ name: ep.name, title: ep.name, index: ep.index, seriesTitle: meta.title }));
+          await unlinkPlainIfExists(dir, "movie.nfo");
+          managed.push("tvshow.nfo", ...present.map(({ ep }) => ep.file.replace(/\.mp4$/i, ".nfo")));
+          if (poster) managed.push(poster);
+          status = "done";
+        }
+        const at = status === "done" ? Date.now() : 0;
+        for (const task of list) {
+          const hasDone = (task.episodes || []).some((ep) => ep && ep.status === "done") || task.library?.status === "done" || task.library?.status === "pending";
+          if (hasDone) task.library = { status, dir, episodes: present.length, error: "", mode: "episodes", file: "", at };
+        }
+        last = { dir, episodes: present.length, mode: "episodes", managed };
       }
-      // 优先用最近任务里带简介/标签的元数据，旧任务没有这些字段时只写已知标题、封面、完结状态。
-      const richTask = ordered.find((task) => (typeof task.description === "string" && task.description) || (Array.isArray(task.tags) && task.tags.length)) || metaTask;
-      // 受管文件清单由 NFO 模块从剧集目录内的磁盘清单读取；这里的 entry.files 仅作展示快照，绝不作为删除依据。
-      const result = await writeSeriesNfo({
-        libraryRoot,
-        folder: entry.folder,
-        managedFiles: [],
-        meta: {
-          title: String(richTask.title || title),
-          description: typeof richTask.description === "string" ? richTask.description : "",
-          tags: Array.isArray(richTask.tags) ? richTask.tags : [],
-          cover: richTask.cover || "",
-          finished: typeof richTask.finished === "boolean" ? richTask.finished : undefined,
-        },
-        episodes: Array.from(done.values()),
-      });
-      entry.files = result.managed;
-      entry.tvshow = true;
-      const at = Date.now();
-      for (const task of group) {
-        const hasDone = (task.episodes || []).some((ep) => ep && ep.status === "done" && ep.file);
-        if (hasDone) task.library = { status: "done", dir: result.dir, episodes: result.episodes, error: "", mode: result.mode, at };
-      }
-      return result;
+      return last;
     });
   }
 
-  // 自动生成遵循开关；手动「生成/刷新 NFO」即使关闭自动生成也可按需执行。任何失败都不影响已下载的视频。
+  // 自动 NFO 遵循开关；但一剧一目录的清理（只保留合集）始终执行。手动生成不受开关限制。
   async function generateLibrary(task, { manual = false } = {}) {
-    const hasDone = (task.episodes || []).some((ep) => ep && ep.status === "done" && ep.file);
+    const hasMerged = task.merged && task.merged.status === "done" && isPlainFileName(task.merged.file);
+    const hasDone = hasMerged || (task.episodes || []).some((ep) => ep && ep.status === "done" && ep.file) || task.library?.status === "done";
     if (!hasDone) return false;
-    if (!manual && !nfoEnabled) {
-      if (task.library && task.library.status === "pending") task.library = { status: "disabled", dir: "", episodes: 0, error: "", mode: "", at: 0 };
-      return false;
-    }
     try {
-      await reconcileSeriesLibrary(seriesKeyOf(task.source, task.seriesId || task.id));
+      const writeNfo = manual || nfoEnabled;
+      await reconcileSeriesLibrary(seriesKeyOf(task.source, task.seriesId || task.id), { writeNfo });
+      if (!writeNfo && task.library && task.merged.status !== "done") task.library.status = "disabled";
       return true;
     } catch (error) {
       const current = tasks.get(task.id);
       if (current) {
-        current.library = { status: "failed", dir: "", episodes: 0, error: "生成媒体库 NFO 失败，请检查数据目录写入权限与磁盘空间", mode: "", at: Date.now() };
+        current.library = { status: "failed", dir: "", episodes: 0, error: "生成下载目录 NFO/封面或整理文件失败，请检查数据目录写入权限与磁盘空间", mode: "", file: "", at: Date.now() };
         current.updatedAt = Date.now();
       }
       log(JSON.stringify({ event: "download_library_failed", taskId: task.id, message: String((error && error.message) || error).slice(0, 300) }));
-      if (manual) throw fail("DOWNLOAD_NFO_FAILED", "生成媒体库 NFO 失败，请检查数据目录写入权限与磁盘空间");
+      if (manual) throw fail("DOWNLOAD_NFO_FAILED", "生成 NFO/封面或整理下载目录失败，请检查数据目录写入权限与磁盘空间");
       return false;
     }
   }
@@ -770,8 +991,9 @@ export function createDownloads({
   async function generateNfo(id) {
     await load();
     const task = get(id);
-    if (!(task.episodes || []).some((ep) => ep && ep.status === "done" && ep.file)) {
-      throw fail("BAD_INPUT", "还没有已完成的分集，无法生成 NFO");
+    const hasMerged = task.merged && task.merged.status === "done" && task.merged.file;
+    if (!hasMerged && !(task.episodes || []).some((ep) => ep && ep.status === "done" && ep.file && !ep.purged)) {
+      throw fail("BAD_INPUT", "还没有已完成的视频，无法生成 NFO");
     }
     try {
       await generateLibrary(task, { manual: true });
@@ -797,6 +1019,8 @@ export function createDownloads({
       seriesId: task.seriesId || task.id,
       title: task.title,
       cover: task.cover || "",
+      threads: task.builtin ? clampThreads(task.threads || 1) : 1,
+      subdir: path.relative(dataRoot, path.dirname(path.resolve(task.dir))).split(path.sep).join("/"),
       quality: task.quality,
       merge: !!task.merge,
       finished: !!task.finished,
@@ -805,6 +1029,7 @@ export function createDownloads({
       dir: task.dir,
       // 旧版目录仅只读接管：前端/API 使用者可据此提示“重试需新建下载、删除只删记录”。
       legacyDir: task.legacyDir === true,
+      retryable: isRetryableTask(task),
       createdAt: task.createdAt,
       updatedAt: task.updatedAt,
       episodes: task.episodes.map((ep, position) => {
@@ -822,24 +1047,32 @@ export function createDownloads({
           codec: ep.codec || "",
           quality: ep.quality || "",
           fallback: ep.fallback || "",
-          file: ep.status === "done" ? "/api/downloads/" + task.id + "/episodes/" + epIndex : "",
+          purged: ep.purged === true,
+          file: ep.status === "done" && !ep.purged ? "/api/downloads/" + task.id + "/episodes/" + epIndex : "",
         };
       }),
-      merged: {
-        status: task.merged.status,
-        bytes: Number(task.merged.bytes) || 0,
-        error: task.merged.error || "",
-        codec: task.merged.codec || "",
-        duration: Number(task.merged.duration) || 0,
-        mode: task.merged.mode || "",
-        file: task.merged.status === "done" ? "/api/downloads/" + task.id + "/file" : "",
-      },
+      merged: (() => {
+        // 同目录只保留一个规范合集；其他任务通过 library.file 指向它并可播放，不重复保存文件。
+        const own = task.merged && task.merged.status === "done" && isPlainFileName(task.merged.file) ? task.merged : null;
+        const shared = task.library && task.library.mode === "movie" && isPlainFileName(task.library.file || "") ? task.library : null;
+        const shown = own || shared;
+        return {
+          status: shown ? "done" : task.merged.status,
+          bytes: Number(shown ? (own ? own.bytes : 0) : task.merged.bytes) || 0,
+          error: own ? (task.merged.error || "") : (shown ? "" : (task.merged.error || "")),
+          codec: own ? (own.codec || "") : "",
+          duration: Number(own ? own.duration : 0) || 0,
+          mode: own ? (own.mode || "") : "",
+          file: shown ? "/api/downloads/" + task.id + "/file" : "",
+        };
+      })(),
       library: task.library && typeof task.library === "object" ? {
         status: task.library.status || "none",
         dir: task.library.status === "done" ? String(task.library.dir || "") : "",
         episodes: Number(task.library.episodes) || 0,
         error: String(task.library.error || ""),
         mode: String(task.library.mode || ""),
+        file: task.library.status === "done" ? String(task.library.file || "") : "",
         at: Number(task.library.at) || 0,
       } : { status: "none", dir: "", episodes: 0, error: "", mode: "", at: 0 },
       progress: stat,
@@ -923,10 +1156,22 @@ export function createDownloads({
       return;
     }
     // 已带根列表的状态：先恢复本机仍存在且标记/边界复核通过的下载根，再加载任务；绝不因切换过下载子目录丢掉旧根下的合法任务。
+    // 解析阶段任务尚未装入 tasks，恢复根前先记录原始任务目录，防旧版/篡改状态把根放进任务目录。
+    const loadingTaskDirs = parsed.tasks
+      .filter((task) => task && typeof task === "object" && typeof task.dir === "string" && task.dir)
+      .map((task) => path.resolve(dataRoot, task.dir));
     if (Array.isArray(parsed.downloadRoots)) {
       // 状态文件由本机数据卷持久化；根列表只接受当前标记与边界复核通过的目录，绝不新建/改写历史根。
       for (const candidate of parsed.downloadRoots.slice(0, 64)) {
-        try { await restoreDownloadRoot(candidate); }
+        try {
+          const candidateAbs = path.resolve(dataRoot, String(candidate));
+          const realCandidate = canonicalPathSync(candidateAbs);
+          if (loadingTaskDirs.some((taskDir) => {
+            const realTask = canonicalPathSync(taskDir);
+            return samePath(taskDir, candidateAbs) || isPathInside(taskDir, candidateAbs) || samePath(realTask, realCandidate) || isPathInside(realTask, realCandidate);
+          })) throw new Error("root_inside_task_dir");
+          await restoreDownloadRoot(candidate);
+        }
         catch (error) {
           log(JSON.stringify({ event: "downloads_root_restore_skipped", reason: String((error && error.message) || error).slice(0, 120) }));
         }
@@ -1035,6 +1280,7 @@ export function createDownloads({
       librarySeries.set(key, { folder, files: [], tvshow: false });
     }
     // 被过滤的原始任务不能随 load 快照悄悄消失：落盘前先把原始 tasks.json 原样隔离备份，再重写清洗后的状态。
+    const recoverKeys = new Set();
     const skippedRawTasks = [];
     for (const rawTask of parsed.tasks) {
       if (!rawTask || typeof rawTask !== "object" || !rawTask.id || !Array.isArray(rawTask.episodes)) {
@@ -1121,12 +1367,21 @@ export function createDownloads({
       task.tags = normalizeNfoTags(task.tags);
       const rawLibraryState = task.library && typeof task.library === "object" ? task.library : {};
       const libraryStatus = ["none", "pending", "done", "failed", "disabled"].includes(rawLibraryState.status) ? rawLibraryState.status : "none";
+      // v0.29 起没有镜像目录：mode=movie|episodes，NFO/封面与唯一正片都在 task.dir。旧状态 hardlink/copy/mixed 或无 mode
+      // 在下面标记为待迁移，由 reconcileSeriesLibrary 清理旧镜像并重写本地布局。
+      const modernLibraryMode = ["movie", "episodes"].includes(rawLibraryState.mode) ? rawLibraryState.mode : "";
+      let libraryDir = "";
+      if (modernLibraryMode && (libraryStatus === "done" || libraryStatus === "disabled") && typeof rawLibraryState.dir === "string" && rawLibraryState.dir.length <= 1024) {
+        const candidateDir = path.resolve(dataRoot, rawLibraryState.dir);
+        if (isPathInside(dataRoot, candidateDir) && comparablePath(candidateDir) === comparablePath(resolvedDir)) libraryDir = resolvedDir;
+      }
       task.library = {
         status: libraryStatus,
-        dir: libraryStatus === "done" && typeof rawLibraryState.dir === "string" && rawLibraryState.dir.length <= 1024 ? rawLibraryState.dir : "",
+        dir: libraryDir,
         episodes: Number.isFinite(Number(rawLibraryState.episodes)) ? Math.max(0, Math.floor(Number(rawLibraryState.episodes))) : 0,
         error: typeof rawLibraryState.error === "string" ? rawLibraryState.error.slice(0, 200) : "",
-        mode: ["hardlink", "copy", "mixed", ""].includes(rawLibraryState.mode) ? rawLibraryState.mode : "",
+        mode: libraryDir ? modernLibraryMode : "",
+        file: libraryDir && modernLibraryMode === "movie" && typeof rawLibraryState.file === "string" && isPlainFileName(rawLibraryState.file) ? rawLibraryState.file : "",
         at: Number.isFinite(Number(rawLibraryState.at)) ? Math.max(0, Number(rawLibraryState.at)) : 0,
       };
       // 进程重启（含 OTA / 容器重建）时不可能还有任务在跑：标成「已中断」，可一键重试。
@@ -1136,15 +1391,19 @@ export function createDownloads({
         for (const ep of task.episodes) if (ep.status === "running") ep.status = "pending";
       }
       if (task.merged && task.merged.status === "running") {
-        task.merged.status = "failed";
-        task.merged.error = "合并被中断";
+        const prev = task.merged.previous;
+        let prevOk = false;
+        if (prev && prev.status === "done" && isPlainFileName(String(prev.file || ""))) {
+          try { const st = fs.lstatSync(path.join(task.dir, prev.file)); prevOk = st.isFile() && !st.isSymbolicLink() && st.size > 0; } catch { prevOk = false; }
+        }
+        task.merged = prevOk ? { ...prev, error: "上次重新合并被中断，已保留原合集" } : { status: "failed", file: "", bytes: 0, error: "合并被中断", mode: "", previous: undefined };
+        if (!prevOk) delete task.merged.previous;
       }
       task._proc = null;
       task.canceled = false;
       tasks.set(task.id, task);
     }
     // 恢复时修复上次崩溃或关闭自动 NFO 留下的「已完成但待生成」：开启则幂等补做，关闭则明确标为仅手动。
-    const recoverKeys = new Set();
     const hasDoneEpisode = (task) => (task.episodes || []).some((ep) => ep && ep.status === "done" && ep.file);
     for (const task of tasks.values()) {
       if (task.library.status !== "pending" || !hasDoneEpisode(task)) continue;
@@ -1154,8 +1413,18 @@ export function createDownloads({
         recoverKeys.add(seriesKeyOf(task.source, task.seriesId || task.id));
       }
     }
+    // 旧布局（硬链接/复制镜像、无 mode 的历史任务）即使以前关闭了 NFO，也要整理成唯一目录。
+    for (const task of tasks.values()) {
+      const hasVideo = hasDoneEpisode(task) || (task.merged && task.merged.status === "done" && task.merged.file);
+      if (!task.library.mode && hasVideo && task.library.status !== "none") {
+        task.library = { status: nfoEnabled ? "pending" : "disabled", dir: "", episodes: 0, error: "", mode: "", file: "", at: 0 };
+        recoverKeys.add(seriesKeyOf(task.source, task.seriesId || task.id));
+      }
+    }
+    // 旧镜像映射可能已没有对应任务（任务被清理但镜像还在）；也安全地按签名清单清理一次。
+    for (const key of Array.from(librarySeries.keys())) recoverKeys.add(key);
     for (const key of recoverKeys) {
-      try { await reconcileSeriesLibrary(key); }
+      try { await reconcileSeriesLibrary(key, { writeNfo: nfoEnabled }); }
       catch (error) {
         log(JSON.stringify({ event: "downloads_library_recover_failed", message: String((error && error.message) || error).slice(0, 200) }));
         for (const task of tasks.values()) {
@@ -1553,25 +1822,60 @@ export function createDownloads({
     let handle = await fsp.open(tmp, "w");
     try {
       guard.check();
-      let offset = 0;
-      while (offset < total) {
-        guard.check();
-        const end = Math.min(offset + CHUNK - 1, total - 1);
-        const chunk = Buffer.from(await whileRunning(task, runToken, withTimeout(stream.chunk(offset, end), 30000, "分块读取超时")));
-        guard.check();
-        const want = end - offset + 1;
-        if (chunk.length !== want) throw new Error("分块长度不一致（" + chunk.length + "/" + want + "）");
-        if (offset === 0) {
-          const probe = probeMp4Head(chunk);
-          if (!probe.ok) throw new Error("首块不是 MP4（" + (probe.reason || probe.box || "unknown") + "）");
+      // 任一分块失败立即中止同一次下载中其它在途 Range，避免 Promise.all 继续等慢连接（最长 30s）并占着临时文件/并发槽。
+      const rangeAbort = new AbortController();
+      // 同一个临时文件按固定字节偏移并行下载：每个工作线程独立请求一个 <=4MiB 的 Range，
+      // 只写自己的偏移；不共享缓冲，也不改变最终 MP4 的顺序。默认 4 路，可在下载弹窗选择 1–8。
+      const workers = task.builtin ? clampThreads(task.threads || 1) : 1;
+      task.threads = workers;
+      const totalParts = Math.ceil(total / CHUNK);
+      let nextPart = 0;
+      let doneBytes = 0;
+      let firstError = null;
+      let stop = false;
+      const work = async () => {
+        try {
+          for (;;) {
+            guard.check();
+            if (stop || firstError) return;
+            const part = nextPart;
+            nextPart += 1;
+            if (part >= totalParts) return;
+            const offset = part * CHUNK;
+            const end = Math.min(offset + CHUNK - 1, total - 1);
+            const chunk = Buffer.from(await whileRunning(task, runToken, withTimeout(stream.chunk(offset, end, { signal: rangeAbort.signal }), 30000, "分块读取超时")));
+            guard.check();
+            if (stop || firstError) return;
+            const want = end - offset + 1;
+            if (chunk.length !== want) throw new Error("分块长度不一致（" + chunk.length + "/" + want + "）");
+            if (part === 0) {
+              const probe = probeMp4Head(chunk);
+              if (!probe.ok) throw new Error("首块不是 MP4（" + (probe.reason || probe.box || "unknown") + "）");
+            }
+            let written = 0;
+            while (written < chunk.length) {
+              const result = await handle.write(chunk, written, chunk.length - written, offset + written);
+              if (!result || !(result.bytesWritten > 0)) throw new Error("写入分块失败");
+              written += result.bytesWritten;
+              guard.check();
+            }
+            doneBytes += chunk.length;
+            episode.bytes = doneBytes;
+            task.updatedAt = Date.now();
+            scheduleSave();
+          }
+        } catch (error) {
+          if (!firstError) {
+            firstError = error;
+            rangeAbort.abort();
+          }
+          stop = true;
         }
-        await handle.write(chunk, 0, chunk.length, offset);
-        guard.check();
-        offset += chunk.length;
-        episode.bytes = offset;
-        task.updatedAt = Date.now();
-        scheduleSave();
-      }
+      };
+      await Promise.all(Array.from({ length: Math.min(workers, totalParts) }, () => work()));
+      if (firstError) throw firstError;
+      guard.check();
+      if (doneBytes !== total) throw new Error("下载总长度不一致（" + doneBytes + "/" + total + "）");
       guard.check();
       await handle.sync();
       guard.check();
@@ -1654,9 +1958,37 @@ export function createDownloads({
     }
   }
 
+  // 上一次已提交的完整合集。重试/重新合并期间它是可回退的规范成品，新合集校验通过前绝不删除或覆盖它。
+  function existingMergedMeta(task) {
+    const merged = task && task.merged;
+    if (!merged || merged.status !== "done" || !isPlainFileName(String(merged.file || ""))) return null;
+    try {
+      const st = fs.lstatSync(path.join(task.dir, merged.file));
+      if (st.isSymbolicLink() || !st.isFile() || st.size <= 0) return null;
+    } catch { return null; }
+    return { ...merged };
+  }
+  // API 与界面共用同一可重试判定：失败/取消/中断自不必说；done 但仍有未完成/丢失的分集或需重做的合并也应可重试。
+  function isRetryableTask(task) {
+    if (!task || task.legacyDir === true) return false;
+    if (task.status === "failed" || task.status === "canceled" || task.status === "interrupted") return true;
+    if (task.status !== "done") return false;
+    const episodes = Array.isArray(task.episodes) ? task.episodes : [];
+    if (episodes.some((ep) => !ep || ep.status !== "done")) return true;
+    if (episodes.some((ep) => ep && ep.status === "done" && !ep.purged && (!isPlainFileName(ep.file) || !plainFileInfoSync(path.join(task.dir, ep.file))))) return true;
+    if (task.merged && (task.merged.status === "failed" || (task.merged.status === "done" && task.merged.error))) return true;
+    if (episodes.some((ep) => ep && ep.purged)) {
+      const own = existingMergedMeta(task);
+      const lib = task.library;
+      const shared = !!(lib && lib.mode === "movie" && isPlainFileName(lib.file || "") && plainFileInfoSync(path.join(task.dir, lib.file)));
+      if (!own && !shared) return true;
+    }
+    return false;
+  }
+
   // 合并成品命名：优先沿用「剧名.mp4」（兼容既有任务与测试），但只要会撞上任何分集文件、
   // 同目录其它任务的合并成品或磁盘上已有的陌生文件，就改用带 task id 的独立文件名，绝不覆盖分集或别的任务成果。
-  function pickMergeOutput(task) {
+  function pickMergeOutput(task, previousFile = "") {
     const dir = task.dir;
     const base = safeName(task.title, "merged");
     const taken = new Set();
@@ -1667,14 +1999,14 @@ export function createDownloads({
       for (const ep of other.episodes || []) if (ep && ep.file) taken.add(path.basename(String(ep.file)).toLowerCase());
     }
     for (const ep of task.episodes || []) if (ep && ep.file) taken.add(path.basename(String(ep.file)).toLowerCase());
-    // 自己上一次的合并成品允许被新成品替换（重试/重新合并）；其它已存在文件一律避开。
-    const own = task.merged && task.merged.file ? path.basename(String(task.merged.file)).toLowerCase() : "";
+    // 旧合集即使属于本任务也必须换名：先写新成品并验证，失败/取消时旧合集仍完好。
+    const previous = String(previousFile || "").toLowerCase();
     const candidates = [base + ".mp4", base + "-merged-" + task.id + ".mp4"];
     for (let i = 2; i < 1000; i += 1) candidates.push(base + "-merged-" + task.id + "-" + i + ".mp4");
     for (const name of candidates) {
       const lower = name.toLowerCase();
-      if (taken.has(lower)) continue;
-      if (lower !== own && fs.existsSync(path.join(dir, name))) continue;
+      if (taken.has(lower) || lower === previous) continue;
+      if (fs.existsSync(path.join(dir, name))) continue;
       return path.join(dir, name);
     }
     return path.join(dir, base + "-merged-" + task.id + "-" + Date.now() + ".mp4");
@@ -1685,14 +2017,16 @@ export function createDownloads({
     const guard = task._guard;
     guard.check();
     await assertOwnedTaskDir(task.dir);
+    // 只合并真实存在且未归档清理的分集；继承旧合集时 purged 分集在 retry 中已重置重下。
+    const previousMerged = existingMergedMeta(task);
     // 合并顺序必须按分集序号，不能按追加顺序（issue #20 引入追加后可能乱序）。
     const done = task.episodes
-      .filter((ep) => ep.status === "done" && ep.file)
+      .filter((ep) => ep.status === "done" && ep.file && !ep.purged)
       .sort((a, b) => a.index - b.index);
     if (done.length < 2) return;
     // 临时清单与输出分片按 task id + runToken 隔离，取消/重试不会与旧进程共用文件。
     const listFile = path.join(task.dir, ".concat-" + task.id + "-" + runToken + ".txt");
-    const out = pickMergeOutput(task);
+    const out = pickMergeOutput(task, previousMerged ? previousMerged.file : "");
     const tmp = out + "." + task.id + "." + runToken + ".part.mp4";
     let renamedOut = false;
     // compat 归一化中间文件（每集一个），无论成功/失败/取消都在 finally 清理。
@@ -1718,6 +2052,12 @@ export function createDownloads({
       const sigs = new Set(done.map((ep) => mediaSignature(ep.meta)));
       const compat = sigs.size > 1;
       if (compat && !mergeCompat) {
+        if (previousMerged) {
+          task.merged = { ...previousMerged, error: "本次未重新合并（分集编码/分辨率/音频参数不一致），已保留原合集" };
+          task.updatedAt = Date.now();
+          await persistBackground("merge_skipped_keep_previous");
+          return;
+        }
         task.merged = {
           status: "skipped",
           file: "",
@@ -1751,6 +2091,7 @@ export function createDownloads({
       guard.check();
       task.status = "merging";
       task.merged = { status: "running", file: "", bytes: 0, error: "", mode: compat ? "compat" : "copy" };
+      if (previousMerged) task.merged.previous = previousMerged;
       task.updatedAt = Date.now();
       await persistBackground("merge_start");
       guard.check();
@@ -1846,13 +2187,30 @@ export function createDownloads({
         codec: mergedMeta.codec,
         duration: Math.round(mergedMeta.duration * 1000) / 1000,
         mode: compat ? "compat" : "copy",
+        // persisted coverage of this exact file: partial retry can leave newer done raw episodes outside an older merged file.
+        coveredIndexes: done.map((ep) => ep.index),
       };
       task.updatedAt = Date.now();
+      // 新合集已通过校验并成为规范成品后才移除旧合集；若其它任务还引用同一旧文件则保留。
+      if (previousMerged && previousMerged.file !== path.basename(out)) {
+        // 先成功把新合集作为权威成品落盘，成功之后才允许清理旧文件。这里是写盘屏障：
+        // 保存失败必须抛到 catch 回滚新成品并恢复旧合集；不能只记录 saveError 后继续删掉旧文件。
+        await persistApi("merge_done_before_cleanup");
+        const referenced = Array.from(tasks.values()).some((other) => other !== task && other.merged && other.merged.status === "done" && other.merged.file === previousMerged.file);
+        if (!referenced) await unlinkPlainIfExists(task.dir, previousMerged.file);
+      }
     } catch (error) {
       const canceled = !!(error && error.canceled) || guard.canceled || task.canceled || task._runToken !== runToken;
       await fsp.rm(tmp, { force: true }).catch(() => {});
       if (renamedOut && task._runToken === runToken) await fsp.rm(out, { force: true }).catch(() => {});
       if (task._runToken === runToken) {
+        if (previousMerged) {
+          // 重新合并失败或取消不能把仍完整的旧合集打成 failed/canceled，否则 UI 丢入口、后续也可能被当成孤儿清理。
+          task.merged = { ...previousMerged, error: canceled ? "本次重新合并已取消，已保留原合集" : "本次重新合并失败，已保留原合集：" + String((error && error.message) || error).slice(0, 240) };
+          task.updatedAt = Date.now();
+          if (canceled) throw (error && error.canceled) ? error : canceledError();
+          return;
+        }
         if (canceled) {
           task.merged = { status: "canceled", file: "", bytes: 0, error: "已取消", mode: "" };
           task.updatedAt = Date.now();
@@ -1922,7 +2280,10 @@ export function createDownloads({
         }
         guard.check();
         const doneCount = task.episodes.filter((ep) => ep.status === "done").length;
-        if (task.merge && doneCount >= 2) await merge(task, runToken);
+        // 重试/重新合并已有完整合集时，只有本次缺的每一集都补齐重下才替换它；部分分集失败则保留旧完整合集，
+        // 绝不拿残缺重合并结果覆盖或删除仍可播放的旧成品。首次下载/没有旧合集时保持原有的部分合并行为。
+        const completedAll = task.episodes.every((ep) => ep.status === "done");
+        if (task.merge && doneCount >= 2 && (completedAll || !existingMergedMeta(task))) await merge(task, runToken);
         guard.check();
         const stat = statusOfTask(task);
         task.status = stat.done > 0 ? "done" : "failed";
@@ -2012,6 +2373,25 @@ export function createDownloads({
     if (builtin && !["auto", "1080p", "720p", "540p", "480p", "360p", "compat"].includes(quality)) {
       throw fail("BAD_INPUT", "清晰度参数无效");
     }
+    let threads = 1;
+    if (builtin) {
+      const rawThreads = body && body.threads !== undefined && body.threads !== null ? Number(body.threads) : defaultThreads;
+      if (!Number.isInteger(rawThreads) || rawThreads < 1 || rawThreads > 8) throw fail("BAD_INPUT", "下载线程数必须是 1–8 的整数");
+      threads = rawThreads;
+    }
+    // 保存位置是本次任务的选项：DATA_DIR 内的相对子目录；不改变全局默认，也不允许逃出数据卷。
+    let requestedSubdir = null;
+    let targetRoot = rootDir;
+    if (body && body.subdir !== undefined && body.subdir !== null && String(body.subdir).trim() !== "") {
+      if (typeof body.subdir !== "string") throw fail("BAD_INPUT", "保存位置必须是 DATA_DIR 下的相对路径");
+      requestedSubdir = normalizeSubdir(body.subdir);
+      if (!requestedSubdir) throw fail("BAD_INPUT", "保存位置无效：只能填写 DATA_DIR 下的相对路径，不能包含 ..");
+      const candidate = path.join(dataRoot, requestedSubdir);
+      if (samePath(candidate, dataRoot) || !isPathInside(dataRoot, candidate) || pathsOverlap(candidate, libraryRoot) || (pathsOverlap(candidate, stateDir) && !samePath(candidate, stateDir))) {
+        throw fail("BAD_INPUT", "保存位置必须在数据目录内，且不能与状态目录或旧媒体库重叠");
+      }
+      targetRoot = candidate;
+    }
     let indexes;
     if (body && body.mode === "episodes" && Array.isArray(body.episodes)) {
       const set = new Set();
@@ -2042,6 +2422,9 @@ export function createDownloads({
     }
     // 同一部剧已经在下载时不再拒绝，把新选的分集追加进正在跑的任务（issue #20 第 2 点）。
     if (active) {
+      if (requestedSubdir && !samePath(path.dirname(path.resolve(active.dir)), targetRoot)) {
+        throw fail("BAD_INPUT", "该剧已有进行中的任务保存在 " + path.relative(dataRoot, active.dir).split(path.sep).join("/") + "，请等待完成或先取消再更改保存位置");
+      }
       const have = new Set(active.episodes.map((ep) => ep.index));
       const added = indexes.filter((index) => !have.has(index));
       if (!added.length) return publicTask(active);
@@ -2064,11 +2447,29 @@ export function createDownloads({
       log(JSON.stringify({ event: "download_append", taskId: active.id, episodes: added.length, title: active.title }));
       return publicTask(active);
     }
+    // 先校验与已有同剧任务目录的冲突，再创建任何新下载根：被拒绝的请求不能留下目录或根标记。
+    // 进行中的同剧任务已在上面处理；这里只复用已有完整归属的同剧目录，绝不与它另建第二个目录。
+    if (requestedSubdir) {
+      for (const task of tasks.values()) {
+        if (!task.dir || seriesKeyOf(task.source, task.seriesId || task.id) !== key) continue;
+        const access = await taskDirAccess(task.dir);
+        if (access === "legacy") continue;
+        if (access !== "full") throw fail("BAD_INPUT", "这部剧的原任务目录不再受本服务管理，拒绝复用；请检查数据目录权限或联系管理员");
+        if (!samePath(path.dirname(path.resolve(task.dir)), targetRoot)) {
+          throw fail("BAD_INPUT", "本剧已有文件保存在 " + path.relative(dataRoot, task.dir).split(path.sep).join("/") + "；为保持一剧一目录，请沿用该位置或先删除旧任务");
+        }
+        break;
+      }
+      try { await ensureRootDir(targetRoot); } catch { throw fail("BAD_INPUT", "保存位置不能是符号链接、链接到媒体库、已有任务目录或目录标记不合法"); }
+    }
     const merged = body && body.merge !== undefined ? !!body.merge : indexes.length >= 2;
     const now = Date.now();
     const id = "dl-" + now.toString(36) + "-" + crypto.randomBytes(3).toString("hex");
-    const allocation = await allocateTaskDir(detail.source || source, seriesId, detail.title, id);
+    const allocation = await allocateTaskDir(detail.source || source, seriesId, detail.title, id, targetRoot);
     const dir = allocation.dir;
+    if (requestedSubdir && allocation.created === false && !samePath(path.dirname(path.resolve(dir)), targetRoot)) {
+      throw fail("BAD_INPUT", "本剧已有文件保存在 " + path.relative(dataRoot, dir).split(path.sep).join("/") + "；为保持一剧一目录，请沿用该位置或先删除旧任务");
+    }
     const createdDir = allocation.created === true;
     reservedDirs.add(dir);
     try {
@@ -2083,8 +2484,16 @@ export function createDownloads({
         // NFO 元数据来自详情页真实字段；不抓取、不编造演员/评分/年份。
         description: normalizeNfoText(detail.desc),
         tags: normalizeNfoTags(detail.tags),
+        year: /^\d{4}$/.test(String(detail.year || "")) ? String(detail.year) : "",
+        area: normalizeNfoText(detail.area, 120),
+        rating: Number(detail.rating || detail.score) > 0 && Number(detail.rating || detail.score) <= 10 ? Number(detail.rating || detail.score) : 0,
+        actors: normalizeNfoTags(detail.actors),
+        director: normalizeNfoText(detail.director, 200),
+        premiered: /^\d{4}-\d{2}(-\d{2})?$/.test(String(detail.premiered || "")) ? String(detail.premiered) : "",
         builtin,
         quality,
+        threads,
+        subdir: path.relative(dataRoot, path.dirname(path.resolve(dir))).split(path.sep).join("/"),
         merge: merged && indexes.length >= 2,
         lineFlag: line.flag || "flag",
         mode: indexes.length === detail.episodes.length ? "all" : "episodes",
@@ -2172,11 +2581,11 @@ export function createDownloads({
       if (task.status === "running" || task.status === "merging" || task.status === "queued") {
         throw fail("BUSY", "任务正在进行中的应用中");
       }
-      if (task.status !== "failed" && task.status !== "canceled" && task.status !== "interrupted") {
-        throw fail("BAD_INPUT", "只有失败、已取消或已中断的任务可以重试");
-      }
       if ((await taskDirAccess(task.dir)) === "legacy") {
         throw fail("BAD_INPUT", "旧版任务目录仅只读接管，不能重试写入；请保留旧文件并新建下载任务");
+      }
+      if (!isRetryableTask(task)) {
+        throw fail("BAD_INPUT", "任务没有待重试的失败分集或合并步骤");
       }
       // 同剧已有别的活跃任务时不能并行重试，否则会争用同一目录/输出。
       for (const other of tasks.values()) {
@@ -2195,16 +2604,27 @@ export function createDownloads({
         updatedAt: task.updatedAt,
         canceled: task.canceled,
       };
+      // 旧版合集没有 coveredIndexes。重试会把已归档分集重置为待下载，若等到重试后才推断覆盖，
+      // 新的 done 状态（包括本次新下、尚未进入旧合集的分集）会被误当成旧合集内容并删掉。
+      // 在改动任何分集状态前，把旧覆盖集合固化到合并元数据里；失败回滚仍恢复原 snapshot。
+      if (task.merged && task.merged.status === "done" && !Array.isArray(task.merged.coveredIndexes)) {
+        task.merged = { ...task.merged, coveredIndexes: Array.from(mergedCoverageOf(task)).sort((a, b) => a - b) };
+      }
       task.canceled = false;
       task.error = "";
       task.status = "queued";
-      task.merged = { status: "none", file: "", bytes: 0, error: "", mode: "" };
+      // 继承自同目录其它任务的完整合集若仍在盘上，保留为可回退的规范成品；本次重试必须重新下载被归档清理的分集，
+      // 在新合集校验成功前绝不提前清空/删除旧合集，也不能把已没有分集文件的 purged 条目当成已下载。
+      task.merged = existingMergedMeta(task) || { status: "none", file: "", bytes: 0, error: "", mode: "" };
       task.library = { status: nfoEnabled ? "pending" : "disabled", dir: (task.library && task.library.dir) || "", episodes: 0, error: "", mode: "", at: 0 };
       for (const ep of task.episodes) {
-        if (ep.status !== "done") {
+        // 取消/中断后磁盘上的成品可能被外部删除；done 标记不能代替对真实普通文件的校验，否则会拿缺失分集去合并。
+        const present = ep.status === "done" && !ep.purged && isPlainFileName(ep.file) && await fileExistsPlain(path.join(task.dir, ep.file));
+        if (!present) {
           ep.status = "pending";
           ep.bytes = 0;
           ep.error = "";
+          ep.purged = false;
         }
       }
       task.updatedAt = Date.now();
@@ -2234,7 +2654,39 @@ export function createDownloads({
       if (task.status === "running" || task.status === "merging" || task.status === "queued") {
         throw fail("BUSY", "请先取消任务再删除");
       }
+      const dirSurvivors = Array.from(tasks.values()).filter((item) => item !== task && item.dir && samePath(item.dir, task.dir)).sort((a, b) => (Number(b.updatedAt) || 0) - (Number(a.updatedAt) || 0));
+      const activeSurvivor = dirSurvivors.find((item) => item.status === "running" || item.status === "merging" || item.status === "queued");
+      if (activeSurvivor) throw fail("BUSY", "同目录还有下载或合并任务正在进行，请等待完成后再删除，避免删掉仍在使用中的合集或分集");
+      // 只有已完成且全部分集状态都为 done 的幸存任务才能接管规范合集；正在运行或仍有失败/待下载分集的不能接管。
+      const holdsCanonical = !!(task.merged && task.merged.status === "done" && isPlainFileName(task.merged.file) && plainFileInfoSync(path.join(task.dir, task.merged.file)));
+      let heir = null;
+      if (holdsCanonical && dirSurvivors.length) {
+        const ownsCanonical = (item) => !!(item.merged && item.merged.status === "done" && isPlainFileName(item.merged.file) && plainFileInfoSync(path.join(task.dir, item.merged.file)));
+        const hasLiveRaw = (item) => (Array.isArray(item.episodes) ? item.episodes : []).some((ep) => ep && ep.status === "done" && !ep.purged && isPlainFileName(ep.file) && plainFileInfoSync(path.join(task.dir, ep.file)));
+        const alreadySame = dirSurvivors.some((item) => item.merged && item.merged.status === "done" && item.merged.file === task.merged.file);
+        if (!alreadySame) {
+          // 只能把规范合集交给“已经完成全部分集、原始文件已归档、且这些分集确实被当前合集收录”的幸存任务。
+          // 待下载/失败/取消的分集清单不是旧合集的内容证据；把旧文件挂到这样的任务会张冠李戴，并在它日后重合并时删掉旧合集。
+          const accepted = mergedCoverageOf(task);
+          const inheritable = (item) => {
+            if (ownsCanonical(item) || hasLiveRaw(item)) return false;
+            const eps = Array.isArray(item.episodes) ? item.episodes : [];
+            return eps.length > 0 && eps.every((ep) => ep && ep.status === "done" && Number.isInteger(ep.index) && accepted.has(ep.index));
+          };
+          const candidates = dirSurvivors.filter(inheritable);
+          const unresolved = dirSurvivors.filter((item) => !ownsCanonical(item) && !inheritable(item));
+          if (unresolved.length) {
+            throw fail("BUSY", "同目录还有未完成的任务依赖当前合集；请等待它完成，或先删除那些任务再删除此任务");
+          }
+          heir = candidates[0] || null;
+        }
+      }
       tasks.delete(task.id);
+      // 同一目录还有别的任务时保留下载文件；若删的是合集所属任务，把规范合集的所有权转交同目录幸存任务。
+      if (heir && holdsCanonical) {
+        heir.merged = { ...task.merged };
+        heir.updatedAt = Date.now();
+      }
       try {
         await persistApi("remove");
       } catch (error) {
@@ -2253,18 +2705,45 @@ export function createDownloads({
         try {
           if (!isSafeTaskDir(task.dir)) throw new Error("任务目录不在受信下载根内");
           if (!(await taskDirIsOwned(task.dir))) throw new Error("任务目录不受本服务管理或不是普通目录");
+          if (Array.from(tasks.values()).some((item) => item.dir && pathsOverlap(item.dir, task.dir))) {
+            throw unsafeDownloadDir("任务目录与其它任务目录重叠，拒绝递归删除");
+          }
+          if (Array.from(downloadRoots).some((root) => samePath(root, task.dir) || isPathInside(task.dir, root))) {
+            throw unsafeDownloadDir("任务目录包含受信下载根，拒绝递归删除");
+          }
           await fsp.rm(task.dir, { recursive: true, force: true });
         } catch (error) {
           const safeMessage = String((error && error.message) || error).slice(0, 200);
-          const rejected = error && error.code === "DOWNLOAD_DIR_UNSAFE" || /不在受信|越界|不是普通|未受信|不受本服务管理/.test(safeMessage);
+          const rejected = error && error.code === "DOWNLOAD_DIR_UNSAFE" || /不在受信|越界|不是普通|未受信|不受本服务管理|重叠/.test(safeMessage);
           log(JSON.stringify({ event: rejected ? "download_remove_dir_rejected" : "download_remove_dir_failed", taskId: task.id, message: safeMessage }));
         }
       }
       // 任务已删除：同步媒体库。仅由该任务提供的分集从媒体库移除；同剧还有任务时保留并刷新映射。
       try {
+        // 同目录幸存任务没有规范合集时，该任务独占的分集成品及同名 NFO 随任务一起清理；
+        // 被幸存任务引用的文件、共享合集与只读历史目录永远保留。
+        const dirPeers = Array.from(tasks.values()).filter((item) => item.dir && samePath(item.dir, task.dir));
+        const dirAccess = shared ? await taskDirAccess(task.dir) : removeAccess;
+        // 同目录即使已有幸存任务的合集，也要清理被删任务独有的、未被任何幸存任务引用的原始分集及其同名 NFO；
+        // 否则共享合集会让这些文件失去任务归属，永远无法再由 reconcile 清理。
+        if (shared && dirAccess === "full") {
+          const keepFiles = new Set();
+          for (const item of dirPeers) {
+            if (item.merged && item.merged.status === "done" && isPlainFileName(item.merged.file)) keepFiles.add(item.merged.file);
+            if (item.library && item.library.mode === "movie" && isPlainFileName(item.library.file || "")) keepFiles.add(item.library.file);
+            for (const ep of item.episodes || []) if (ep && ep.status === "done" && !ep.purged && isPlainFileName(ep.file)) keepFiles.add(ep.file);
+          }
+          for (const ep of task.episodes || []) {
+            if (!ep || ep.status !== "done" || ep.purged || !isPlainFileName(ep.file) || keepFiles.has(ep.file)) continue;
+            await unlinkPlainIfExists(task.dir, ep.file);
+            if (/\.mp4$/i.test(ep.file)) await unlinkPlainIfExists(task.dir, ep.file.replace(/\.mp4$/i, ".nfo"));
+            ep.purged = true;
+            ep.bytes = 0;
+          }
+        }
         const remaining = Array.from(tasks.values()).some((item) => seriesKeyOf(item.source, item.seriesId || item.id) === key);
-        if (!remaining || nfoEnabled || librarySeries.has(key)) {
-          await reconcileSeriesLibrary(key);
+        if (remaining || librarySeries.has(key)) {
+          await reconcileSeriesLibrary(key, { writeNfo: nfoEnabled });
           await persistBackground("library_remove");
         }
       } catch (error) {
@@ -2301,8 +2780,9 @@ export function createDownloads({
 
   function fileOf(task, index) {
     if (index === "merged") {
-      if (!task.merged || task.merged.status !== "done" || !task.merged.file) throw fail("NOT_FOUND", "合并文件尚未生成");
-      return resolveTaskFile(task, task.merged.file);
+      const shown = task.merged && task.merged.status === "done" && isPlainFileName(task.merged.file) ? task.merged.file : (task.library && task.library.mode === "movie" && isPlainFileName(task.library.file || "") ? task.library.file : "");
+      if (!shown) throw fail("NOT_FOUND", "合并文件尚未生成");
+      return resolveTaskFile(task, shown);
     }
     const wanted = Number(index);
     if (!Number.isInteger(wanted) || wanted < 0) throw fail("NOT_FOUND", "分集文件尚未生成");
@@ -2319,7 +2799,7 @@ export function createDownloads({
   // 只读文件服务：支持 Range 与 HEAD，播放器/浏览器可直接拖动进度。
   async function serveFile(req, res, id, index) {
     const task = get(id);
-    if (index === "merged" && task.merged.status !== "done") throw fail("NOT_FOUND", task.merged.status === "skipped" ? "分集编码不一致，未合并长视频" : "合并文件不存在");
+    if (index === "merged" && task.merged.status !== "done" && !(task.library && task.library.mode === "movie" && isPlainFileName(task.library.file || ""))) throw fail("NOT_FOUND", task.merged.status === "skipped" ? "分集编码不一致，未合并长视频" : "合并文件不存在");
     const realDir = await realSafeTaskDir(task);
     if (!realDir) throw fail("NOT_FOUND", "文件不存在");
     const file = fileOf(task, index);

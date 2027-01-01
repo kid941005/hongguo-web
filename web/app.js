@@ -1495,8 +1495,8 @@
   }
 
   function dlNfoModeText(mode) {
-    var m = { hardlink: '硬链接，不额外占空间', copy: '已复制', mixed: '硬链接 + 复制' };
-    return m[mode] || '硬链接优先，不支持时复制';
+    var m = { movie: '全集长视频', episodes: '分集保留' };
+    return m[mode] || '下载目录内直接生成';
   }
 
   function currentEpIndex(total) {
@@ -1544,6 +1544,10 @@
     loadDlSettings();
     $('dlQualityWrap').style.display = d.builtin === false ? 'none' : '';
     $('dlQuality').value = d.builtin === false ? 'auto' : dlQualityChoice();
+    if ($('dlThreadsWrap')) $('dlThreadsWrap').style.display = d.builtin === false ? 'none' : '';
+    if ($('dlThreads')) $('dlThreads').value = String(dlThreadsPreferred());
+    var saveInput = $('dlSaveSubdir');
+    if (saveInput) { saveInput.dataset.touched = ''; saveInput.value = (dlSettings && dlSettings.subdir) || saveInput.value || 'downloads'; }
     $('dlMerge').checked = eps.length >= 2;
     $('dlScopeAll').textContent = (d.finished ? '全集（' : '当前更新（') + eps.length + ' 集）';
     $('dlScopeOne').textContent = '仅当前集（第 ' + (currentEpIndex(eps.length) + 1) + ' 集）';
@@ -1565,7 +1569,11 @@
     if (d.builtin !== false) {
       body.quality = $('dlQuality').value || 'auto';
       try { localStorage.setItem('hg_dl_quality', body.quality); } catch (e) { /* 忽略隐私模式写入失败 */ }
+      body.threads = dlThreadsChoice();
+      if (body.threads) try { localStorage.setItem('hg_dl_threads', String(body.threads)); } catch (e) { /* 同上 */ }
     }
+    var chosenSubdir = $('dlSaveSubdir') ? String($('dlSaveSubdir').value || '').trim() : '';
+    if (chosenSubdir) body.subdir = chosenSubdir;
     $('btnDlOk').disabled = true;
     $('dlMsg').textContent = '正在创建下载任务…';
     postJson('/api/downloads', body).then(function () {
@@ -1586,13 +1594,38 @@
     try { return localStorage.getItem('hg_dl_quality') || 'auto'; } catch (e) { return 'auto'; }
   }
 
+  function dlThreadsChoice() {
+    // 单次下载的显式选择（localStorage）> 服务端保存的默认线程。两者都不知道时返回 undefined，
+    // 让后端按已持久化的默认值决定，而不是被页面里静态的 <select> 默认 4 覆盖。
+    var validThreads = [1, 2, 3, 4, 5, 6, 7, 8];
+    var saved = NaN; try { saved = Number(localStorage.getItem('hg_dl_threads')); } catch (e) { /* 隐私模式 */ }
+    if (validThreads.includes(saved)) return saved;
+    if (dlSettings && validThreads.includes(Number(dlSettings.threads))) return Number(dlSettings.threads);
+    return undefined;
+  }
+
+  function dlThreadsPreferred() {
+    var validThreads = [1, 2, 3, 4, 5, 6, 7, 8];
+    var n = NaN;
+    try { n = Number(localStorage.getItem('hg_dl_threads')); } catch (e) { /* 隐私模式 */ }
+    if (!validThreads.includes(n)) n = dlSettings && validThreads.includes(Number(dlSettings.threads)) ? Number(dlSettings.threads) : 4;
+    return n;
+  }
+
   function applyDlSettings(st) {
     if (!st || !st.dir) return;
     dlSettings = st;
+    var validThreads = [1, 2, 3, 4, 5, 6, 7, 8];
     var input = $('dlSubdir');
     if (input && document.activeElement !== input) input.value = st.subdir || 'downloads';
     if ($('dlNfo')) $('dlNfo').checked = st.nfo !== false;
-    if ($('dlNfoDir')) $('dlNfoDir').textContent = 'NFO 媒体库目录：' + (st.nfoDir || '—');
+    if ($('dlDefaultThreads')) $('dlDefaultThreads').value = String(validThreads.includes(Number(st.threads)) ? Number(st.threads) : 4);
+    if ($('dlSaveSubdir') && !$('dlSaveSubdir').dataset.touched && document.activeElement !== $('dlSaveSubdir')) $('dlSaveSubdir').value = st.subdir || 'downloads';
+    if ($('dlThreads') && document.activeElement !== $('dlThreads')) {
+      var savedThreads = NaN; try { savedThreads = Number(localStorage.getItem('hg_dl_threads')); } catch (e) { /* 隐私模式 */ }
+      if (!validThreads.includes(savedThreads)) $('dlThreads').value = String(validThreads.includes(Number(st.threads)) ? Number(st.threads) : 4);
+    }
+    if ($('dlNfoDir')) $('dlNfoDir').textContent = '标准 NFO 与封面直接写入各任务的下载目录（不再另建媒体库目录）。';
     if ($('dlDirResolved')) $('dlDirResolved').textContent = '实际保存到：' + st.dir;
     if ($('dlDirHint')) $('dlDirHint').textContent = '文件保存在：' + st.dir + '（Docker 部署时即挂载的 NAS 目录）。任务在后台进行，可关闭页面。';
   }
@@ -1611,10 +1644,13 @@
     var subdir = String(input.value || '').trim().replace(/\\/g, '/');
     if (!subdir) { toast('目录名不能为空'); return; }
     var nfo = $('dlNfo') ? !!$('dlNfo').checked : true;
+    var threads = $('dlDefaultThreads') ? Number($('dlDefaultThreads').value) : 4;
     // 保存开始后令更早发出的设置 GET 失效；保存返回的完整设置是最新权威值。
     var seq = ++dlSettingsSeq;
-    postJson('/api/downloads/settings', { subdir: subdir, nfo: nfo }).then(function (st) {
+    postJson('/api/downloads/settings', { subdir: subdir, nfo: nfo, threads: threads }).then(function (st) {
       toast('下载设置已保存');
+      // 保存“默认线程数”后清除浏览器里的单次覆盖，让新默认立即用于后续弹窗/单集下载。
+      try { localStorage.removeItem('hg_dl_threads'); } catch (e) { /* 隐私模式 */ }
       if (seq === dlSettingsSeq) applyDlSettings(st);
       loadDlSettings();
       refreshDownloads();
@@ -1631,7 +1667,7 @@
     var ep = line && line.episodes && line.episodes[epIdx];
     if (!ep) return;
     var body = { source: state.viewSource || d.source, id: d.id, mode: 'episodes', episodes: [epIdx], merge: false };
-    if (d.builtin !== false) body.quality = dlQualityChoice();
+    if (d.builtin !== false) { body.quality = dlQualityChoice(); body.threads = dlThreadsChoice(); }
     if (node) node.classList.add('busy');
     postJson('/api/downloads', body).then(function () {
       if (node) { node.classList.remove('busy'); node.classList.add('done'); }
@@ -1758,10 +1794,11 @@
       var fb = eps.filter(function (e) { return e.fallback; })[0];
       return [
         t.id, t.title || '', t.cover || '', t.status || '', t.dir || '', t.error || '',
+        t.threads || 0, t.subdir || '',
         p.done || 0, p.total || 0, p.failed || 0, p.bytes || 0, Math.max(0, Math.min(100, Number(p.percent) || 0)),
         eps.length, failedEp ? failedEp.error : '', fb ? fb.fallback : '',
         m.status || '', m.bytes || 0, m.duration || 0, m.file || '', m.error || '',
-        lib.status || '', lib.dir || '', lib.episodes || 0, lib.mode || '', lib.error || '', lib.at || 0
+        lib.status || '', lib.dir || '', lib.episodes || 0, lib.mode || '', lib.file || '', lib.error || '', lib.at || 0
       ];
     }));
   }
@@ -1802,6 +1839,7 @@
       var parts = [(p.done || 0) + '/' + (p.total || (t.episodes || []).length) + ' 集'];
       if (p.failed) parts.push('失败 ' + p.failed);
       if (p.bytes) parts.push(fmtSize(p.bytes));
+      if (Number(t.threads) > 1) parts.push(t.threads + ' 线程');
       if (t.merged && t.merged.status === 'done') parts.push('长视频 ' + fmtSize(t.merged.bytes) + (t.merged.duration ? ' · ' + Math.round(t.merged.duration) + 's' : ''));
       else if (t.merged && t.merged.status === 'merging') parts.push('合并中…');
       else if (t.merged && t.merged.status === 'skipped') parts.push('未合并');
@@ -1822,17 +1860,17 @@
       if (lib.status === 'failed' && lib.error) { var nf = document.createElement('div'); nf.className = 'dlfailure'; nf.textContent = '媒体库 NFO：' + lib.error; info.appendChild(nf); }
       if (lib.status === 'done' && lib.dir) {
         var ml = document.createElement('div'); ml.className = 'dlpath dlmedialib';
-        ml.textContent = '媒体库：' + lib.dir + '（' + (lib.episodes || 0) + ' 集 · ' + dlNfoModeText(lib.mode) + '）';
+        ml.textContent = '已整理：' + lib.dir + '（' + (lib.episodes || 0) + ' 集 · ' + dlNfoModeText(lib.mode) + ' · NFO/封面同目录）';
         info.appendChild(ml);
       }
-      if (t.dir) { var dp = document.createElement('div'); dp.className = 'dlpath'; dp.textContent = t.dir; info.appendChild(dp); }
+      if (t.dir && (!(lib.status === 'done' && lib.dir) || lib.dir !== t.dir)) { var dp = document.createElement('div'); dp.className = 'dlpath'; dp.textContent = t.dir; info.appendChild(dp); }
       row.appendChild(info);
       var acts = document.createElement('div'); acts.className = 'dlacts';
       if (t.merged && t.merged.status === 'done' && t.merged.file) {
         acts.appendChild(dlAction('▶ 长视频', '', function () { closeDownloads(); openPlayer(t.merged.file, 'mp4', 0, false, null, { title: t.title + '（合并长视频）' }); }, 'merged'));
       }
       // 任一集已落盘即可整理 NFO/媒体库；即使关闭自动生成也能按需手动生成。任务运行中不显示，避免与自动整理交叉操作。
-      var hasDoneEp = (t.episodes || []).some(function (e) { return e && e.status === 'done'; });
+      var hasDoneEp = (t.episodes || []).some(function (e) { return e && e.status === 'done'; }) || (t.merged && t.merged.status === 'done') || (lib.status === 'done' && lib.mode === 'movie');
       var activeTask = t.status === 'queued' || t.status === 'running' || t.status === 'merging';
       if (hasDoneEp && !activeTask) {
         var nfoBusy = !!dlNfoBusy[t.id];
@@ -1845,7 +1883,7 @@
           if (!window.confirm('取消下载「' + (t.title || '') + '」？已下载的分集文件会保留。')) return;
           postJson('/api/downloads/' + encodeURIComponent(t.id) + '/cancel', {}).then(function () { toast('已请求取消'); refreshDownloads(); }).catch(function (e) { toast(e.message); });
         }, 'cancel'));
-      } else if (!t.legacyDir && (t.status === 'failed' || t.status === 'interrupted' || t.status === 'canceled')) {
+      } else if (!t.legacyDir && (t.retryable === true || (t.retryable === undefined && (t.status === 'failed' || t.status === 'interrupted' || t.status === 'canceled')))) {
         acts.appendChild(dlAction('重试', '', function () {
           postJson('/api/downloads/' + encodeURIComponent(t.id) + '/retry', {}).then(function () { toast('已重新排队'); refreshDownloads(); }).catch(function (e) { toast(e.message); });
         }, 'retry'));
@@ -1856,7 +1894,7 @@
             if (!window.confirm('移除旧版任务记录「' + (t.title || '') + '」？旧版目录和其中的文件会只读保留，不会删除。')) return;
             deleteJson('/api/downloads/' + encodeURIComponent(t.id)).then(function () { toast('已移除任务记录，旧版文件保留'); refreshDownloads(); }).catch(function (e) { toast(e.message); });
           } else {
-            if (!window.confirm('删除任务「' + (t.title || '') + '」及其已下载文件？')) return;
+            if (!window.confirm('删除任务「' + (t.title || '') + '」？若该下载目录仍被同剧其他任务使用，文件会保留；否则一并删除。')) return;
             deleteJson('/api/downloads/' + encodeURIComponent(t.id)).then(function () { toast('已删除'); refreshDownloads(); }).catch(function (e) { toast(e.message); });
           }
         }, 'delete'));
@@ -6628,6 +6666,8 @@
   $('btnDlRefresh').addEventListener('click', refreshDownloads);
   $('btnDlSaveDir').addEventListener('click', saveDlSettings);
   $('dlSubdir').addEventListener('keydown', function (ev) { if (ev.key === 'Enter') saveDlSettings(); });
+  if ($('dlSaveSubdir')) $('dlSaveSubdir').addEventListener('input', function () { this.dataset.touched = '1'; });
+  if ($('dlThreads')) $('dlThreads').addEventListener('change', function () { try { localStorage.setItem('hg_dl_threads', this.value); } catch (e) { /* 隐私模式 */ } });
   $('btnDlClose').addEventListener('click', closeDownloads);
   $('btnFavClose').addEventListener('click', closeFavs);
   $('btnFollowClose').addEventListener('click', closeFollows);

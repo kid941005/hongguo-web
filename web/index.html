@@ -640,6 +640,25 @@
         <option value="compat">兼容 360P（H.264 明文，避免 VVC）</option>
       </select>
     </div>
+    <div id="dlSaveWrap">
+      <label class="lbl" for="dlSaveSubdir">保存位置（相对数据目录，本次下载）</label>
+      <input id="dlSaveSubdir" class="input" type="text" maxlength="120" placeholder="downloads" autocomplete="off" />
+      <p class="hint">默认沿用上方设置；可填如 downloads/红果。仅支持 DATA_DIR 内的相对目录，任意宿主机路径请在 Docker Compose 增加卷映射。</p>
+    </div>
+    <div id="dlThreadsWrap">
+      <label class="lbl" for="dlThreads">下载线程数（仅当前任务）</label>
+      <select id="dlThreads" class="input">
+        <option value="1">1 线程（顺序）</option>
+        <option value="2">2 线程</option>
+        <option value="3">3 线程</option>
+        <option value="4" selected>4 线程（推荐）</option>
+        <option value="5">5 线程</option>
+        <option value="6">6 线程</option>
+        <option value="7">7 线程</option>
+        <option value="8">8 线程</option>
+      </select>
+      <p class="hint">内置红果把单个文件分成多段并行下载；脚本源由 ffmpeg 单任务拉流，固定为 1 线程。</p>
+    </div>
     <label class="lbl">下载范围</label>
     <div class="dlscope">
       <button id="dlScopeAll" class="chip active" type="button">全集</button>
@@ -675,8 +694,13 @@
         <button id="btnDlSaveDir" class="btn ghost mini" type="button">保存设置</button>
       </div>
       <label class="lbl dlcheck" for="dlNfo"><input id="dlNfo" type="checkbox" checked /> 自动生成标准 NFO（Emby / 飞牛等媒体服务器刮削）</label>
+      <label class="lbl" for="dlDefaultThreads">默认下载线程数（仅内置红果按 Range 并行分块；1–8）</label>
+      <select id="dlDefaultThreads" class="input" aria-label="默认下载线程数">
+        <option value="1">1 线程（顺序）</option><option value="2">2 线程</option><option value="3">3 线程</option><option value="4" selected>4 线程</option><option value="5">5 线程</option><option value="6">6 线程</option><option value="7">7 线程</option><option value="8">8 线程</option>
+      </select>
       <p class="hint" id="dlNfoDir">NFO 媒体库目录：—</p>
       <p class="hint" id="dlDirResolved">实际保存到：—</p>
+      <p class="hint">NFO 与封面直接写在下载目录内，不再创建第二个媒体库目录或硬链接。</p>
     </div>
     <div id="dlList" class="histlist"></div>
   </div>

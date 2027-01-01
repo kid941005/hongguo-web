@@ -67,6 +67,11 @@ function normVod(vod) {
     year: String(pick(vod.vod_year, vod.year)),
     area: String(pick(vod.vod_area, vod.area)),
     desc: String(pick(vod.vod_content, vod.description, vod.desc)),
+    // 真实元数据（有则透传，供下载落盘 NFO 使用；缺省不生成占位值）。
+    actors: normTags(pick(vod.actors, vod.vod_actor, vod.actor, vod.stars)),
+    director: String(pick(vod.director, vod.vod_director, vod.dir)),
+    premiered: String(pick(vod.premiered, vod.vod_pubdate, vod.releaseDate, vod.pubdate)),
+    rating: Number(pick(vod.rating, vod.vod_score, 0)) || 0,
     // 推荐页专用：真实评分/热度/榜名，其它源缺省为 0/空
     score,
     heat: String(pick(vod.heat)),
@@ -460,6 +465,9 @@ export function createCatalog({ provider, sources, cacheDir = "", cacheOptions =
     const task = fetchHome(entry, pageNo)
       .then((payload) => {
         if (epochAtStart !== catalogEpoch) return payload;
+        // 第三方源可能在网络抖动时吞掉异常并返回空首页。空结果不是可复用的成功快照：
+        // 不写入（也不覆盖已有的非空缓存），让下一次请求重新打上游，避免空首页被缓存成新鲜结果。
+        if (!payload || !Array.isArray(payload.items) || payload.items.length === 0) return payload;
         const at = Date.now();
         // 重新插入到队尾，让 Map 的迭代顺序≈最近使用顺序，淘汰时先丢最久没刷新的。
         homeCache.delete(key);
@@ -805,6 +813,13 @@ export function createCatalog({ provider, sources, cacheDir = "", cacheOptions =
         desc: data.description || "",
         remarks: data.badge || "",
         tags: normTags(data.tags),
+        year: String(pick(data.year, "")),
+        area: String(pick(data.area, "")),
+        score: Number(pick(data.score, 0)) || 0,
+        rating: Number(pick(data.rating, 0)) || 0,
+        actors: normTags(pick(data.actors, "")),
+        director: String(pick(data.director, "")),
+        premiered: String(pick(data.premiered, data.releaseDate, "")),
         lines: episodes.length ? [{ flag: "hg", name: "红果（服务端解密）", episodes }] : [],
         episodes,
         seasons,
@@ -832,6 +847,13 @@ export function createCatalog({ provider, sources, cacheDir = "", cacheOptions =
       desc: norm.desc,
       remarks: norm.remarks,
       tags: norm.tags,
+      year: norm.year,
+      area: norm.area,
+      score: norm.score,
+      rating: norm.rating,
+      actors: norm.actors,
+      director: norm.director,
+      premiered: norm.premiered,
       lines,
       episodes: lines.length ? lines[0].episodes : [],
       builtin: false,

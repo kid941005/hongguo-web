@@ -105,6 +105,7 @@ await test('P11-03 并发部分更新串行合并，无设置丢失，最后磁�
       const { manager } = await open(dir);
       try {
         let wantNfo = manager.getSettings().nfo;
+        const wantThreads = manager.getSettings().threads;
         for (let i = 0; i < 6; i += 1) {
           const subdir = 'batch-' + i; wantNfo = !wantNfo;
           const results = await Promise.all([manager.setSettings({ subdir }), manager.setSettings({ nfo: wantNfo })]);
@@ -112,7 +113,7 @@ await test('P11-03 并发部分更新串行合并，无设置丢失，最后磁�
           check(results[0].subdir === subdir && results[1].subdir === subdir && results[1].nfo === wantNfo, '后一个 partial 更新必须保留前一个目录修改');
           const now = manager.getSettings(); check(now.subdir === subdir && now.nfo === wantNfo, '内存为合并后的最新值');
           const disk = JSON.parse(await fsp.readFile(path.join(dir, 'downloads', 'settings.json'), 'utf8'));
-          assert.deepEqual(disk, { subdir, nfo: wantNfo }, 'settings.json 不得只保留后到的更新');
+          assert.deepEqual(disk, { subdir, nfo: wantNfo, threads: wantThreads }, 'settings.json 不得只保留后到的更新（含默认线程数）');
         }
       } finally { await stop(manager); }
     });
@@ -157,66 +158,90 @@ await test('P11-05 篡改 tasks.json 指向媒体库或任意 DATA_DIR 目录时
   } finally { await cleanup(dir); }
 });
 
-await test('P11-06 重名映射别名不会误删另一部剧；实际归属剧删除后保留用户海报', async () => {
+await test('P11-06 伪造重名 librarySeries 映射不会误删另一部剧；最后任务删除只清理本剧自有目录', async () => {
   const dir = await tempDir('alias');
   try {
     await withEnv('DOWNLOAD_NFO', '1', async () => {
       const titles = { a: '甲剧', b: '乙剧' }; const first = await open(dir, titles);
-      const ta = await first.manager.create({ source: 'hongguo', id: 'a', mode: 'all', merge: false, quality: 'auto' });
-      await waitUntil(() => first.manager.get(ta.id).status === 'done' && first.manager.get(ta.id).library.status === 'done', '甲剧生成');
-      const tb = await first.manager.create({ source: 'hongguo', id: 'b', mode: 'all', merge: false, quality: 'auto' });
-      await waitUntil(() => first.manager.get(tb.id).status === 'done' && first.manager.get(tb.id).library.status === 'done', '乙剧生成');
-      const a = first.manager.get(ta.id), b = first.manager.get(tb.id); const folderA = path.basename(a.library.dir);
-      check(path.basename(b.library.dir) !== folderA, '正常情况两剧目录不同');
-      const stateFile = path.join(dir, 'downloads', 'tasks.json'); const state = JSON.parse(await fsp.readFile(stateFile, 'utf8'));
-      state.librarySeries['hongguo|b'].folder = folderA; await fsp.writeFile(stateFile, JSON.stringify(state));
-      await fsp.writeFile(path.join(a.library.dir, 'poster.jpg'), 'user-poster');
-      const second = await open(dir, titles);
+      let idA = '', idB = '', aDir = '', bDir = '';
       try {
-        assert.equal(second.manager.list().tasks.length, 2);
-        const keyA = Object.keys(state.librarySeries).find((k) => k.endsWith('|a'));
-        check(typeof keyA === 'string', '规范映射存在');
-        await second.manager.remove(tb.id);
-        check(fs.existsSync(a.library.dir), '删除乙剧不得清理甲剧目录');
-        check(fs.existsSync(path.join(a.library.dir, 'Season 01', episodeBaseName('甲剧', '第一集', 0) + '.mp4')), '甲剧受管视频仍存在');
-        check(fs.existsSync(path.join(a.library.dir, 'tvshow.nfo')), '甲剧 tvshow.nfo 仍存在');
-        await second.manager.remove(ta.id);
-        check(fs.existsSync(path.join(a.library.dir, 'poster.jpg')), '用户海报不得随最后任务删除');
-        check(fs.existsSync(a.library.dir), '目录非空时保留目录，不递归 rm');
-      } finally { await stop(second.manager); await stop(first.manager); }
+        const ta = await first.manager.create({ source: 'hongguo', id: 'a', mode: 'all', merge: false, quality: 'auto' }); idA = ta.id;
+        await waitUntil(() => first.manager.get(idA).status === 'done' && first.manager.get(idA).library.status === 'done', '甲剧生成');
+        const tb = await first.manager.create({ source: 'hongguo', id: 'b', mode: 'all', merge: false, quality: 'auto' }); idB = tb.id;
+        await waitUntil(() => first.manager.get(idB).status === 'done' && first.manager.get(idB).library.status === 'done', '乙剧生成');
+        const a = first.manager.get(idA), b = first.manager.get(idB); aDir = a.dir; bDir = b.dir;
+        assert.equal(a.library.dir, aDir, 'NFO 直接写任务目录'); assert.equal(b.library.dir, bDir);
+        check(aDir !== bDir, '正常情况两剧目录不同');
+        check(!fs.existsSync(path.join(dir, 'media-library')), '不再创建 media-library 镜像');
+        await stop(first.manager);
+        // 篡改 tasks.json：给乙剧伪造一份指向甲剧目录的旧版 librarySeries 映射（旧硬链镜像已废弃，不再授予任何删除/修改权）
+        const stateFile = path.join(dir, 'downloads', 'tasks.json'); const state = JSON.parse(await fsp.readFile(stateFile, 'utf8'));
+        state.librarySeries = state.librarySeries || {};
+        state.librarySeries['hongguo|b'] = { folder: path.basename(aDir), files: ['tvshow.nfo', 'poster.jpg', '001-第一集.mp4', '001-第一集.nfo'], tvshow: true };
+        await fsp.writeFile(stateFile, JSON.stringify(state));
+        await fsp.writeFile(path.join(aDir, 'poster.jpg'), 'user-poster');
+        const second = await open(dir, titles);
+        try {
+          assert.equal(second.manager.list().tasks.length, 2);
+          await second.manager.remove(idB);
+          check(fs.existsSync(aDir), '删除乙剧不得清理甲剧目录');
+          assert.equal(await fsp.readFile(path.join(aDir, 'poster.jpg'), 'utf8'), 'user-poster', '甲剧目录内用户海报仍存在');
+          check(fs.existsSync(path.join(aDir, 'tvshow.nfo')), '甲剧 tvshow.nfo 仍存在');
+          check(fs.existsSync(path.join(aDir, '001-第一集.mp4')) && fs.existsSync(path.join(aDir, '001-第一集.nfo')), '甲剧分集与同名 NFO 仍存在');
+          check(!fs.existsSync(bDir), '乙剧自有任务目录随最后任务删除');
+          check(second.manager.get(idA).library.status === 'done' && second.manager.get(idA).library.episodes === 1, '甲剧 library 状态不受影响');
+          await second.manager.remove(idA);
+          check(!fs.existsSync(aDir), '删除本剧最后任务时整个自有任务目录被清理（不再保留海报）');
+          const after = JSON.parse(await fsp.readFile(stateFile, 'utf8'));
+          assert.equal(after.tasks.length, 0); assert.deepEqual(after.librarySeries, {}, '旧映射已清理');
+          check(!fs.existsSync(path.join(dir, 'media-library')), '全程不创建 media-library');
+        } finally { await stop(second.manager); await stop(first.manager); }
+      } finally { await stop(first.manager); }
     });
   } finally { await cleanup(dir); }
 });
 
-await test('P11-07 重启恢复：开启 NFO 时幂等补做 pending；关闭时标记 disabled 且不写媒体库', async () => {
+await test('P11-07 重启恢复：开启 NFO 时幂等补做 pending 写入任务目录；关闭时标记 disabled 且不写文件', async () => {
   const dir = await tempDir('recover');
   try {
     await withEnv('DOWNLOAD_NFO', '1', async () => {
       const titles = { a: '恢复测试剧' }; const first = await open(dir, titles);
-      let id = '';
+      let id = ''; let taskDir = '';
       try {
         const created = await first.manager.create({ source: 'hongguo', id: 'a', mode: 'all', merge: false, quality: 'auto' }); id = created.id;
         await waitUntil(() => first.manager.get(id).status === 'done' && first.manager.get(id).library.status === 'done', '首次生成');
+        taskDir = first.manager.get(id).library.dir; assert.equal(taskDir, first.manager.get(id).dir, 'NFO 写入任务目录');
+        assert.equal(first.manager.get(id).library.mode, 'episodes');
         await stop(first.manager);
         await sleep(1100); // 等旧实例的延迟进度落盘结束，再改写磁盘状态模拟重启
         const stateFile = path.join(dir, 'downloads', 'tasks.json'); const state = JSON.parse(await fsp.readFile(stateFile, 'utf8'));
         state.tasks[0].library = { status: 'pending', dir: '', episodes: 0, error: '', mode: '', at: 0 };
         await fsp.writeFile(stateFile, JSON.stringify(state));
-        await fsp.rm(path.join(dir, 'media-library'), { recursive: true, force: true });
+        // 模拟上次关闭/崩溃留下未写入的 NFO：删掉任务目录里的 tvshow 与分集 NFO，保留已下载视频
+        const rawBefore = fs.readdirSync(taskDir).filter((n) => n.endsWith('.mp4')); assert.equal(rawBefore.length, 1, '任务目录应有原始分集');
+        for (const name of fs.readdirSync(taskDir)) if (name.endsWith('.nfo')) await fsp.rm(path.join(taskDir, name));
         const second = await open(dir, titles);
         try {
           const repaired = second.manager.get(id); assert.equal(repaired.library.status, 'done'); assert.equal(repaired.library.episodes, 1);
-          check(fs.existsSync(repaired.library.dir) && fs.existsSync(path.join(repaired.library.dir, 'tvshow.nfo')), '启动补做生成 tvshow.nfo');
-          check(fs.existsSync(path.join(repaired.library.dir, 'Season 01', episodeBaseName('恢复测试剧', '第一集', 0) + '.mp4')), '启动补做生成分集');
+          assert.equal(repaired.library.mode, 'episodes'); assert.equal(repaired.library.dir, taskDir, '启动补做仍写入任务目录');
+          check(fs.existsSync(path.join(taskDir, 'tvshow.nfo')), '启动补做在任务目录生成 tvshow.nfo');
+          check(fs.existsSync(path.join(taskDir, '001-第一集.nfo')), '启动补做在任务目录生成分集同名 NFO');
+          for (const name of rawBefore) check(fs.existsSync(path.join(taskDir, name)), '启动补做保留已下载分集：' + name);
+          check(!fs.existsSync(path.join(taskDir, 'Season 01')), '不创建 Season 目录');
+          check(!fs.existsSync(path.join(dir, 'media-library')), '恢复不创建旧媒体库');
         } finally { await stop(second.manager); }
+        await sleep(50);
         const thirdState = JSON.parse(await fsp.readFile(stateFile, 'utf8')); thirdState.tasks[0].library = { status: 'pending', dir: '', episodes: 0, error: '', mode: '', at: 0 };
-        await fsp.writeFile(stateFile, JSON.stringify(thirdState)); await fsp.writeFile(path.join(dir, 'downloads', 'settings.json'), JSON.stringify({ subdir: 'downloads', nfo: false }));
-        await fsp.rm(path.join(dir, 'media-library'), { recursive: true, force: true });
+        await fsp.writeFile(stateFile, JSON.stringify(thirdState));
+        for (const name of fs.readdirSync(taskDir)) if (name.endsWith('.nfo')) await fsp.rm(path.join(taskDir, name));
+        await fsp.writeFile(path.join(dir, 'downloads', 'settings.json'), JSON.stringify({ subdir: 'downloads', nfo: false }));
         await withEnv('DOWNLOAD_NFO', '0', async () => {
           const third = await open(dir, titles);
           try {
             const task = third.manager.get(id); assert.equal(task.library.status, 'disabled');
-            check(!fs.existsSync(path.join(dir, 'media-library')), '关闭自动 NFO 时恢复不得偷偷写入媒体库');
+            check(!fs.existsSync(path.join(taskDir, 'tvshow.nfo')), '关闭自动 NFO 时恢复不得重新写入 tvshow.nfo');
+            check(!fs.existsSync(path.join(dir, 'media-library')), '关闭自动 NFO 时恢复不得偷偷写入旧媒体库');
+            assert.deepEqual(fs.readdirSync(taskDir).filter((n) => n.endsWith('.mp4')), rawBefore, '关闭自动 NFO 不影响已下载分集');
           } finally { await stop(third.manager); }
         });
       } finally { await stop(first.manager); }
@@ -309,33 +334,51 @@ await test('P11-10 受信根下同名 junction 不可被复用写入或借任务
   } finally { await cleanup(dir); }
 });
 
-await test('P11-11 tasks.json 伪造媒体库受管清单不生效，删除只清理磁盘清单登记的本模块文件并保留用户文件', async () => {
+await test('P11-11 伪造 librarySeries 清单不授予删除权：只清理本服务自有任务目录，不触碰旧媒体库用户文件与链接外部目标', async () => {
   const dir = await tempDir('stmanifest');
+  const external = await tempDir('stmanifest-ext');
   try {
     await withEnv('DOWNLOAD_NFO', '1', async () => {
-      const titles = { a: '清单测试剧' }; const first = await open(dir, titles); let id = ''; let season = '';
+      const titles = { a: '清单测试剧' }; const first = await open(dir, titles); let id = ''; let taskDir = ''; let linked = false;
       try {
         const task = await first.manager.create({ source: 'hongguo', id: 'a', mode: 'all', merge: false, quality: 'auto' }); id = task.id;
         await waitUntil(() => first.manager.get(id).status === 'done' && first.manager.get(id).library.status === 'done', '首次生成清单测试');
-        season = path.join(first.manager.get(id).library.dir, 'Season 01');
-        await fsp.writeFile(path.join(season, '用户视频.mp4'), 'user-video'); await fsp.writeFile(path.join(season, '用户元数据.nfo'), 'user-nfo');
+        taskDir = first.manager.get(id).library.dir; assert.equal(taskDir, first.manager.get(id).dir, 'NFO 写入任务目录');
+        // 自有任务目录内的用户文件 + 指向外部目录的链接（递归清理只能删除链接本身，不得跟随）
+        await fsp.writeFile(path.join(taskDir, '用户视频.mp4'), 'user-video'); await fsp.writeFile(path.join(taskDir, '用户元数据.nfo'), 'user-nfo');
+        await fsp.mkdir(path.join(external, 'payload')); await fsp.writeFile(path.join(external, 'payload', 'outside.txt'), 'outside-keep');
+        await fsp.symlink(external, path.join(taskDir, '外部链接'), process.platform === 'win32' ? 'junction' : 'dir'); linked = true;
+        // 旧版 media-library 里用户自己的目录/文件（无本服务归属标记与磁盘清单）
+        const victim = path.join(dir, 'media-library', '清单测试剧'); const victimSeason = path.join(victim, 'Season 01');
+        await fsp.mkdir(victimSeason, { recursive: true });
+        await fsp.writeFile(path.join(victimSeason, '用户视频.mp4'), 'legacy-user-video'); await fsp.writeFile(path.join(victimSeason, '用户元数据.nfo'), 'legacy-user-nfo');
       } finally { await stop(first.manager); }
+      await sleep(50);
+      // 伪造 tasks.json 中的旧 librarySeries 清单：声明旧媒体库目录里的用户文件与本服务分集都属于该映射
       const stateFile = path.join(dir, 'downloads', 'tasks.json'); const saved = JSON.parse(await fsp.readFile(stateFile, 'utf8'));
-      const key = Object.keys(saved.librarySeries)[0]; check(key, '应有剧集映射');
-      saved.librarySeries[key].files = ['用户视频.mp4', '用户元数据.nfo']; saved.librarySeries[key].tvshow = true;
+      saved.librarySeries = saved.librarySeries || {};
+      saved.librarySeries['hongguo|a'] = { folder: '清单测试剧', files: ['用户视频.mp4', '用户元数据.nfo', '001-第一集.mp4', '001-第一集.nfo'], tvshow: true };
       await fsp.writeFile(stateFile, JSON.stringify(saved));
       await withEnv('DOWNLOAD_NFO', '0', async () => {
         const second = await open(dir, titles);
         try {
+          assert.equal(second.manager.list().tasks.length, 1, '任务仍应正常加载');
           await second.manager.remove(id);
-          assert.equal(await fsp.readFile(path.join(season, '用户视频.mp4'), 'utf8'), 'user-video', '伪造的 mp4 清单不得导致用户视频被删');
-          assert.equal(await fsp.readFile(path.join(season, '用户元数据.nfo'), 'utf8'), 'user-nfo', '伪造的 nfo 清单不得导致用户元数据被删');
-          check(!fs.existsSync(path.join(season, episodeBaseName('清单测试剧', '第一集', 0) + '.mp4')), '实际受管视频仍可由磁盘清单确认并清理');
-          check(!fs.existsSync(path.join(path.dirname(season), 'tvshow.nfo')), '实际受管 tvshow.nfo 应清理');
+          const victim = path.join(dir, 'media-library', '清单测试剧'); const victimSeason = path.join(victim, 'Season 01');
+          assert.equal(await fsp.readFile(path.join(victimSeason, '用户视频.mp4'), 'utf8'), 'legacy-user-video', '伪造的 mp4 清单不得导致旧媒体库用户视频被删');
+          assert.equal(await fsp.readFile(path.join(victimSeason, '用户元数据.nfo'), 'utf8'), 'legacy-user-nfo', '伪造的 nfo 清单不得导致旧媒体库用户元数据被删');
+          check(fs.existsSync(victim) && fs.statSync(victim).isDirectory(), '不属于本服务的旧媒体库目录不得被改写或删除');
+          check(fs.existsSync(path.join(external, 'payload', 'outside.txt')), '链接外部目标内容不得被清理');
+          assert.equal(await fsp.readFile(path.join(external, 'payload', 'outside.txt'), 'utf8'), 'outside-keep');
+          check(!fs.existsSync(taskDir), '本服务自有任务目录（含用户文件与链接本身）随最后任务整体清理');
+          const after = JSON.parse(await fsp.readFile(stateFile, 'utf8'));
+          assert.equal(after.tasks.length, 0, '任务记录已删除');
+          check(!after.librarySeries || !Object.prototype.hasOwnProperty.call(after.librarySeries, 'hongguo|a') || typeof after.librarySeries['hongguo|a'] === 'object', '伪造映射不得产生删除副作用');
+          check(linked, '测试需构造任务目录内指向外部的链接');
         } finally { await stop(second.manager); }
       });
     });
-  } finally { await cleanup(dir); }
+  } finally { await cleanup(dir); await cleanup(external); }
 });
 
 await test('P11-12 写入中途失败前先登记并集，生成文件无孤儿；排除故障后删除能按清单完全收敛', async () => {

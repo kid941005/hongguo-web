@@ -85,11 +85,14 @@ module.exports = {
 
 - `req.url` 必填，仅允许 `https:`，且目标必须在 `manifest.network.origins + publishOrigins` 白名单内。精确 origin 匹配（含端口）；`https://*.example.com` 只匹配严格子域，不匹配基域、不接受显式端口。
 - `method`：`GET` / `POST` / `PUT` / `DELETE` / `HEAD`，默认 `GET`；`browserFetch` 只做 HTTP `GET`，不启动浏览器。
-- `headers`：最多 64 个，禁止 `host`、`connection`、`keep-alive`、`transfer-encoding`、`upgrade`、`proxy-authorization`、`cookie` 等逐跳/敏感头。
-- `cookies`：字符串或对象会合并为请求 `Cookie`；返回对象的 `cookies` / `cookieHeader` 目前固定为空，没有跨请求 Cookie Jar。
+- `headers`：最多 64 个；`host`、`connection`、`keep-alive`、`transfer-encoding`、`upgrade`、`proxy-authorization` 这 6 个逐跳/传输头按上游契约静默丢弃（不报错）；`headers.Cookie` 不按普通请求头发送，而是与 `cookies` 参数走同一 Cookie 管线。
+- `cookies`：对象（`Record<string, string | null>`，`null`/空值忽略）或 `"k=v; ..."` 字符串，与 `headers.Cookie` 合并为请求 `Cookie`；非法 Cookie 名（仅允许 RFC 6265 token）、超过 128 字节的名、超过 4KB 的值忽略；最多 32 个 Cookie、请求 Cookie 头总长不超过 8KB（超出时靠后的 Cookie 被舍弃）。
+- Cookie Jar：按 `manifest.network.origins`（**不含** `publishOrigins`）的精确 origin 隔离维护 host-only 内存 Jar，在源 worker 生命周期内跨请求保留，`init` 启动时重置。每次 fetch 把 `cookies` 参数与 `headers.Cookie` 合并（同名时 `cookies` 参数优先，其次 `headers.Cookie`），再与 Jar 合并发送（同名的显式值优先于 Jar 值）。
+- `Set-Cookie`：仅在初始业务 origin 的响应及初始同源重定向的响应解析（`Max-Age` 优先于 `Expires`；`Max-Age<=0`、`Expires` 已过期或空值视为删除）；解析结果写入 Jar 并回填到返回对象的 `cookies` / `cookieHeader`；`cookies` 保留本次响应中解析到的全部项（被删除的键为 `""`，被 Jar 淘汰的旧项仍可见），`cookieHeader` 只汇总 Jar 中仍然生效且未超过 32 项/8KiB 限额的非空项，不会把已被淘汰的旧值当作当前值；同源重定向的后续请求立即携带更新后的 Cookie。一次 fetch 只要有一跳离开初始 origin，后续所有跳（包括跨到别的业务域、`publishOrigins`，以及再跳回初始 origin）都不再发送或采集 Cookie，初始响应和离开前已解析的 Cookie 仍保留在初始 origin 的 Jar；`publishOrigins` 本身不发 Cookie、不采集 `Set-Cookie`。
+- 返回对象的 `headers` 仍不包含 `set-cookie`（只通过 `cookies` / `cookieHeader` 暴露），`headers` 键为小写。
 - `body`（UTF-8 字符串）或 `bodyB64`（Base64，优先），仅 POST/PUT/DELETE，最大 256KB。
 - `timeoutMs`：默认 10000，夹在 2000–20000ms；实际请求受父进程超时与配额约束。
-- `redirect`：默认 `follow`，最多 5 跳；每一跳重新校验 HTTPS 与白名单，跨 origin 时去掉 `Authorization` / `Cookie` 等敏感头，303 或 301/302 的非 GET/HEAD 改 GET 并去请求体。`manual` 时返回 3xx 原响应（`headers.location` 可见）。
+- `redirect`：默认 `follow`，最多 5 跳；每一跳重新校验 HTTPS 与白名单，跨 origin 时去掉 `Authorization` / `Cookie` 等敏感头，且本次后续跳转不会重新注入显式 Cookie 或 Jar Cookie（跳回初始 origin 也不恢复）；303 或 301/302 的非 GET/HEAD 改 GET 并去请求体。`manual` 时返回 3xx 原响应（`headers.location` 可见）。
 - `responseType`：`text`（默认）或 `base64`（返回 `bodyBase64` 且 `text` 为空串）。响应体最大 2MB。
 - 返回 `{ ok, status, url, headers, cookies, cookieHeader, text, bodyBase64? }`：`ok` 表示 2xx，**非 2xx 不抛错**；`url` 是跟随重定向后的最终地址；`headers` 键为小写，已去掉 `set-cookie`。网络/策略错误抛异常，错误带 `code`。
 - 同步 `host.fetch` 供同步风格插件使用；`host.fetchAsync` 返回 Promise。
@@ -118,7 +121,7 @@ module.exports = {
 - 编码：`base64Encode` / `base64Decode` / `base64EncodeBytes` / `base64DecodeBytes`、`hexDecodeBytes` / `hexEncodeBytes`、`utf8ToBytes` / `bytesToUtf8`、`base64ToHex` / `hexToBase64`、`utf8ToHex` / `hexToUtf8`。字节类方法对 guest 暴露为 `Uint8Array`；哈希/输出对象的字节字段按上游规则优先 `B64Url → B64 → Hex → Utf8` 解析。
 - ECDH P-256：`ecdhP256Create()` → `{ handle, publicKeyB64Url, publicKeyB64 }`；`ecdhP256Derive(handle, peerPubB64Url, saltB64Url, infos)` → 每个 info 一个标准 Base64 的 32 字节 HKDF-SHA256 派生密钥（句柄一次性，同时最多 16 个，infos 1–8 个）。这条链路已用双方派生一致性回归覆盖，适配社区黄果源所用的 ECDH + AES-GCM 边缘协议。
 
-与官方宿主相比的差异：`host.auth.token` 无登录值；没有浏览器/Cookie Jar；不执行 `browserFetch` 的真实浏览器渲染；不提供账号、发帖等非目录能力；`host.info.limits.timeoutMs` 为兼容保留的固定值 12000，实际 `fetch` 默认 10000、上限 20000ms。
+与官方宿主相比的差异：`host.auth.token` 无登录值；Cookie Jar 是仅限 `origins` 的 host-only 内存 Jar（不读取/不持久化磁盘 Cookie，不共享到 `publishOrigins`，同名 Cookie 不区分 Path/Domain），并非浏览器级 Cookie 存储；不执行 `browserFetch` 的真实浏览器渲染；不提供账号、发帖等非目录能力；`host.info.limits.timeoutMs` 为兼容保留的固定值 12000，实际 `fetch` 默认 10000、上限 20000ms。
 
 ## 与 hongguo-web 目录层的映射
 
@@ -141,7 +144,10 @@ module.exports = {
 
 ## 已验证范围（2026-01-01）
 
-- `server/tests/hghubx-runtime.test.mjs`：使用离线探针包验证插件执行、init、同步/异步 host 桥、crypto（哈希、AES、HMAC、PBKDF2、ECDH 双向派生）、htmlQuery、storage 落盘/隔离/删除、home/category/search/detail/play 映射、线路 1/2、来源白名单（含通配边界、publishOrigins、mediaOrigins 不开放）、敏感请求头拒绝、死循环看门狗回收、`SourceManager` 安装 `.json`/重扫/拒绝同 id 异型/移除清理。
+- `server/tests/hghubx-cookie.test.mjs`：本机 127.0.0.1 三个 HTTPS mock（业务 A/B、发布域 PUB）验证 Cookie 管线：`headers.Cookie` 与 `cookies` 对象/字符串合并、6 个传输头静默丢弃、多条 `Set-Cookie`（含 `Expires` 逗号、引号内逗号、`Max-Age` 清除）解析且不进 `res.headers`、Jar 跨调用续带与 HEAD 携带、同源 302 两跳续带与显式 Cookie 延续、清除型 Cookie 下一跳消失、32 个/8KB 上限与非法值忽略、跨 origin 重定向不携带不采集、`publishOrigins` 不发不收 Cookie。
+- `server/tests/hghubx-runtime.test.mjs`：使用离线探针包验证插件执行、init、同步/异步 host 桥、crypto（哈希、AES、HMAC、PBKDF2、ECDH 双向派生）、htmlQuery、storage 落盘/隔离/删除、home/category/search/detail/play 映射、线路 1/2、来源白名单（含通配边界、publishOrigins、mediaOrigins 不开放）、6 个传输头静默丢弃（并走后续方法校验）、死循环看门狗回收、`SourceManager` 安装 `.json`/重扫/拒绝同 id 异型/移除清理。
 - 真实公共源包 `ffzyapi-com-v1.0.0.json`（`com.url2src.apiffzyapicom`）经 `SourceManager.install` 与 `createCatalog` 在线走通：24 个分类、首页 20 条、分类/搜索有结果、详情 2 线路 22 集、`play` 生成代理播放地址、健康检查 `ok:true`。直接调用运行时也取得播放直链（`setup.ffzy-ting.com`）。
 - 另外三个真实包（`duanju`、`haijiao-topic-video`、社区版 `huangguo`）在本机环境请求上游时超时，只完成了离线格式/导出形状核对，**未完成在线功能验证**；不能据此保证它们当前网络可达。
 - 用户最初分享的 `com.zaka.huangguo` 1.3.9 原包分享链接直连被 Cloudflare 拦截、经文本提取代理得到的副本丢失 `<` 等字符而不可执行，因此该原包本身未被完整实测；兼容性实现依据其可读代码调用的 host 面与同协议社区包的形状完成。
+- 2026-01-02 复核：分享链接不再回显/入库；可获得且通过官方 `pack-source.mjs --check-package` 的真实包仍是 `ffzyapi`、`duanju`、`haijiao`、社区版 `huangguo` 四个（均在 `source-format-research/acquired/`）。本机网络下 `huangguoai.com` 经代理 TLS 握手失败、直连超时，`huangguoai.ai` 仅返回 nginx 404 HTML，社区版黄果与 `ffzyapi`/`duanju` 上游不可达属于网络环境问题，不能归因于适配器；`haijiao` 在本机经 `SourceRuntime` + 旧目录协议可完成 home/search/category/detail/play 全链路（17/14/24 项）。`docs/HGhubX源格式.md` 中「ffzyapi 曾在线走通」为历史记录，本次复查其上游当前不可达、home 返回 0 项是插件吞掉网络错误。
+- 2026-01-02 修复记录：`server/sources/runtime.mjs` 收集响应头时改用 `response.headers.getSetCookie()` 把多个 `Set-Cookie` 用 `", "` 合并保留到 `headers["set-cookie"]`（原 `forEach` 赋值只剩最后一条），否则适配层无法按上游契约同时看到多条 `Set-Cookie`；`server/sources/hghubx-worker.mjs` 补齐 Cookie 管线与 6 个传输头静默丢弃。

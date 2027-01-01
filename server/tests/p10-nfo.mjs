@@ -84,6 +84,7 @@ function catalogOf(defs) {
       return {
         source, seriesId, title: def.title || seriesId, cover: def.cover || '', finished: def.finished !== false, builtin: true,
         desc: def.desc || '', tags: def.tags || [],
+        year: def.year, area: def.area, rating: def.rating, actors: def.actors, director: def.director, premiered: def.premiered,
         episodes: def.episodes.map((item, index) => typeof item === 'string' ? { id: item, name: '第' + (index + 1) + '集' } : { id: item.id, name: item.name || ('第' + (index + 1) + '集') }),
       };
     },
@@ -263,33 +264,61 @@ await test('P10-05 写入前校验目录名、空分集与缺失原文件', asyn
   } finally { await fsp.rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 30 }); }
 });
 
-await test('P10-06 下载完成自动生成 NFO，分集硬链接且字段来自详情', async () => {
+await test('P10-06 下载完成自动生成 NFO：分集、NFO 与元数据直接写入任务目录（不再创建硬链接镜像）', async () => {
   await withEnv('DOWNLOAD_NFO', undefined, async () => {
-    const catalog = catalogOf({ s1: { title: '自动生成测试剧', desc: '这是真实剧情简介 & <标签>', tags: ['短剧', '逆袭'], finished: false, cover: 'https://cdn.example/s1.jpg', episodes: [{ id: 'ep1', name: '第一集 & <开端>' }, { id: 'ep2', name: '第二集' }] } });
+    const catalog = catalogOf({ s1: { title: '自动生成测试剧', desc: '这是真实剧情简介 & <标签>', tags: ['短剧', '逆袭'], finished: false, cover: 'https://cdn.example/s1.jpg', year: '2025', area: '中国大陆', rating: '8.6', actors: ['演员甲', '演员乙'], director: '导演丙', premiered: '2025-03-08', episodes: [{ id: 'ep1', name: '第一集 & <开端>' }, { id: 'ep2', name: '第二集' }] } });
     const provider = providerOf({ ep1: mp4Data('ONE'), ep2: mp4Data('TWO') });
     await withManager({ catalog, provider }, async ({ manager, dir }) => {
       const settings = manager.getSettings();
-      check(settings.nfo === true && settings.nfoDir === mediaLibraryRoot(dir), '默认开启 NFO，默认目录为 DATA_DIR/media-library');
+      check(settings.nfo === true, '默认开启 NFO');
       const created = await manager.create({ source: 'hongguo', id: 's1', mode: 'all', merge: false, quality: 'auto' });
       check(created.library && created.library.status === 'pending', '新任务 library 初始为 pending');
+      assert.equal(created.threads, 4, '内置源默认 4 线程');
+      assert.equal(created.subdir, 'downloads', '默认保存子目录为 downloads');
       await waitUntil(() => { const t = manager.get(created.id); return t.status === 'done' && t.library && t.library.status === 'done'; }, '下载并自动生成 NFO');
       const done = manager.get(created.id);
       check(done.status === 'done' && !done.error, '下载应完成且无错误：' + done.error);
-      assert.equal(done.library.episodes, 2); assert.equal(done.library.mode, 'hardlink'); assert.equal(done.library.error, ''); check(done.library.at > 0);
-      assert.equal(done.library.dir, path.join(mediaLibraryRoot(dir), libraryFolderBase('自动生成测试剧')), 'library.dir 指向固定媒体库剧集目录');
-      const seriesDir = done.library.dir; const season = path.join(seriesDir, 'Season 01');
-      const tv = await fsp.readFile(path.join(seriesDir, 'tvshow.nfo'), 'utf8');
+      assert.equal(done.library.episodes, 2); assert.equal(done.library.mode, 'episodes'); assert.equal(done.library.error, ''); check(done.library.at > 0);
+      assert.equal(done.library.dir, done.dir, '分集与 NFO 直接写在任务下载目录');
+      check(!fs.existsSync(libRootOf(dir)), '不再创建 DATA_DIR/media-library');
+      const files = walk(done.dir).filter((n) => !path.basename(n).startsWith('.hongguo-'));
+      const mp4s = files.filter((n) => n.endsWith('.mp4')); const nfos = files.filter((n) => n.endsWith('.nfo'));
+      assert.equal(mp4s.length, 2, '无合集时两集原始 mp4 保留');
+      check(mp4s.some((n) => n.startsWith('001-')) && mp4s.includes('002-第二集.mp4'), '分集按三位集号前缀命名：' + mp4s.join(','));
+      assert.equal(files.length, 5, '任务目录只有 tvshow.nfo + 2 个 mp4 + 2 个同名 nfo：' + files.join(','));
+      check(!files.some((n) => /Season 01|movie\.nfo$/.test(n)), '不创建 Season 目录或 movie.nfo');
+      for (const name of mp4s) {
+        check(/^(001|002)-/.test(name) && path.dirname(name) === '.', '分集 mp4 必须直接位于任务目录：' + name);
+        check(nfos.includes(name.replace(/\.mp4$/i, '.nfo')), '每集应有同名 NFO：' + name);
+        assert.equal(fs.statSync(path.join(done.dir, name)).nlink, 1, '不存在硬链接镜像：' + name);
+      }
+      const tv = await fsp.readFile(path.join(done.dir, 'tvshow.nfo'), 'utf8');
       check(tv.includes('<plot>这是真实剧情简介 &amp; &lt;标签&gt;</plot>'), '剧情来自 detail.desc 并转义');
       check(tv.includes('<genre>短剧</genre>') && tv.includes('<genre>逆袭</genre>'), '标签来自 detail.tags');
       check(tv.includes('<status>Continuing</status>'), 'finished=false 映射 Continuing');
+      check(tv.includes('<year>2025</year>') && tv.includes('<premiered>2025-03-08</premiered>'), '年份/首播来自 detail');
+      check(tv.includes('<rating>8.6</rating>') && tv.includes('<country>中国大陆</country>'), '评分/地区来自 detail');
+      check(tv.includes('<actor><name>演员甲</name></actor>') && tv.includes('<actor><name>演员乙</name></actor>') && tv.includes('<director>导演丙</director>'), '演员/导演来自 detail');
+      check(tv.includes('<thumb aspect="poster">https://cdn.example/s1.jpg</thumb>'), '无本地海报时 thumb 指向 cover');
+      const nfo1 = await fsp.readFile(path.join(done.dir, mp4s.find((n) => n.startsWith('001-')).replace(/\.mp4$/i, '.nfo')), 'utf8');
+      check(nfo1.includes('<title>第一集 &amp; &lt;开端&gt;</title>') && nfo1.includes('<showtitle>自动生成测试剧</showtitle>') && nfo1.includes('<episode>1</episode>'), '第一集 NFO 来自真实分集名');
+      const nfo2 = await fsp.readFile(path.join(done.dir, '002-第二集.nfo'), 'utf8');
+      check(nfo2.includes('<title>第二集</title>') && nfo2.includes('<episode>2</episode>'), '第二集 NFO 来自真实分集名');
       for (const ep of done.episodes.filter((e) => e.status === 'done')) {
-        const base = episodeBaseName(done.title, ep.name, ep.index); const rawName = fs.readdirSync(done.dir).find((name) => name.startsWith(String(ep.index + 1).padStart(3, '0') + '-')); check(!!rawName, '原下载目录应有三位集号前缀的分集文件'); const rawPath = path.join(done.dir, rawName); const mediaPath = path.join(season, base + '.mp4');
-        check(fs.existsSync(rawPath) && fs.existsSync(mediaPath), '原下载文件与媒体库文件均应存在：' + base);
-        const rs = await fsp.stat(rawPath), ms = await fsp.stat(mediaPath); assert.equal(ms.ino, rs.ino, '媒体库视频应硬链接，不占额外空间');
-        check(fs.existsSync(path.join(season, base + '.nfo')), '每集应有同名 NFO');
+        check(!ep.purged && typeof ep.file === 'string' && ep.file.includes('/api/downloads/'), '分集保留且可播放');
       }
-      const listed = manager.list(); assert.equal(listed.nfo, true); assert.equal(listed.nfoDir, mediaLibraryRoot(dir)); assert.equal(listed.tasks[0].library.status, 'done');
-      assertNoNfoTemps(seriesDir);
+      // 本地 poster.jpg 已存在时：thumb 指向本地海报，且既有海报不被覆盖
+      const posterPath = path.join(done.dir, 'poster.jpg');
+      const posterBytes = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x01, 0x02, 0x03, 0x04]);
+      await fsp.writeFile(posterPath, posterBytes);
+      const regen = await manager.generateNfo(created.id);
+      assert.equal(regen.library.status, 'done'); assert.equal(regen.library.mode, 'episodes'); assert.equal(regen.library.dir, done.dir);
+      const tv2 = await fsp.readFile(path.join(done.dir, 'tvshow.nfo'), 'utf8');
+      check(tv2.includes('<thumb aspect="poster">poster.jpg</thumb>'), '已有本地 poster.jpg 时 tvshow thumb 指向本地海报');
+      check(tv2.includes('<year>2025</year>') && tv2.includes('<actor><name>演员甲</name></actor>'), '手动重生成保留详情元数据');
+      assert.deepEqual(await fsp.readFile(posterPath), posterBytes, '已有本地海报不被覆盖');
+      const listed = manager.list(); assert.equal(listed.nfo, true); assert.equal(listed.nfoDir, mediaLibraryRoot(dir)); assert.equal(listed.tasks.find((t) => t.id === created.id).library.status, 'done');
+      assertNoNfoTemps(done.dir);
     });
   });
 });
@@ -311,7 +340,7 @@ await test('P10-07 关闭自动生成不写媒体库，可手动生成；设置�
       await rejects(manager.setSettings({ subdir: 'media-library/nested' }), /重叠/, 'BAD_INPUT', '禁止保存目录位于媒体库内');
       const partial1 = await manager.setSettings({ subdir: 'short-dramas' }); assert.equal(partial1.subdir, 'short-dramas'); assert.equal(partial1.nfo, false, '只改目录时保留 NFO 开关');
       const partial2 = await manager.setSettings({ nfo: true }); assert.equal(partial2.nfo, true); assert.equal(partial2.subdir, 'short-dramas', '只改开关时保留保存目录');
-      const savedSettings = JSON.parse(await fsp.readFile(path.join(dir, 'downloads', 'settings.json'), 'utf8')); assert.deepEqual(savedSettings, { subdir: 'short-dramas', nfo: true });
+      const savedSettings = JSON.parse(await fsp.readFile(path.join(dir, 'downloads', 'settings.json'), 'utf8')); assert.deepEqual(savedSettings, { subdir: 'short-dramas', nfo: true, threads: 4 }, 'settings.json 同时持久化默认线程数');
       await manager.remove(created.id);
       check(!fs.existsSync(seriesDir), '删除任务后其提供的分集从媒体库清理，空剧集目录移除');
       const state = JSON.parse(await fsp.readFile(path.join(dir, 'downloads', 'tasks.json'), 'utf8')); assert.deepEqual(state.librarySeries, {}, '删除后清空 librarySeries 映射'); assert.equal(state.tasks.length, 0);
@@ -319,33 +348,43 @@ await test('P10-07 关闭自动生成不写媒体库，可手动生成；设置�
   });
 });
 
-await test('P10-08 写入失败只标记 NFO 失败不回滚下载，手动失败持久化并可重试恢复', async () => {
+await test('P10-08 NFO 写入失败只标记 library 失败不回滚下载，手动失败持久化并可重试恢复', async () => {
   await withEnv('DOWNLOAD_NFO', '1', async () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hg-p10-fail-'));
-    await fsp.writeFile(path.join(dir, 'media-library'), '阻止创建媒体库目录');
     const logs = [];
+    let entered; const enteredP = new Promise((resolve) => { entered = resolve; });
+    let release; const releaseP = new Promise((resolve) => { release = resolve; });
+    const data = mp4Data('ONE');
+    // 让分集下载在读取第一块时停住，给测试留出在任务目录内制造真实写入障碍（同名目录 tvshow.nfo）的时间；不破坏任务本身。
+    const provider = { async stream() { return { codec: 'h264', channel: 'test', total: data.length, async chunk(offset, end) { entered(); await releaseP; return data.subarray(offset, Math.min(data.length, end + 1)); } }; } };
     const catalog = catalogOf({ s1: { title: '失败恢复测试剧', desc: 'x', episodes: [{ id: 'ep1', name: '第一集' }] } });
-    try {
-      await withManager({ catalog, provider: providerOf(), dataDir: dir, logs }, async ({ manager }) => {
-        const created = await manager.create({ source: 'hongguo', id: 's1', mode: 'all', merge: false, quality: 'auto' });
-        await waitUntil(() => { const t = manager.get(created.id); return t.status === 'done' && t.library && t.library.status === 'failed'; }, '下载成功但 NFO 失败');
-        const task = manager.get(created.id);
-        assert.equal(task.status, 'done', 'NFO 失败不能把已成功下载标为失败'); const savedRaw = fs.readdirSync(task.dir).filter((name) => /\.mp4$/.test(name)); assert.equal(savedRaw.length, 1, '原始下载文件应仍在（公开 task.episodes[].file 是下载 API URL，不是磁盘文件名）'); check(fs.statSync(path.join(task.dir, savedRaw[0])).size > 0, '原始下载文件非空');
-        check(!task.error, '下载错误字段不应被 NFO 污染'); check(task.library.error.includes('写入权限与磁盘空间') && !task.library.error.includes(dir), '对外错误固定且不含内部路径');
-        check(logs.some((line) => line.includes('download_library_failed')), '失败日志应可诊断');
-        const manualError = await rejects(manager.generateNfo(created.id), /生成媒体库 NFO 失败/, 'DOWNLOAD_NFO_FAILED', '手动生成失败返回稳定业务码');
-        check(!String(manualError.message).includes(dir), '手动错误不泄露内部路径');
-        const persistedFailed = JSON.parse(await fsp.readFile(path.join(dir, 'downloads', 'tasks.json'), 'utf8'));
-        assert.equal(persistedFailed.tasks[0].library.status, 'failed', '手动失败状态应已落盘，UI 刷新可见');
-        await fsp.unlink(path.join(dir, 'media-library'));
-        const fixed = await manager.generateNfo(created.id); assert.equal(fixed.library.status, 'done'); assert.equal(fixed.library.episodes, 1);
-        check(fs.existsSync(path.join(fixed.library.dir, 'Season 01')), '解除阻塞后重试成功生成媒体库');
-      });
-    } finally { await fsp.rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 30 }); }
+    await withManager({ catalog, provider, logs }, async ({ manager, dir }) => {
+      const created = await manager.create({ source: 'hongguo', id: 's1', mode: 'all', merge: false, quality: 'auto' });
+      await enteredP;
+      const blocker = path.join(created.dir, 'tvshow.nfo');
+      await fsp.mkdir(blocker);
+      release();
+      await waitUntil(() => { const t = manager.get(created.id); return t.status === 'done' && t.library && t.library.status === 'failed'; }, '下载成功但 NFO 失败');
+      const task = manager.get(created.id);
+      assert.equal(task.status, 'done', 'NFO 失败不能把已成功下载标为失败'); const savedRaw = fs.readdirSync(task.dir).filter((name) => /\.mp4$/.test(name)); assert.equal(savedRaw.length, 1, '原始下载文件应仍在（公开 task.episodes[].file 是下载 API URL，不是磁盘文件名）'); check(fs.statSync(path.join(task.dir, savedRaw[0])).size > 0, '原始下载文件非空');
+      check(!task.error, '下载错误字段不应被 NFO 污染'); check(task.library.error.includes('写入权限与磁盘空间') && !task.library.error.includes(dir), '对外错误固定且不含内部路径');
+      check(logs.some((line) => line.includes('download_library_failed')), '失败日志应可诊断');
+      const manualError = await rejects(manager.generateNfo(created.id), /生成 NFO\/封面或整理下载目录失败/, 'DOWNLOAD_NFO_FAILED', '手动生成失败返回稳定业务码');
+      check(!String(manualError.message).includes(dir), '手动错误不泄露内部路径');
+      const persistedFailed = JSON.parse(await fsp.readFile(path.join(dir, 'downloads', 'tasks.json'), 'utf8'));
+      assert.equal(persistedFailed.tasks[0].library.status, 'failed', '手动失败状态应已落盘，UI 刷新可见');
+      await fsp.rmdir(blocker);
+      const fixed = await manager.generateNfo(created.id); assert.equal(fixed.library.status, 'done'); assert.equal(fixed.library.episodes, 1);
+      assert.equal(fixed.library.mode, 'episodes'); assert.equal(fixed.library.dir, task.dir, '解除阻塞后 NFO 写入任务目录');
+      check(fs.existsSync(path.join(fixed.library.dir, 'tvshow.nfo')), '解除阻塞后重试成功生成 tvshow.nfo');
+      check(fs.existsSync(path.join(task.dir, savedRaw[0])), '重试 NFO 不触碰已下载视频');
+      check(fixed.episodes.length === 1 && !fixed.episodes[0].purged, '无合集时保留分集');
+      check(!fs.existsSync(libRootOf(dir)), '不创建旧媒体库目录');
+      assertNoNfoTemps(task.dir);
+    });
   });
 });
 
-await test('P10-09 同剧多任务合并分集、删除其一时仅保留剩余任务提供的分集', async () => {
+await test('P10-09 同剧多任务无合集共用任务目录，删除其一时重算 tvshow 并仅清理被删任务自己的分集', async () => {
   await withEnv('DOWNLOAD_NFO', '1', async () => {
     const catalog = catalogOf({ s1: { title: '多任务同剧', desc: '多任务简介', episodes: [{ id: 'ep1', name: '第一集' }, { id: 'ep2', name: '第二集' }] } });
     const provider = providerOf({ ep1: mp4Data('ONE'), ep2: mp4Data('TWO') });
@@ -354,19 +393,26 @@ await test('P10-09 同剧多任务合并分集、删除其一时仅保留剩余�
       await waitUntil(() => { const t = manager.get(first.id); return t.status === 'done' && t.library.status === 'done'; }, '第一个任务生成第1集');
       const second = await manager.create({ source: 'hongguo', id: 's1', mode: 'episodes', episodes: [1], merge: false, quality: 'auto' });
       check(second.id !== first.id, '已完成任务的同剧追点应创建第二个任务而不是追加');
-      await waitUntil(() => { const t = manager.get(second.id); return t.status === 'done' && t.library.status === 'done' && t.library.episodes === 2; }, '第二个任务合并进媒体库');
-      const t1 = manager.get(first.id), t2 = manager.get(second.id); const seriesDir = t2.library.dir; const season = path.join(seriesDir, 'Season 01');
-      assert.equal(t1.library.status, 'done'); assert.equal(t1.library.episodes, 2); assert.equal(t2.library.episodes, 2);
-      const title = '多任务同剧'; const b0 = episodeBaseName(title, '第一集', 0), b1 = episodeBaseName(title, '第二集', 1);
-      for (const b of [b0, b1]) check(fs.existsSync(path.join(season, b + '.mp4')) && fs.existsSync(path.join(season, b + '.nfo')), '媒体库应有两任务分集并集：' + b);
+      assert.equal(second.dir, first.dir, '同剧任务沿用同一任务目录');
+      await waitUntil(() => { const t = manager.get(second.id); return t.status === 'done' && t.library.status === 'done' && t.library.episodes === 2; }, '第二个任务加入同目录');
+      const t1 = manager.get(first.id), t2 = manager.get(second.id); const taskDir = t2.dir;
+      assert.equal(t1.library.dir, taskDir); assert.equal(t2.library.dir, taskDir);
+      assert.equal(t1.library.mode, 'episodes'); assert.equal(t2.library.mode, 'episodes');
+      const files = walk(taskDir).filter((n) => !path.basename(n).startsWith('.hongguo-'));
+      for (const name of ['tvshow.nfo', '001-第一集.mp4', '001-第一集.nfo', '002-第二集.mp4', '002-第二集.nfo']) check(files.includes(name), '任务目录应有 ' + name + '：' + files.join(','));
+      assert.equal(files.length, 5, '无合集：只有 tvshow + 两集 raw/nfo，无 movie.nfo/Season：' + files.join(','));
+      const tvBefore = await fsp.readFile(path.join(taskDir, 'tvshow.nfo'), 'utf8'); check(tvBefore.includes('多任务简介'), 'tvshow 保留详情元数据');
       await manager.remove(first.id);
-      const left = manager.get(second.id); assert.equal(left.status, 'done'); assert.equal(left.library.status, 'done'); assert.equal(left.library.episodes, 1, '只剩第二任务时媒体库重算为 1 集');
-      check(!fs.existsSync(path.join(season, b0 + '.mp4')) && !fs.existsSync(path.join(season, b0 + '.nfo')), '被删除任务提供的第1集应移除');
-      check(fs.existsSync(path.join(season, b1 + '.mp4')) && fs.existsSync(path.join(season, b1 + '.nfo')), '剩余任务的第2集应保留');
-      const tv = await fsp.readFile(path.join(seriesDir, 'tvshow.nfo'), 'utf8'); check(tv.includes('多任务简介'), '刷新时保留详情元数据');
+      const left = manager.get(second.id); assert.equal(left.status, 'done'); assert.equal(left.library.status, 'done'); assert.equal(left.library.episodes, 1, '只剩第二任务时重算为 1 集'); assert.equal(left.library.mode, 'episodes');
+      check(fs.existsSync(taskDir), '同目录还有任务时不得删除目录');
+      check(!fs.existsSync(path.join(taskDir, '001-第一集.mp4')), '被删除任务自己的第1集视频应清理');
+      check(!fs.existsSync(path.join(taskDir, '001-第一集.nfo')), '被删除任务自己的第1集 NFO 应清理');
+      check(fs.existsSync(path.join(taskDir, '002-第二集.mp4')) && fs.existsSync(path.join(taskDir, '002-第二集.nfo')), '剩余任务的分集与 NFO 应保留');
+      const tv = await fsp.readFile(path.join(taskDir, 'tvshow.nfo'), 'utf8'); check(tv.includes('多任务简介'), '刷新时保留详情元数据');
       await manager.remove(second.id);
-      check(!fs.existsSync(seriesDir), '最后一个任务删除后媒体库剧集目录应删除');
+      check(!fs.existsSync(taskDir), '最后一个任务删除后任务目录应清理');
       const state = JSON.parse(await fsp.readFile(path.join(dir, 'downloads', 'tasks.json'), 'utf8')); assert.deepEqual(state.librarySeries, {});
+      check(!fs.existsSync(libRootOf(dir)), '不创建旧媒体库目录');
     });
   });
 });
@@ -388,27 +434,31 @@ await test('P10-10 同名不同剧使用独立媒体库目录并追加 -2', asyn
   });
 });
 
-await test('P10-11 取消时保留已完成分集生成 NFO，重试补完其余分集后刷新媒体库', async () => {
+await test('P10-11 取消时保留已完成分集生成 NFO，重试补完其余分集后刷新同目录 NFO', async () => {
   await withEnv('DOWNLOAD_NFO', '1', async () => {
     const catalog = catalogOf({ s1: { title: '取消重试测试剧', desc: '重试简介', episodes: [{ id: 'ep1', name: '第一集' }, { id: 'ep2', name: '第二集' }] } });
     let slowStarted = false; let slow = true;
     const provider = providerOf({ ep1: () => streamOf(mp4Data('ONE')), ep2: () => { if (slow) { slow = false; return { codec: 'h264', channel: 'test', total: 16, async chunk(offset, end) { slowStarted = true; await sleep(90); return mp4Data('TWO').subarray(offset, Math.min(16, end + 1)); } }; } return streamOf(mp4Data('TWO')); } });
-    await withManager({ catalog, provider }, async ({ manager }) => {
+    await withManager({ catalog, provider }, async ({ manager, dir }) => {
       const created = await manager.create({ source: 'hongguo', id: 's1', mode: 'all', merge: false, quality: 'auto' });
       await waitUntil(() => slowStarted, '第二集进入分块读取');
       const canceled = await manager.cancel(created.id);
       assert.equal(canceled.status, 'canceled', '取消返回 canceled');
       assert.equal(canceled.library.status, 'done', '取消前已完成的第一集仍应生成 NFO'); assert.equal(canceled.library.episodes, 1);
-      const seriesDir = canceled.library.dir; const season = path.join(seriesDir, 'Season 01'); const title = '取消重试测试剧';
-      const b0 = episodeBaseName(title, '第一集', 0), b1 = episodeBaseName(title, '第二集', 1);
-      check(fs.existsSync(path.join(season, b0 + '.mp4')) && fs.existsSync(path.join(season, b0 + '.nfo')), '已完成第一集进入媒体库');
-      check(!fs.existsSync(path.join(season, b1 + '.mp4')), '未完成的第二集不得进入媒体库');
+      assert.equal(canceled.library.mode, 'episodes'); assert.equal(canceled.library.dir, canceled.dir, 'NFO 直接写入任务目录');
+      const taskDir = canceled.library.dir;
+      check(fs.existsSync(path.join(taskDir, '001-第一集.mp4')) && fs.existsSync(path.join(taskDir, '001-第一集.nfo')), '已完成第一集的 raw 与同名 NFO 保留在任务目录');
+      check(fs.existsSync(path.join(taskDir, 'tvshow.nfo')), 'tvshow.nfo 写入任务目录');
+      check(!fs.existsSync(path.join(taskDir, '002-第二集.mp4')) && !fs.existsSync(path.join(taskDir, '002-第二集.nfo')), '未完成的第二集不得生成视频或 NFO');
+      check(!fs.existsSync(path.join(taskDir, 'Season 01')) && !fs.existsSync(libRootOf(dir)), '不创建 Season 目录或旧媒体库');
       const retried = await manager.retry(created.id); assert.equal(retried.status, 'queued'); assert.equal(retried.library.status, 'pending', '重试时 library 重置 pending');
       await waitUntil(() => { const t = manager.get(created.id); return t.status === 'done' && t.library.status === 'done' && t.library.episodes === 2; }, '重试后两集都生成');
       const done = manager.get(created.id);
-      check(fs.existsSync(path.join(season, b1 + '.mp4')) && fs.existsSync(path.join(season, b1 + '.nfo')), '重试补完第二集媒体库文件');
-      check(done.episodes.every((e) => e.status === 'done'), '重试后两集都已完成'); assert.equal(done.library.episodes, 2);
-      assertNoNfoTemps(seriesDir);
+      assert.equal(done.library.mode, 'episodes'); assert.equal(done.library.dir, done.dir, '重试后仍写入同一任务目录');
+      for (const base of ['001-第一集', '002-第二集']) check(fs.existsSync(path.join(taskDir, base + '.mp4')) && fs.existsSync(path.join(taskDir, base + '.nfo')), '重试补完两集 raw+nfo：' + base);
+      const tv = await fsp.readFile(path.join(taskDir, 'tvshow.nfo'), 'utf8'); check(tv.includes('重试简介'), 'tvshow 保留详情元数据');
+      check(done.episodes.every((e) => e.status === 'done' && !e.purged), '重试后两集都已完成且未被清除'); assert.equal(done.library.episodes, 2);
+      assertNoNfoTemps(taskDir);
     });
   });
 });

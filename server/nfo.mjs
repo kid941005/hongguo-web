@@ -82,6 +82,31 @@ export function normalizeNfoText(value, maxChars = MAX_PLOT) {
 }
 
 // 标准 Kodi / Emby 电视剧 NFO。只写真实已知字段：年份、评分、演员等未知数据不编造。
+function posterThumb(meta) {
+  const local = String(meta && meta.poster || "");
+  if (/^poster\.(jpg|png|webp)$/.test(local)) return local;
+  return safeCoverUrl(meta && meta.cover);
+}
+
+// 仅输出来源明确提供且值合法的补充元数据；缺失就不写，绝不用占位值冒充。
+function appendRichMeta(lines, meta) {
+  const year = Number(meta && (meta.year != null ? meta.year : meta.releaseYear));
+  if (Number.isInteger(year) && year >= 1900 && year <= 2100) pushText(lines, "year", String(year));
+  const date = cleanText(meta && (meta.premiered || meta.releaseDate), 40);
+  if (/^\d{4}-\d{2}(-\d{2})?$/.test(date)) pushText(lines, "premiered", date);
+  const rating = Number(meta && (meta.rating != null ? meta.rating : meta.score));
+  if (Number.isFinite(rating) && rating > 0 && rating <= 10) {
+    // 仅写标准数值评分，不把未知来源的站内评分冒充 IMDb。
+    lines.push("  <rating>" + rating + "</rating>");
+  }
+  pushText(lines, "country", cleanText(meta && meta.area, 120));
+  for (const raw of Array.isArray(meta && meta.actors) ? meta.actors : []) {
+    const actor = cleanText(raw, 120);
+    if (actor) lines.push("  <actor><name>" + xmlEscape(actor) + "</name></actor>");
+  }
+  pushText(lines, "director", cleanText(meta && meta.director, 200));
+}
+
 export function buildTvshowNfo(meta = {}) {
   const lines = [NFO_XML_HEADER, "<tvshow>"];
   pushText(lines, "title", cleanText(meta.title, MAX_TITLE) || "未命名短剧");
@@ -89,10 +114,26 @@ export function buildTvshowNfo(meta = {}) {
   if (plot) lines.push("  <plot>" + xmlEscape(plot) + "</plot>");
   for (const tag of normalizeNfoTags(meta.tags)) pushText(lines, "genre", tag);
   if (typeof meta.finished === "boolean") pushText(lines, "status", meta.finished ? "Ended" : "Continuing");
-  const cover = safeCoverUrl(meta.cover);
+  appendRichMeta(lines, meta);
+  const cover = posterThumb(meta);
   if (cover) lines.push('  <thumb aspect="poster">' + xmlEscape(cover) + "</thumb>");
   lines.push("  <lockdata>true</lockdata>");
   lines.push("</tvshow>");
+  return lines.join("\n") + "\n";
+}
+
+// 全集合并后的单个长视频使用 Kodi/Emby 电影 NFO：介绍是短剧本身的 plot，而不是某集标题。
+export function buildMovieNfo(meta = {}) {
+  const lines = [NFO_XML_HEADER, "<movie>"];
+  pushText(lines, "title", cleanText(meta.title, MAX_TITLE) || "未命名短剧");
+  const plot = cleanText(meta.description != null ? meta.description : (meta.desc != null ? meta.desc : meta.plot), MAX_PLOT);
+  if (plot) lines.push("  <plot>" + xmlEscape(plot) + "</plot>");
+  for (const tag of normalizeNfoTags(meta.tags)) pushText(lines, "genre", tag);
+  appendRichMeta(lines, meta);
+  const cover = posterThumb(meta);
+  if (cover) lines.push('  <thumb aspect="poster">' + xmlEscape(cover) + "</thumb>");
+  lines.push("  <lockdata>true</lockdata>");
+  lines.push("</movie>");
   return lines.join("\n") + "\n";
 }
 

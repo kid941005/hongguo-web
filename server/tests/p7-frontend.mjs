@@ -498,6 +498,7 @@ function dlRuntime() {
     $: (id) => (id === 'dlList' ? box : null),
     makeCover: (c) => { const d = doc.createElement('div'); d.className = 'cover'; d.setAttribute('data-cover', c || ''); return d; },
     dlStatusText: (t) => '状态:' + t.status,
+    dlNfoModeText: (mode) => ({ movie: '全集长视频', episodes: '分集保留' }[mode] || '下载目录内直接生成'),
     fmtSize: (n) => String(n) + 'B',
     closeDownloads: () => { calls.close++; },
     openPlayer: (...a) => calls.openPlayer.push(a),
@@ -513,6 +514,7 @@ function dlRuntime() {
 function mkTask(id, status, extra) {
   return Object.assign({
     id, title: '剧-' + id, status, cover: '/c/' + id + '.jpg', dir: '/data/downloads/' + id,
+    retryable: ['failed', 'canceled', 'interrupted'].includes(status),
     progress: { done: 1, total: 3, failed: 0, bytes: 1000, percent: 33.3 },
     episodes: [{ status: 'done' }, { status: 'done' }, { status: 'running' }],
     updatedAt: 1000,
@@ -690,13 +692,16 @@ const DL_DETAIL = {
 };
 function dlModalRuntime() {
   const doc = makeDoc();
-  const ids = ['dDownload', 'dlTitle', 'dlHint', 'dlQualityWrap', 'dlQuality', 'dlMerge', 'dlScopeAll', 'dlScopeOne', 'dlMsg', 'btnDlOk', 'downloadModal'];
+  const ids = ['dDownload', 'dlTitle', 'dlHint', 'dlQualityWrap', 'dlQuality', 'dlMerge', 'dlScopeAll', 'dlScopeOne', 'dlMsg', 'btnDlOk', 'downloadModal', 'dlSaveWrap', 'dlSaveSubdir', 'dlThreadsWrap', 'dlThreads', 'dlDefaultThreads'];
   const els = {};
   for (const id of ids) {
     const e = doc.createElement('div'); e.id = id;
     if (id === 'downloadModal') e.className = 'modal hidden';
     if (id === 'dlMerge') { e.checked = false; e.disabled = false; }
     if (id === 'dlQuality') e.value = 'auto';
+    if (id === 'dlThreads') e.value = '4';
+    if (id === 'dlDefaultThreads') e.value = '4';
+    if (id === 'dlSaveSubdir') { e.value = ''; e.dataset = {}; }
     els[id] = e;
   }
   const calls = { toast: [], post: [], closeMenus: 0, closeMobile: 0, openDownloads: 0 };
@@ -781,7 +786,8 @@ await test('P7-FE-13 下载弹窗与提交：提示集数/范围/合并默认值
   assert.equal(els.btnDlOk.disabled, true);
   assert.equal(els.dlMsg.textContent, '正在创建下载任务…');
   await flush();
-  assert.deepEqual(plain(rt.calls.post[0]), ['/api/downloads', { source: 'src', id: 'd1', mode: 'all', merge: true, quality: '1080p' }]);
+  assert.equal(Object.prototype.hasOwnProperty.call(plain(rt.calls.post[0])[1], 'threads'), false, '既无浏览器线程偏好也无已加载的服务端设置时不得提交 threads，由后端使用持久化默认值');
+  assert.deepEqual(plain(rt.calls.post[0]), ['/api/downloads', { source: 'src', id: 'd1', mode: 'all', merge: true, quality: '1080p', subdir: 'downloads' }]);
   assert.equal(els.btnDlOk.disabled, false);
   assert.equal(els.downloadModal.classList.contains('hidden'), true);
   assert.equal(rt.calls.toast[rt.calls.toast.length - 1], '已开始下载全集，完成后合并为长视频');
@@ -793,7 +799,7 @@ await test('P7-FE-13 下载弹窗与提交：提示集数/范围/合并默认值
   els.dlMerge.checked = true;
   rt.ctx.submitDownload();
   await flush();
-  assert.deepEqual(plain(rt.calls.post[1]), ['/api/downloads', { source: 'src', id: 'd1', mode: 'all', merge: false, quality: '1080p' }]);
+  assert.deepEqual(plain(rt.calls.post[1]), ['/api/downloads', { source: 'src', id: 'd1', mode: 'all', merge: false, quality: '1080p', subdir: 'downloads' }]);
   assert.equal(rt.calls.toast[rt.calls.toast.length - 1], '已开始下载全集');
   // 仅当前集：索引按当前线路集数计算
   rt.ctx.state.line = 1;
@@ -804,24 +810,105 @@ await test('P7-FE-13 下载弹窗与提交：提示集数/范围/合并默认值
   assert.ok(els.dlScopeOne.classList.contains('active'));
   rt.ctx.submitDownload();
   await flush();
-  assert.deepEqual(plain(rt.calls.post[2]), ['/api/downloads', { source: 'src', id: 'd1', mode: 'episodes', episodes: [50], quality: '1080p' }]);
+  assert.deepEqual(plain(rt.calls.post[2]), ['/api/downloads', { source: 'src', id: 'd1', mode: 'episodes', episodes: [50], quality: '1080p', subdir: 'downloads' }]);
   assert.equal(rt.calls.toast[rt.calls.toast.length - 1], '已开始下载当前集');
   rt.ctx.state.line = 0;
   rt.ctx.openDownloadModal();
   rt.ctx.setDlScope('one');
   rt.ctx.submitDownload();
   await flush();
-  assert.deepEqual(plain(rt.calls.post[3]), ['/api/downloads', { source: 'src', id: 'd1', mode: 'episodes', episodes: [10], quality: '1080p' }]);
-  // 非内置源：不带 quality，弹窗隐藏清晰度选择
+  assert.deepEqual(plain(rt.calls.post[3]), ['/api/downloads', { source: 'src', id: 'd1', mode: 'episodes', episodes: [10], quality: '1080p', subdir: 'downloads' }]);
+  // 非内置源：不带 quality/threads，弹窗隐藏清晰度与线程选择
   d.builtin = false;
   rt.ctx.state.line = 1;
   rt.ctx.openDownloadModal();
   assert.equal(els.dlQualityWrap.style.display, 'none');
   assert.equal(els.dlQuality.value, 'auto');
+  assert.equal(els.dlThreadsWrap.style.display, 'none', '非内置源隐藏线程选择');
   els.dlMerge.checked = true;
   rt.ctx.submitDownload();
   await flush();
-  assert.deepEqual(plain(rt.calls.post[4]), ['/api/downloads', { source: 'src', id: 'd1', mode: 'all', merge: true }]);
+  assert.deepEqual(plain(rt.calls.post[4]), ['/api/downloads', { source: 'src', id: 'd1', mode: 'all', merge: true, subdir: 'downloads' }]);
+  // 线程选择（仅内置源）与本次保存位置：内置源带 body.threads 与 body.subdir，并记住线程
+  d.builtin = true;
+  rt.ctx.state.line = 1;
+  rt.ctx.openDownloadModal();
+  assert.equal(els.dlThreadsWrap.style.display, '', '内置源显示线程选择');
+  assert.equal(els.dlThreads.value, '4', '未记住时默认 4 线程');
+  assert.equal(els.dlSaveSubdir.value, 'downloads', '保存位置默认回填当前下载子目录');
+  // 真实交互中 #dlThreads 的 change 监听会写入 localStorage；本轮测试切片未注册底部监听，这里直接模拟用户选了 8 线程。
+  els.dlThreads.value = '8';
+  rt.store.set('hg_dl_threads', '8');
+  els.dlSaveSubdir.value = 'my-shows';
+  els.dlMerge.checked = true;
+  rt.setPost(() => Promise.resolve({}));
+  rt.ctx.submitDownload();
+  await flush();
+  const bodyCustom = plain(rt.calls.post[rt.calls.post.length - 1])[1];
+  assert.equal(bodyCustom.threads, 8, '提交所选 8 线程');
+  assert.equal(bodyCustom.subdir, 'my-shows', '提交自定义保存位置');
+  assert.equal(rt.store.get('hg_dl_threads'), '8', '提交后记住线程选择');
+  rt.ctx.openDownloadModal();
+  assert.equal(els.dlThreads.value, '8', '再次打开沿用记住的线程数');
+  els.dlSaveSubdir.value = '   ';
+  rt.ctx.submitDownload();
+  await flush();
+  const bodyBlank = plain(rt.calls.post[rt.calls.post.length - 1])[1];
+  assert.equal(bodyBlank.threads, 8);
+  assert.equal(Object.prototype.hasOwnProperty.call(bodyBlank, 'subdir'), false, '保存位置为空时不发送 subdir，由服务端沿用默认设置');
+  // 线程档位现在为完整整数 1–8：5 是合法选择，应可提交并记住。
+  rt.ctx.openDownloadModal();
+  assert.equal(els.dlThreads.value, '8', '打开弹窗先回显已记住的 8 线程');
+  els.dlThreads.value = '5';
+  rt.store.set('hg_dl_threads', '5'); // 模拟真实页面的 change 监听把选择写入 localStorage
+  rt.ctx.submitDownload();
+  await flush();
+  assert.equal(plain(rt.calls.post[rt.calls.post.length - 1])[1].threads, 5, '提交所选 5 线程');
+  assert.equal(rt.store.get('hg_dl_threads'), '5', '提交后记住 5 线程');
+  // 完整覆盖 3/6/7 等新增整数档位；非法值（9/0）回退到已记住的合法值。
+  for (const n of [1, 2, 3, 4, 5, 6, 7, 8]) {
+    els.dlThreads.value = String(n);
+    rt.store.set('hg_dl_threads', String(n)); // 模拟 change 监听
+    rt.ctx.submitDownload();
+    await flush();
+    assert.equal(plain(rt.calls.post[rt.calls.post.length - 1])[1].threads, n, '提交所选 ' + n + ' 线程');
+    assert.equal(rt.store.get('hg_dl_threads'), String(n), '提交后记住 ' + n + ' 线程');
+    rt.ctx.openDownloadModal();
+    assert.equal(els.dlThreads.value, String(n), '再次打开沿用 ' + n + ' 线程');
+  }
+  els.dlThreads.value = '9';
+  rt.ctx.openDownloadModal();
+  assert.equal(els.dlThreads.value, '8', '非法线程档位 9 回退已记住的合法值');
+  els.dlThreads.value = '0';
+  rt.ctx.openDownloadModal();
+  assert.equal(els.dlThreads.value, '8', '非法线程档位 0 回退已记住的合法值');
+  rt.ctx.openDownloadModal();
+  els.dlThreads.value = '1';
+  rt.store.set('hg_dl_threads', '1');
+  rt.ctx.submitDownload();
+  await flush();
+  assert.equal(plain(rt.calls.post[rt.calls.post.length - 1])[1].threads, 1, '支持 1 线程（顺序下载）');
+  // 没有浏览器偏好时用服务端保存的默认线程；两者都无则省略 threads 交后端默认。
+  rt.store.delete('hg_dl_threads');
+  rt.ctx.dlSettings = { dir: '/data', subdir: 'downloads', nfo: true, threads: 2 };
+  rt.ctx.openDownloadModal();
+  assert.equal(els.dlThreads.value, '2', '无浏览器偏好时弹窗回显服务端默认线程');
+  rt.ctx.submitDownload();
+  await flush();
+  assert.equal(plain(rt.calls.post[rt.calls.post.length - 1])[1].threads, 2, '无浏览器偏好时提交服务端默认线程');
+  // 浏览器偏好优先于服务端默认
+  rt.store.set('hg_dl_threads', '8');
+  rt.ctx.openDownloadModal();
+  assert.equal(els.dlThreads.value, '8', '浏览器偏好优先于服务端默认');
+  rt.ctx.submitDownload();
+  await flush();
+  assert.equal(plain(rt.calls.post[rt.calls.post.length - 1])[1].threads, 8, '浏览器偏好优先提交');
+  rt.store.delete('hg_dl_threads');
+  rt.ctx.dlSettings = null;
+  rt.ctx.openDownloadModal();
+  rt.ctx.submitDownload();
+  await flush();
+  assert.equal(Object.prototype.hasOwnProperty.call(plain(rt.calls.post[rt.calls.post.length - 1])[1], 'threads'), false, '无偏好且无设置时省略 threads');
   // 提交失败：恢复按钮、显示错误、弹窗保持打开、不提示成功
   d.builtin = true;
   rt.ctx.state.line = 1;
@@ -856,6 +943,7 @@ await test('P7-FE-14 单集下载 quickDownloadEp：按当前线路取集（越�
   rt.ctx.quickDownloadEp(3, node);
   assert.equal(node.classList.contains('busy'), true);
   await flush();
+  assert.equal(Object.prototype.hasOwnProperty.call(plain(rt.calls.post[0])[1], 'threads'), false, '既无浏览器偏好也无服务端设置时单集下载省略 threads');
   assert.deepEqual(plain(rt.calls.post[0]), ['/api/downloads', { source: 'src', id: 'd1', mode: 'episodes', episodes: [3], merge: false, quality: 'auto' }]);
   assert.equal(node.classList.contains('busy'), false);
   assert.equal(node.classList.contains('done'), true);
@@ -891,6 +979,27 @@ await test('P7-FE-14 单集下载 quickDownloadEp：按当前线路取集（越�
   await flush();
   assert.deepEqual(plain(rt.calls.post[rt.calls.post.length - 1]), ['/api/downloads', { source: 'src', id: 'd1', mode: 'episodes', episodes: [3], merge: false, quality: '720p' }]);
   assert.ok(rt.calls.toast[rt.calls.toast.length - 1].includes('已加入下载：第 4 集'));
+  // 单集下载（内置源）带浏览器记住的线程数（#dlThreads change 写入 localStorage）
+  rt.store.set('hg_dl_threads', '2');
+  const node5b = mkNode();
+  rt.ctx.quickDownloadEp(3, node5b);
+  await flush();
+  assert.deepEqual(plain(rt.calls.post[rt.calls.post.length - 1]), ['/api/downloads', { source: 'src', id: 'd1', mode: 'episodes', episodes: [3], merge: false, quality: '720p', threads: 2 }]);
+  // 浏览器无偏好时用服务端保存的默认线程
+  rt.store.delete('hg_dl_threads');
+  rt.ctx.dlSettings = { dir: '/data', subdir: 'downloads', nfo: true, threads: 8 };
+  const node5c = mkNode();
+  rt.ctx.quickDownloadEp(3, node5c);
+  await flush();
+  assert.deepEqual(plain(rt.calls.post[rt.calls.post.length - 1]), ['/api/downloads', { source: 'src', id: 'd1', mode: 'episodes', episodes: [3], merge: false, quality: '720p', threads: 8 }]);
+  // 浏览器偏好优先于服务端默认
+  rt.store.set('hg_dl_threads', '2');
+  const node5d = mkNode();
+  rt.ctx.quickDownloadEp(3, node5d);
+  await flush();
+  assert.equal(plain(rt.calls.post[rt.calls.post.length - 1])[1].threads, 2, '浏览器偏好优先');
+  rt.store.delete('hg_dl_threads');
+  rt.ctx.dlSettings = null;
   d.builtin = false;
   const node6 = mkNode();
   rt.ctx.quickDownloadEp(0, node6);
@@ -1389,11 +1498,16 @@ await test('P7-FE-25 静态检查：sw.js 含正向白名单与 Range 放行；s
 
 await test('P7-FE-26 下载设置响应乱序：只接受最后发出的设置 GET，保存期间旧 GET 与保存后的刷新不覆盖新值', async () => {
   const makeEl = () => ({ value: '', checked: false, textContent: '' });
-  const els = { dlSubdir: makeEl(), dlNfo: makeEl(), dlNfoDir: makeEl(), dlDirResolved: makeEl(), dlDirHint: makeEl() };
+  const els = { dlSubdir: makeEl(), dlNfo: makeEl(), dlNfoDir: makeEl(), dlDirResolved: makeEl(), dlDirHint: makeEl(), dlDefaultThreads: makeEl(), dlThreads: makeEl(), dlSaveSubdir: makeEl() };
+  els.dlDefaultThreads.value = '4';
+  els.dlSaveSubdir.dataset = {};
+  const store = new Map([['hg_dl_threads', '2']]);
+  els.dlThreads.value = '2';
   const doc = makeDoc();
   const pendingGets = []; const pendingPosts = []; const toasts = []; let refreshes = 0;
   const ctx = makeCtx({
     document: doc, $: (id) => els[id] || null,
+    localStorage: { getItem: (k) => (store.has(k) ? store.get(k) : null), setItem: (k, v) => { store.set(k, String(v)); }, removeItem: (k) => store.delete(k) },
     api: () => new Promise((resolve) => pendingGets.push(resolve)),
     postJson: (p, b) => new Promise((resolve) => pendingPosts.push({ p, b, resolve })),
     toast: (m) => toasts.push(m), refreshDownloads: () => { refreshes += 1; },
@@ -1410,14 +1524,18 @@ await test('P7-FE-26 下载设置响应乱序：只接受最后发出的设置 G
   // 保存开始后令旧 GET 失效；响应回来前旧 GET 才到达，不能覆盖正在保存的新值。
   const staleInFlight = ctx.loadDlSettings();
   els.dlSubdir.value = 'saving'; els.dlNfo.checked = true;
-  ctx.saveDlSettings(); assert.equal(pendingPosts.length, 1); assert.deepEqual(plain(pendingPosts[0].b), { subdir: 'saving', nfo: true });
+  ctx.saveDlSettings(); assert.equal(pendingPosts.length, 1); assert.deepEqual(plain(pendingPosts[0].b), { subdir: 'saving', nfo: true, threads: 4 }, '保存设置始终包含当前默认线程数');
   pendingGets[2]({ dir: '/data/new', subdir: 'new', nfo: false }); await flush();
   await staleInFlight; await flush();
   assert.equal(els.dlSubdir.value, 'saving'); assert.equal(els.dlNfo.checked, true, '旧 GET 不得覆盖保存中的选择');
-  pendingPosts[0].resolve({ dir: '/data/saving', subdir: 'saving', nfo: true, nfoDir: '/data/media-library' }); await flush();
+  pendingPosts[0].resolve({ dir: '/data/saving', subdir: 'saving', nfo: true, threads: 8, nfoDir: '/data/media-library' }); await flush();
   assert.equal(ctx.dlSettings.dir, '/data/saving'); assert.equal(els.dlNfo.checked, true); assert.equal(refreshes, 1);
-  pendingGets[3]({ dir: '/data/saving', subdir: 'saving', nfo: true, nfoDir: '/data/media-library' }); await flush();
+  assert.equal(store.has('hg_dl_threads'), false, '保存默认线程后清除浏览器单次覆盖');
+  assert.equal(els.dlDefaultThreads.value, '8', '保存响应更新默认线程选择');
+  assert.equal(els.dlThreads.value, '8', '无浏览器覆盖时弹窗线程回显服务端默认');
+  pendingGets[3]({ dir: '/data/saving', subdir: 'saving', nfo: true, threads: 8, nfoDir: '/data/media-library' }); await flush();
   assert.equal(els.dlSubdir.value, 'saving'); assert.ok(toasts.includes('下载设置已保存'));
+  assert.equal(els.dlThreads.value, '8', '迟到的设置 GET 同样回显服务端默认线程');
 });
 
 await test('P7-FE-27 手动生成 NFO 忙碌反馈：立即禁用按钮并显示生成中，重复点击不再发请求，完成后恢复可操作', async () => {
@@ -1445,6 +1563,64 @@ await test('P7-FE-27 手动生成 NFO 忙碌反馈：立即禁用按钮并显示
   rt.ctx.generateNfoForTask({ id: 't-done' }); await flush();
   const afterFail = rt.box.querySelector('[data-dl-act="nfo"]'); assert.equal(afterFail.disabled, undefined);
   assert.ok(rt.calls.toast.includes('生成 NFO 失败：磁盘不足'));
+});
+
+await test('P7-FE-30 新下载任务卡：线程/保存位置展示、NFO 模式文案、同目录只显示一次、保留已选清晰度', () => {
+  const rt = dlRuntime();
+  const movie = mkTask('t-movie', 'done', {
+    dir: '/data/my-shows/剧', subdir: 'my-shows', threads: 8,
+    progress: { done: 2, total: 2, failed: 0, bytes: 9000, percent: 100 },
+    merged: { status: 'done', bytes: 9000, duration: 12, file: '/api/downloads/t-movie/file/merged' },
+    library: { status: 'done', dir: '/data/my-shows/剧', episodes: 2, mode: 'movie', file: '剧.mp4', error: '', at: 1 },
+  });
+  const episodes = mkTask('t-ep', 'done', {
+    dir: '/data/downloads/剧B', subdir: 'downloads', threads: 1,
+    library: { status: 'done', dir: '/data/downloads/剧B', episodes: 2, mode: 'episodes', error: '', at: 1 },
+  });
+  rt.ctx.renderDownloads([movie, episodes]);
+  const mrow = rt.box.children[0];
+  assert.ok(mrow.querySelector('.dlmeta').textContent.includes('8 线程'), '展示任务线程数');
+  assert.equal(mrow.querySelectorAll('.dlpath').length, 1, 'library.dir 与任务 dir 相同时路径只显示一次');
+  const nfoLine = mrow.querySelector('.dlmedialib').textContent;
+  assert.ok(nfoLine.includes('全集长视频'), 'movie 模式文案为 全集长视频');
+  assert.ok(nfoLine.includes('2 集') && nfoLine.includes('NFO/封面同目录'));
+  assert.ok(nfoLine.includes('/data/my-shows/剧'));
+  const erow = rt.box.children[1];
+  assert.equal(erow.querySelectorAll('.dlpath').length, 1, 'episodes 模式同样只显示一次相同目录');
+  assert.ok(erow.querySelector('.dlmedialib').textContent.includes('分集保留'), 'episodes 模式文案为 分集保留');
+  assert.equal(erow.querySelector('.dlmeta').textContent.includes('线程'), false, '1 线程不显示线程标签');
+});
+
+await test('P7-FE-31 新下载前端静态检查：弹窗 DOM ids、默认选项、提交/单集下载请求字段与目录防重逻辑', () => {
+  const html = fs.readFileSync(path.join(ROOT, 'web', 'index.html'), 'utf8');
+  for (const id of ['dlSaveWrap', 'dlSaveSubdir', 'dlThreadsWrap', 'dlThreads', 'dlNfoDir', 'dlDirResolved', 'dlDirHint']) {
+    assert.ok(html.includes('id="' + id + '"'), 'index.html 缺少弹窗元素 #' + id);
+  }
+  const optionsOf = (id) => {
+    const start = html.indexOf('id="' + id + '"');
+    assert.ok(start !== -1, 'index.html 缺少 #' + id);
+    const end = html.indexOf('</select>', start);
+    assert.ok(end > start, 'index.html #' + id + ' 应有 </select>');
+    return [...html.slice(start, end).matchAll(/<option value="(\d+)"/g)].map((m) => m[1]);
+  };
+  assert.deepEqual(optionsOf('dlThreads'), ['1', '2', '3', '4', '5', '6', '7', '8'], '#dlThreads 应列出完整整数 1–8');
+  assert.deepEqual(optionsOf('dlDefaultThreads'), ['1', '2', '3', '4', '5', '6', '7', '8'], '#dlDefaultThreads 应列出完整整数 1–8');
+  for (const id of ['dlThreads', 'dlDefaultThreads']) {
+    const sel = html.slice(html.indexOf('id="' + id + '"'), html.indexOf('</select>', html.indexOf('id="' + id + '"')));
+    assert.ok(/<option value="4" selected>/.test(sel), '#' + id + ' 静态初始仍默认选中 4');
+  }
+  assert.ok(APP.includes("localStorage.setItem('hg_dl_threads'"), '前端记住线程选择');
+  assert.ok(APP.includes("localStorage.setItem('hg_dl_threads', String(body.threads))"), 'submitDownload 提交后写入线程偏好');
+  assert.ok(APP.includes('body.threads = dlThreadsChoice();') && APP.includes('body.subdir = chosenSubdir;'), '提交体带 threads/subdir');
+  assert.ok(APP.includes('if (chosenSubdir) body.subdir = chosenSubdir;'), '仅非空 subdir 才提交');
+  const quick = slice(APP, '  function quickDownloadEp(epIdx, node) {', '  function openDownloads() {');
+  assert.ok(quick.includes('body.threads = dlThreadsChoice();'), 'quickDownloadEp 对内置源带 threads');
+  assert.ok(quick.includes('if (d.builtin !== false)'), 'quickDownloadEp 仅内置源带 quality/threads');
+  const render = slice(APP, '  function dlAction(text, cls, fn, act) {', '  function renderMediaList(boxId, items, kind) {');
+  assert.ok(APP.includes("var m = { movie: '全集长视频', episodes: '分集保留' };"), 'NFO 模式文案已更新');
+  assert.ok(render.includes('dlNfoModeText(lib.mode)'), '任务卡 NFO 状态使用模式文案');
+  assert.ok(render.includes("if (t.dir && (!(lib.status === 'done' && lib.dir) || lib.dir !== t.dir))"), '相同目录只渲染一次');
+  assert.ok(render.includes("if (Number(t.threads) > 1) parts.push(t.threads + ' 线程');"), '任务卡显示线程数');
 });
 
 const pass = results.filter((r) => r.ok).length;
