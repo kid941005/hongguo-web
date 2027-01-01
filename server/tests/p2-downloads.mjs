@@ -227,7 +227,7 @@ function makeSpawnKit(opts = {}) {
   return { spawn, ffmpegCalls, probeCalls };
 }
 
-function makeManager({ catalog, provider, dataDir, kit, log }) {
+function makeManager({ catalog, provider, episodeCache, dataDir, kit, log }) {
   let dir = dataDir;
   const ownDir = !dir;
   if (ownDir) dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hg-p2-dl-'));
@@ -235,6 +235,7 @@ function makeManager({ catalog, provider, dataDir, kit, log }) {
   const manager = createDownloads({
     catalog,
     provider,
+    episodeCache,
     dataDir: dir,
     ffmpeg: 'ffmpeg',
     selfBase: 'http://127.0.0.1:9',
@@ -244,6 +245,41 @@ function makeManager({ catalog, provider, dataDir, kit, log }) {
     spawn: kit ? kit.spawn : undefined,
   });
   return { manager, dir, ownDir, logs };
+}
+
+// Minimal VVC MP4 with one length-prefixed NAL; the real staging parser must accept it.
+function vvcMp4Data() {
+  const sample = Buffer.from([0, 0, 0, 3, 0x40, 0x01, 0x0c]);
+  const box = (type, payload) => {
+    const head = Buffer.alloc(8);
+    head.writeUInt32BE(8 + payload.length, 0);
+    head.write(type, 4, 'latin1');
+    return Buffer.concat([head, payload]);
+  };
+  const moov = (offset) => {
+    const flags = Buffer.alloc(4);
+    const entry = Buffer.alloc(24);
+    entry.writeUInt32BE(24, 0);
+    entry.write('vvc1', 4, 'latin1');
+    const stsd = box('stsd', Buffer.concat([flags, Buffer.from([0, 0, 0, 1]), entry]));
+    const stszBody = Buffer.alloc(16);
+    stszBody.writeUInt32BE(sample.length, 0);
+    stszBody.writeUInt32BE(1, 4);
+    const stsz = box('stsz', Buffer.concat([flags, stszBody]));
+    const stcoBody = Buffer.alloc(8);
+    stcoBody.writeUInt32BE(1, 0);
+    stcoBody.writeUInt32BE(offset, 4);
+    const stco = box('stco', Buffer.concat([flags, stcoBody]));
+    const stscBody = Buffer.alloc(16);
+    stscBody.writeUInt32BE(1, 0);
+    stscBody.writeUInt32BE(1, 4);
+    stscBody.writeUInt32BE(1, 8);
+    stscBody.writeUInt32BE(1, 12);
+    const stsc = box('stsc', Buffer.concat([flags, stscBody]));
+    return box('moov', box('trak', box('mdia', box('minf', box('stbl', Buffer.concat([stsd, stsz, stco, stsc]))))));
+  };
+  const offset = moov(0).length + 8;
+  return Buffer.concat([moov(offset), box('mdat', sample)]);
 }
 
 async function waitIdle(manager, timeoutMs = 2500) {
@@ -669,6 +705,93 @@ scenario('P3-5 合并后 probe 失败或零时长标失败不 done', async () =>
       check(task.episodes.every((ep) => ep.status === 'done'), item.title + ' 各集原文件应保留 done');
     });
   }
+});
+
+scenario('内置 1080p VVC 下载复用播放缓存并转码，不回落限流兼容源', async () => {
+  const video = vvcMp4Data();
+  const calls = [];
+  const episodeCache = {
+    async open(id, quality, options) {
+      calls.push({ id, quality, options });
+      return {
+        codec: 'vvc', channel: 'official', quality: '1080p', total: video.length,
+        async chunk(start, end) { return video.subarray(start, end + 1); },
+      };
+    },
+  };
+  const provider = { async stream() { throw new Error('不应请求已被限流的兼容源'); } };
+  const kit = makeSpawnKit({ ffmpegFor: () => ({ mode: 'success', write: mp4Data('H264'), delayMs: 1 }) });
+  const catalog = catalogOf({ cachedvvc: { title: 'CachedVVC', episodes: [{ id: 'vvc1', name: 'E1' }] } });
+  await withManager({ catalog, provider, episodeCache, kit }, async ({ manager }) => {
+    const created = await manager.create({ source: 'hongguo', id: 'cachedvvc', quality: '1080p', merge: false });
+    await waitUntil(() => ['done', 'failed'].includes(manager.get(created.id).status), 'VVC 下载结束', 5000);
+    const task = manager.get(created.id);
+    check(task.status === 'done', 'VVC 缓存下载应完成：' + JSON.stringify(task.episodes));
+    check(calls.length === 1 && calls[0].quality === '1080p' && calls[0].options.allowVvc, '应允许读取 VVC 播放缓存');
+    check(kit.ffmpegCalls.length === 1 && kit.ffmpegCalls[0].args.includes('libx264'), '应使用 ffmpeg 转成 H.264');
+    check(task.episodes[0].codec === 'h264' && task.episodes[0].quality === '1080p', '成品应保持所选画质并标为 H.264');
+    check(fs.existsSync(path.join(task.dir, '001-E1.mp4')), '应落盘 MP4 成品');
+  });
+});
+
+scenario('内置 VVC 缓存未命中时仍下载所选档位并转码', async () => {
+  const video = vvcMp4Data();
+  const qualities = [];
+  const episodeCache = { async open() { return null; } };
+  const provider = {
+    async stream(_id, options) {
+      qualities.push(options.quality);
+      if (options.quality !== '1080p') throw new Error('不应回落到兼容源');
+      return {
+        codec: 'vvc', channel: 'official', quality: '1080p', total: video.length,
+        async chunk(start, end) { return video.subarray(start, end + 1); },
+      };
+    },
+  };
+  const kit = makeSpawnKit({ ffmpegFor: () => ({ mode: 'success', write: mp4Data('H264'), delayMs: 1 }) });
+  const catalog = catalogOf({ freshvvc: { title: 'FreshVVC', episodes: [{ id: 'vvc2', name: 'E1' }] } });
+  await withManager({ catalog, provider, episodeCache, kit }, async ({ manager }) => {
+    const created = await manager.create({ source: 'hongguo', id: 'freshvvc', quality: '1080p', merge: false });
+    await waitUntil(() => ['done', 'failed'].includes(manager.get(created.id).status), 'VVC 下载结束', 5000);
+    const task = manager.get(created.id);
+    check(task.status === 'done', 'VVC 新取流下载应完成：' + JSON.stringify(task.episodes));
+    check(qualities.length === 1 && qualities[0] === '1080p', '只应请求所选档位，不回落到兼容源');
+    check(kit.ffmpegCalls.length === 1 && kit.ffmpegCalls[0].args.includes('libx264'), '应将 VVC 转成 H.264');
+    check(task.episodes[0].codec === 'h264' && task.episodes[0].quality === '1080p', '成品应保留画质并标记 H.264');
+  });
+});
+
+scenario('内置 VVC 下载遇瞬时 Range 错误时重试分块并刷新地址', async () => {
+  const video = vvcMp4Data();
+  let reads = 0;
+  let invalidations = 0;
+  const qualities = [];
+  const provider = {
+    invalidate() { invalidations += 1; },
+    async stream(_id, options) {
+      qualities.push(options.quality);
+      if (options.quality !== '1080p') throw new Error('不应切换到兼容源');
+      return {
+        codec: 'vvc', channel: 'official', quality: '1080p', total: video.length,
+        async chunk(start, end) {
+          reads += 1;
+          if (reads < 3) throw new Error('媒体 Range 请求失败');
+          return video.subarray(start, end + 1);
+        },
+      };
+    },
+  };
+  const episodeCache = { async open() { return null; } };
+  const kit = makeSpawnKit({ ffmpegFor: () => ({ mode: 'success', write: mp4Data('H264'), delayMs: 1 }) });
+  const catalog = catalogOf({ retryvvc: { title: 'RetryVVC', episodes: [{ id: 'vvc3', name: 'E1' }] } });
+  await withManager({ catalog, provider, episodeCache, kit }, async ({ manager }) => {
+    const created = await manager.create({ source: 'hongguo', id: 'retryvvc', quality: '1080p', merge: false });
+    await waitUntil(() => ['done', 'failed'].includes(manager.get(created.id).status), 'VVC 分块重试结束', 5000);
+    const task = manager.get(created.id);
+    check(task.status === 'done', '瞬时 Range 失败应恢复：' + JSON.stringify(task.episodes));
+    check(reads === 3 && invalidations === 1, '应重试原分块并刷新取址一次');
+    check(qualities.length === 2 && qualities.every((quality) => quality === '1080p'), '重取地址应保持所选档位');
+  });
 });
 
 scenario('P2-11 内置下载分片临时文件名含 task id 与 runToken', async () => {
