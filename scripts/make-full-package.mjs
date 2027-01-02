@@ -123,6 +123,12 @@ export function buildFullPackage({ appRoot = APP_ROOT, version, repository, comm
     "      args:",
     "        APP_VERSION: \"" + ver + "\"",
     "        UPDATE_REPO: \"" + repo + "\"",
+    "  # 本地源码构建默认不启动镜像自动跟随服务；profiles 只隐藏/不启动本项目的服务，不会停止此前默认部署遗留的运行中容器。",
+    "  # 从默认官方部署切换过来前，先执行 docker rm -f hongguo-web-updater（自定义容器名时用实际名称）移除旧更新器，",
+    "  # 启动后运行 docker ps 确认没有更新器残留；否则旧更新器会继续拉取 GHCR latest 并覆盖本地构建的镜像。",
+    "  # 官方镜像部署（compose.yaml 默认）仍启用该服务；本地构建不要额外启用下面这个 profile。",
+    "  docker-updater:",
+    "    profiles: [\"local-build-disables-docker-auto-update\"]",
     "",
   ].join("\n");
   const entries = [];
@@ -163,7 +169,7 @@ function main() {
   if (!filesFrom) {
     // 默认模式直接读取当前工作树并自动取 HEAD：必须干净且 commit 就是 HEAD，
     // 否则 release.json 记录的提交与实际打包的字节可能不一致（CI 用 --files-from 走干净检出）。
-    const dirty = git(["status", "--porcelain", "--untracked-files=no"]).toString("utf8").trim();
+    const dirty = git(["status", "--porcelain", "--untracked-files=all"]).toString("utf8").trim();
     if (dirty) fail("工作树有未提交改动，不能作为发布快照（请先提交，或仅在受控构建中显式传 --files-from）：\n" + dirty);
     const head = git(["rev-parse", "HEAD"]).toString("utf8").trim();
     if (commit && commit.trim().toLowerCase() !== head.toLowerCase()) {

@@ -154,6 +154,10 @@ await test("compose.release.yaml：本地同版本镜像、禁用拉取、注入
   ok(c.includes("-f compose.yaml -f compose.release.yaml up -d --build"));
   ok(c.includes("-f compose.host.yaml -f compose.release.yaml up -d --build"));
   ok(c.includes("-f compose.gpu.yaml"));
+  ok(c.includes("  docker-updater:\n    profiles: [\"local-build-disables-docker-auto-update\"]"), "完整包本地构建默认停用镜像自动跟随，且不写环境变量/口令");
+  ok(c.includes("docker rm -f hongguo-web-updater"), "生成配置必须提醒先移除默认部署遗留的旧更新器");
+  ok(c.includes("不会停止此前默认部署遗留的运行中容器") && c.includes("docker ps"), "生成配置必须说明 profile 不会停止旧容器，并要求确认无残留");
+  ok(c.includes("继续拉取 GHCR latest 并覆盖本地构建"), "生成配置必须说明旧更新器残留会覆盖本地构建");
 });
 
 await test("归档可完整解包并逐字节还原（含中文/空格/超长路径/二进制）", () => {
@@ -275,6 +279,11 @@ await test("工作流与文档：tag 发布同时生成完整包并作为第三�
   ok(readme.includes("hongguo-web-full-<版本>.tar.gz"));
   ok(readme.includes("compose.release.yaml"));
   ok(readme.includes("release.json"));
+  ok(readme.includes("docker rm -f hongguo-web-updater"), "README 完整包命令必须包含移除旧更新器的步骤");
+  ok(readme.includes("只阻止这次 compose 启动更新器") && readme.includes("--remove-orphans"), "README 必须如实说明 profile 不清理旧容器");
+  ok(readme.includes("确认只有本地构建的主应用，没有旧的 hongguo-web-updater"), "README 必须要求确认没有旧更新器残留");
+  ok(readme.includes("宽限期**不包含完整拉取耗时**") && readme.includes("docker_updater_stop_before_switch"), "README 必须准确描述 SIGTERM 宽限期与拉取时间边界");
+  ok(readme.includes("更新器当前只匿名拉取公开镜像，不支持私有镜像认证"), "README 必须如实说明不支持私有镜像认证");
 });
 
 

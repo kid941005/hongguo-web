@@ -77,9 +77,10 @@ docker compose up -d
 
 > `compose.yaml` 里的 `TOKEN: CHANGE_ME_ACCESS_TOKEN` 是占位符：**必须改成自己的长随机口令，否则启动拒绝**（`start.mjs` 输出 `token_placeholder_rejected` 并以退出码 1 结束，不监听端口、不写数据），避免默认口令或空口令裸奔。配置全部直接写在 compose 文件里，不使用 `.env`，也不支持 `${PORT}` 之类的 shell / 环境变量插值。
 
-首次启动会拉取镜像并创建两样东西（默认 `pull_policy: always`：之后每次 `docker compose up -d` 都会先向仓库核对最新镜像摘要，有新发布就拉取并重建；远端未变则复用本地镜像）：
+首次启动会拉取镜像并创建主应用、独立的镜像自动更新器与持久数据（默认 `pull_policy: always`：每次 `docker compose up -d` 先核对最新镜像摘要；之后即使不手动操作，`docker-updater` 也会定期检查并自动升级到最新发布）：
 
-- 容器：`hongguo-web`
+- 主应用容器：`hongguo-web`（非 root、只读根文件系统、不持有 Docker socket）
+- 自动更新器容器：`hongguo-web-updater`（独立的受控小容器；它是唯一挂载 `/var/run/docker.sock` 的服务，详见「镜像自动升级」）
 - 数据目录：`./hongguo-data`（账号、历史、收藏、导入的源都在这里，可直接备份）
 
 默认端口映射为 `127.0.0.1:8787:8787`，只绑定宿主机回环地址，浏览器打开 <http://localhost:8787> 即可。换端口直接改 `compose.yaml`（`ports` 与 `environment.PORT` 两处一起改），再执行 `docker compose up -d`。
@@ -97,7 +98,7 @@ curl -s http://localhost:8787/health
 正常返回：
 
 ```json
-{"service":"hongguo-web","ok":true,"version":"0.28.0","active":"hongguo","sources":5,"accounts":true,"tokenRequired":true,"update":{"available":false,"version":""}}
+{"service":"hongguo-web","ok":true,"version":"0.30.0","active":"hongguo","sources":5,"accounts":true,"tokenRequired":true,"update":{"available":false,"version":""}}
 ```
 
 也可以跑仓库自带的冒烟脚本（健康、源列表、首页、猜你喜欢、通道探针，并在未设 `TOKEN` 的只读实例上校验 `/api/metrics` 拒绝未带或伪造 `X-Forwarded-For` 的请求）：
@@ -116,12 +117,29 @@ docker compose down                           # 停止并删除容器，./honggu
 rm -rf ./hongguo-data                         # 彻底清空数据（账号/历史/源全部丢失）
 ```
 
+默认 `compose.yaml` / `compose.host.yaml` 会同时启动 `docker-updater`：它启动 30 秒后进行首次检查，之后每 30 分钟检查一次 `ghcr.io/kid941005/hongguo-web:latest`；检测到镜像 ID 变化就拉取并自动重建主容器，无需手动执行 `pull`/`up`。`docker compose restart` 仍只是重启现有容器，不会拉取新镜像。手动升级命令保留用于立即升级或应急。
+
+### 镜像自动升级（docker-updater）
+
+Docker socket 只是权限，不会自行触发升级；真正执行升级的是随默认 compose 一起交付的独立 `docker-updater` 服务。它和主应用使用同一份官方镜像，入口是 `server/docker-updater.mjs`，只通过 Docker Engine Unix socket 工作。
+
+- **检查与拉取**：启动延迟与检查间隔可调；每次向 Docker daemon 请求拉取目标镜像（默认 `ghcr.io/kid941005/hongguo-web:latest`），再比较新旧容器的镜像 ID。相同只记一次 `docker_updater_up_to_date`，不会重启应用。拉取失败只记录 `check_failed` 并按周期重试，旧容器继续服务。
+- **重建与回滚**：有新版时保留旧容器的端口映射、数据卷（含镜像 VOLUME 生成的匿名卷）、网络别名、设备与资源限制；环境变量、标签、CMD/Entrypoint、User、健康检查等以新镜像默认值为基线，保留用户显式覆盖，不会把旧镜像的 `APP_VERSION` 等默认值带入新容器。升级以临时名字先创建新容器，停止旧容器、切换名字并启动新容器，等待主应用 Docker 健康检查变为 `healthy` 后才删除旧容器。创建、启动、超时或健康检查失败会清理新容器、把旧容器改回原名并重新启动；即使停止响应丢失但旧容器实际已被停止，也会无条件尝试重启旧容器。回滚不完整的警告会写入更新器日志，不会谎报成功。
+- **更新器自升级**：主容器更新成功后，如更新器仍是旧镜像，会请新镜像启动一个一次性 helper 容器来替换更新器自身；helper 无网络、只读、只挂 socket，退出后由 Docker 自动删除。无需手工重建更新器即可获得后续更新器修复。
+- **查看状态**：`docker compose ps` 应看到主应用 `healthy`、`docker-updater` 为运行中（更新器刻意禁用健康检查，不监听端口）；`docker compose logs -f docker-updater` 查看结构化事件（`docker_updater_started` / `docker_updater_up_to_date` / `docker_updater_update_available` / `docker_updater_replace_ok` / `docker_updater_replace_failed` / `docker_updater_stop_before_switch` / `docker_updater_skip_static_ip` 等）。升级后 `/health` 的 `version` 与新镜像出厂版本一致；`./hongguo-data` 持续保留。
+- **常用配置**（直接写在 `docker-updater.environment`）：`DOCKER_UPDATE_CHECK_INTERVAL_MINUTES` 检查间隔，默认 `30`（1–10080）；`DOCKER_UPDATE_START_DELAY_SECONDS` 首次检查延迟，默认 `30`；`DOCKER_UPDATE_HEALTH_TIMEOUT_SECONDS` 新容器健康确认上限，默认 `180`；`DOCKER_UPDATE_STOP_TIMEOUT_SECONDS` 旧容器优雅停止超时，默认 `15`；`DOCKER_UPDATE_IMAGE` 目标镜像，默认 GHCR `:latest`；`DOCKER_UPDATE_CONTAINER` / `DOCKER_UPDATER_CONTAINER` 主容器与更新器名字，默认 `hongguo-web` / `hongguo-web-updater`。另有 `DOCKER_SOCKET`、`DOCKER_UPDATE_REQUEST_TIMEOUT_MS`、`DOCKER_UPDATE_POLL_MS`、`DOCKER_UPDATE_NO_HEALTH_GRACE_SECONDS`。
+- **关闭自动升级**：在 compose 文件中删除或注释整个 `docker-updater:` 服务（及其上面的注释块），然后执行 `docker compose up -d --remove-orphans`。也可以设置更新器环境 `DOCKER_UPDATE_DISABLED: "1"`。仅 `docker compose stop docker-updater` 只临时停掉它，下一次 `up` 会重新启动。
+- **固定 digest、自建镜像/源码构建**：这些场景必须同时删除或注释 `docker-updater` 服务，否则它会把主容器替换成 `DOCKER_UPDATE_IMAGE` 指定的 GHCR 最新版。停用时必须确认没有遗留的运行中更新器：删除或注释服务后 `docker compose up -d --remove-orphans`；若之前默认部署已经留下运行中的更新器，还要停止并删除该容器（默认 `docker rm -f hongguo-web-updater`）。本地 `-f compose.release.yaml` 的 profile 只阻止本次 compose 启动新更新器，不会清除此前部署遗留的旧容器。若你确实想自动跟随其他公开标签，把 `DOCKER_UPDATE_IMAGE` 改成带标签的镜像引用；不支持 `@sha256:` digest 作为更新目标。
+- **固定 IP（`ipv4_address` / `ipv6_address` / `--ip`）的限制**：旧容器停止后 Docker 仍保留该静态地址，直接用同一地址启动新容器会 IP 冲突。更新器检测到静态 IP 配置后会记录 `docker_updater_skip_static_ip` 并保留旧容器继续服务，不尝试停旧/启动新（避免周期性中断）；此场景不会自动完成镜像升级，请改用动态地址，或在维护窗口自行删除并重建该容器。普通 `ports` / 动态 IP 部署不受影响。
+- **退出宽限期**：两份 compose 为 `docker-updater` 设置 `stop_grace_period: 4m`，覆盖新容器健康确认（默认 180 秒）与旧容器优雅停止（默认 15 秒）等交接步骤，避免默认 10 秒宽限期在切换窗口把更新器强杀。宽限期**不包含完整拉取耗时**：拉取请求每段无数据的空闲超时是 180 秒，但持续低速传输的总时长可能超过 4 分钟。收到 `SIGTERM`/`SIGINT` 不会中断已在途的拉取请求；拉取返回后会立即识别停止标志，记录 `docker_updater_stop_before_switch` 并退出，不检查或改动主容器、不创建新容器、不调度自更新。若信号在临时容器创建后、停止旧容器前到达，只清理尚未启动的临时容器，旧容器保持原样。若拉取本身超过宽限期被 Docker `SIGKILL`，旧容器会继续运行，未完成的拉取由下次启动重新检查。
+- **安全边界**：能调用 Docker socket 就等价于宿主机 root，这是自动重建容器无法避免的权限。因此默认配置刻意不让主应用取得 socket：`docker-updater` 只有 socket 挂载，没有数据卷、端口发布或外网（`network_mode: none`）、根文件系统只读、`no-new-privileges`、`cap_drop: ALL`，仅因 Linux 打开宿主机 socket 的属主/属组权限检查而使用 `user: "0:0"` 并保留 `DAC_OVERRIDE` 一项能力。不要把这个 socket 再挂给 `hongguo-web`、不要改成网络暴露、不要让不可信用户控制更新器环境或 Docker daemon；更新器当前只匿名拉取公开镜像，不支持私有镜像认证：Docker Engine 的 `/images/create` 只认单次请求携带的 `X-Registry-Auth`，`docker login` 只影响客户端，daemon 并不保存该登录态。使用私有镜像需自行扩展认证，或改用公开镜像并手动执行 `docker compose pull && docker compose up -d`。
+
 > **版本一直显示 v0.15.0（当前版本、镜像出厂版本都是）？** 说明容器仍在跑旧镜像，不是本仓库把应用版本固定成了 0.15：
 >
 > - `Dockerfile` 的 `FROM` 是官方 Node 构建基座，从不 `FROM` 某个红果短剧发布镜像；应用的 `APP_VERSION` 由 CI 每次按触发发布的 git tag 注入，出厂基线 `/app/.factory` 随该次构建一起生成。`scripts/make-factory.mjs`、`scripts/make-update-manifest.mjs` 也没有写死版本。
 > - 旧版 `compose.yaml` 没写 `pull_policy`，Compose 默认是 `missing`：本机一旦缓存过 `:latest`，后续 `docker compose up -d` 不会再访问镜像仓库，旧镜像层会一直被复用。
 > - OTA 只覆盖可写运行层里的 `web/`、`server/` 与 `sources/builtin/` 运行文件，永远不改镜像、`/app/.factory` 和镜像元数据里的 `APP_VERSION`；所以只点“立即更新”或 `docker compose restart` 不会升级镜像出厂版本。
-> - 修复方式：更新为带 `pull_policy: always` 的 compose 后执行 `docker compose up -d --force-recreate`，或显式执行 `docker compose pull && docker compose up -d --force-recreate`，再看 `/health` 的 `version` 和设置页的镜像出厂版本。拉取失败（网络/镜像源缓存）时不会假升级，页面仍显示旧版本是如实反映本地镜像。
+> - 修复方式：更新为当前 compose 后执行 `docker compose up -d --force-recreate`（会启动 `docker-updater` 自动升级），或显式执行 `docker compose pull && docker compose up -d --force-recreate`，再看 `/health` 的 `version` 和设置页的镜像出厂版本。拉取失败（网络/镜像源缓存）时不会假升级，页面仍显示旧版本是如实反映本地镜像；自动更新也遵循同样原则，只在新容器健康确认后切换。
 
 > 从旧版本升级（以前用命名卷 `hongguo-data`）时，数据不会自动搬过来，先迁移一次：
 >
@@ -159,22 +177,27 @@ rm -rf ./hongguo-data                         # 彻底清空数据（账号/历�
 
 **并发与不可变发布**：工作流顶层 `concurrency` 按 `github.ref` 分组且 `cancel-in-progress: false`（同一 ref 串行、不取消进行中的运行，不同 ref 可并行）；`release` job 另有全局互斥组 `ota-release`（同样不取消进行中）。已存在的 Release 资产禁止覆盖：CI 会下载已发布资产并与本次构建产物比对 SHA-256，完全一致则跳过并成功，不一致则失败退出并保留旧资产（必须提升版本号重新发布）；只有缺失的资产才补传，全程不使用 `--clobber`。
 
-> 用 digest 固定是刻意锁定某个已验收镜像，不会自动跟随最新发布；要升级时把 digest 换成新版本 image job 输出的摘要。日常跟随最新版请用仓库默认的 `:latest` 与 `pull_policy: always`。
+> 用 digest 固定是刻意锁定某个已验收镜像，不会自动跟随最新发布；要升级时把 digest 换成新版本 image job 输出的摘要。**固定 digest 时必须同时删除或注释 compose 里的 `docker-updater` 服务**，否则它仍会跟随 GHCR `:latest` 自动替换主容器。日常跟随最新版请保留默认 `:latest` 与 `docker-updater`（`pull_policy: always` 负责手动 `up`，更新器负责后台自动升级）。
 
 ### 用完整出厂包本地构建
 
 每个正式 `v*` Release 除 OTA 补丁外，还附带 `hongguo-web-full-<版本>.tar.gz` **完整出厂包**（不是热更新输入，不能上传到 OTA）。它包含该版本全部 git 跟踪的源码、测试、文档、部署配置，以及按版本生成的 `release.json`（记录 tag、提交、提交时间）和 `compose.release.yaml`（本地构建覆盖配置）。
 
 ```bash
-tar -xzf hongguo-web-full-0.28.0.tar.gz
-cd hongguo-web-0.28.0
+tar -xzf hongguo-web-full-0.30.0.tar.gz
+cd hongguo-web-0.30.0
 # 先把 compose.yaml 里的 TOKEN 改成自己的长随机口令（host 模式改 compose.host.yaml）
+# 如果此前用默认 compose 部署过，先移除仍在运行的旧更新器（可能返回 No such container，可忽略）：
+docker rm -f hongguo-web-updater
 docker compose -f compose.yaml -f compose.release.yaml up -d --build
+docker ps   # 确认只有本地构建的主应用，没有旧的 hongguo-web-updater 仍在运行
 # host 网络：docker compose -f compose.host.yaml -f compose.release.yaml up -d --build
 # 需要核显硬编再追加：-f compose.gpu.yaml
 ```
 
 `compose.release.yaml` 将镜像设为本地构建的 `hongguo-web:<版本>`（`pull_policy: never`），并把 `APP_VERSION=<版本>`、`UPDATE_REPO=<owner/repo>` 作为构建参数传入；因此构建出的镜像与 `/app/.factory` 出厂基线都标记为该版本，可完全脱离补丁独立运行，也可继续接收后续 OTA 补丁。完整包是从源码重建，不保证镜像 digest 与 CI 预构建镜像逐字节相同；要直接使用 CI 已验证的镜像，请用上方现成镜像或 digest。归档生成是确定性的：同一提交、版本、仓库与提交时间得到相同归档字节。
+
+生成的 `compose.release.yaml` 用独立 profile 默认停用 `docker-updater`，**只阻止这次 compose 启动更新器**；它不会停止或删除此前默认部署已留下、仍在运行的 `hongguo-web-updater`（`--remove-orphans` 也不会清理被 profile 停用的服务）。因此从默认官方镜像部署切换过来时，必须先按上面的命令移除旧更新器，并用 `docker ps` 确认没有更新器残留；若自定义过更新器容器名，移除实际名称的容器。否则旧更新器仍会按周期拉取 GHCR `:latest`，把本地构建的主容器覆盖回官方镜像。确认无残留后，本地构建默认不启动更新器，也不自动跟随远端标签。要使用后台自动升级，请改用默认官方镜像部署，或自行维护兼容的镜像仓库与更新配置。
 
 ### 不克隆代码
 
@@ -215,7 +238,7 @@ docker compose -f compose.host.yaml up -d
 
 ### 从源码构建
 
-把 compose.yaml 里的 `image:` 与 `pull_policy:` 注释掉、取消 `build: .` 的注释（并把 `TOKEN` 改成自己的长随机口令），然后：
+把 compose.yaml 里的 `image:` 与 `pull_policy:` 注释掉、取消 `build: .` 的注释（并把 `TOKEN` 改成自己的长随机口令），同时**删除或注释文件末尾整个 `docker-updater` 服务**并先执行 `docker rm -f hongguo-web-updater` 移除旧部署已经运行的更新器（只改文件不会停掉旧容器），然后：
 
 ```bash
 docker compose up -d --build
@@ -252,7 +275,7 @@ docker run -d --name hongguo-web -p 127.0.0.1:8787:8787 -e PORT=8787 -e HOST=0.0
 - **补丁内容**：`web/`、`server/` 下的运行文件，以及 `sources/builtin/` 下直接存放的 `*.js` 内置源（不递归、不带 Markdown/JSON/用户源；`server/updater.mjs`、`server/start.mjs` 属引导层，永不参与热更）。补丁是全量文件包而非 diff，天然可重复应用。补丁里的内置源会备份、可回滚，并随出厂基线一起恢复。
 - **校验**：manifest 限定 schema / app / 版本格式 / 文件白名单 / 路径穿越；默认要求 manifest 带内置公钥验证通过的 Ed25519 发布者签名（签名覆盖除 `signature` 外的全部字段），然后才信任清单里的摘要；下载包与每个文件都核对 SHA-256 和大小；`.js/.mjs/.cjs` 先 `node --check`，`.json` 先 `JSON.parse`，通过后才原子写入。仅自建源可显式设 `UPDATE_ALLOW_UNSIGNED=1` 关闭验签，不应在公网部署使用。
 - **回滚**：应用前备份被覆盖文件并写 `pending`；补丁进程监听成功后立即在 `pending.json` 记下 `readyAt`，观察窗口（默认 20 秒）到期记为生效。观察窗口内被看门狗、编排器或手动再次重启只确认生效、不回滚；只有补丁进程在监听成功前就崩溃退出，下次启动才自动恢复备份。也可在设置页手动「回滚到上一版本」。
-- **镜像升级**：默认 `pull_policy: always` 下执行 `docker compose up -d`（或显式 `docker compose pull && docker compose up -d`）后，新的出厂指纹使运行层自动重建，旧补丁丢弃，不会盖住新镜像。**OTA 永远不会升级镜像本身**：镜像出厂版本只有拉取并运行新镜像才会变；若设置页当前版本与镜像出厂版本都停在旧版，请按上文「升级」检查拉取是否成功。
+- **镜像升级**：默认部署的 `docker-updater` 会自动拉取并健康切换主容器，也可手动执行 `docker compose up -d`（或显式 `docker compose pull && docker compose up -d`）。新的镜像出厂指纹使运行层自动重建，旧 OTA 补丁丢弃，不会盖住新镜像。**OTA 永远不会升级镜像本身**：补丁只改可写运行层，Docker 镜像升级由默认 `docker-updater` 或手动 `pull` 完成；镜像出厂版本只有拉取并运行新镜像才会变。若设置页当前版本与镜像出厂版本都停在旧版，请检查 `docker compose logs docker-updater` 与上文「镜像自动升级」的拉取/回滚记录。
 - **安全闸门**：自动应用只在 0 路播放、0 个转码、0 个 HLS 任务时进行；重启前也会再确认一次，避免打断正在看剧的人。
 
 ### 更新线路
@@ -379,12 +402,31 @@ GitHub 未认证 API 按出口 IP 限 60 次/小时；即使走不消耗 API 配
 | 关闭官方 SDK 取址 | `HONGGUO_SDK_PLAYBACK: "0"` |
 | 允许代理内网媒体 | 同时设 `ALLOW_PRIVATE_MEDIA: "1"` 与 `MEDIA_PRIVATE_ALLOWLIST`（如 `192.168.1.20,media.example.com` 或 `.example.com`）；默认拒绝，只开总开关不配白名单仍全部拒绝（防 SSRF） |
 | 改时区 | `TZ: "Asia/Shanghai"` |
-| 固定版本 | 镜像改成 `:0.28.0` |
+| 固定版本 | 镜像改成 `:0.30.0`，并删除/注释 `docker-updater` 服务以免被自动替换 |
 | 保护红果同步凭据 | 可选在 compose 的 `environment` 直接设置 `HG_ACCOUNT_KEY`（32 字节随机值的 64 位 hex 或 base64url）。未设置时首次启动在 `DATA_DIR` 生成 `account.key`（0600）。该服务端主密钥用于加密已连接红果账号的登录凭据，请随数据目录一并备份，不要提交到公开仓库；更换前先断开旧连接，密钥丢失或更换后旧密文无法解密，只能恢复原密钥或清除旧连接后重新扫码 |
 | 开启在线热更新 | 设置 → 系统设置；补丁源默认取镜像内 `UPDATE_REPO` 指向的 GitHub Releases |
 
 <details>
 <summary><b>完整环境变量</b>（点击展开）</summary>
+
+### Docker 镜像自动升级（仅 `docker-updater` 服务）
+
+| 变量 | 默认 | 说明 |
+| --- | --- | --- |
+| DOCKER_SOCKET | /var/run/docker.sock | 宿主机 Docker Engine Unix socket 路径；必须与更新器 `volumes` 的容器内目标路径一致 |
+| DOCKER_UPDATE_DISABLED | 0 | 设为 `1` 关闭检查（更新器保持空闲等待信号，不进入重启循环） |
+| DOCKER_UPDATE_CHECK_INTERVAL_MINUTES | 30 | 两次检查的间隔，1–10080 分钟 |
+| DOCKER_UPDATE_START_DELAY_SECONDS | 30 | 启动后首次检查延迟，0–3600 秒 |
+| DOCKER_UPDATE_HEALTH_TIMEOUT_SECONDS | 180 | 新容器等待 Docker `healthy` 的上限，5–1800 秒；超时回滚旧容器 |
+| DOCKER_UPDATE_STOP_TIMEOUT_SECONDS | 15 | 停止旧容器的优雅超时，1–120 秒 |
+| DOCKER_UPDATE_IMAGE | ghcr.io/kid941005/hongguo-web:latest | 要跟随的带标签镜像引用；会先拉取再比较镜像 ID，不支持 digest |
+| DOCKER_UPDATE_CONTAINER | hongguo-web | 被更新的主容器名；与 compose 的 `container_name` 一致 |
+| DOCKER_UPDATER_CONTAINER | hongguo-web-updater | 更新器自身容器名，用于自升级；与 compose 的 `container_name` 一致 |
+| DOCKER_UPDATE_NO_HEALTH_GRACE_SECONDS | 3 | 目标容器没有 Docker healthcheck 时，需持续 running 的观察秒数 |
+| DOCKER_UPDATE_REQUEST_TIMEOUT_MS | 15000 | Docker Engine API 单次请求/无响应超时；镜像拉取固定最长 180 秒无响应 |
+| DOCKER_UPDATE_POLL_MS | 1500 | 等待新容器健康状态的轮询间隔，10–60000 毫秒 |
+
+主应用 `hongguo-web` 不读取以上任何变量，也不需要挂载 Docker socket。
 
 ### 基础与访问
 
@@ -792,6 +834,7 @@ hongguo-web/
 ├─ server/
 │  ├─ start.mjs                     # 引导：物化运行层 → 加载 index（OTA 的可写层）
 │  ├─ updater.mjs                   # 轻量热更新：检查 / 校验 / 应用 / 回滚 / 恢复出厂
+│  ├─ docker-updater.mjs            # 可选独立服务：通过 Docker socket 自动升级镜像并回滚
 │  ├─ update-limits.mjs             # OTA 清单 / 归档体积上限（独立导出，兼容旧镜像引导）
 │  ├─ index.mjs                     # 入口：装配 provider + 源管理 + HTTP + 监控
 │  ├─ provider.mjs                  # 内置红果取流编排 + 熔断
@@ -866,6 +909,7 @@ hongguo-web/
 
 最新发布见 [Releases](https://github.com/kid941005/hongguo-web/releases)。main 对应 `:edge`；正式版本打 v* 标签，推送 `:版本号`，仅最高已发布版本额外推进 `:latest`（重跑旧 tag 不会让 `:latest` 倒退）。
 
+- **v0.30.0**：`compose.yaml` / `compose.host.yaml` 默认新增独立 `docker-updater` 服务，挂载 `/var/run/docker.sock:/var/run/docker.sock`，每 30 分钟检查 GHCR `:latest`，镜像 ID 变化时自动拉取并保留原配置重建主容器，等待健康检查通过后删除旧容器、失败恢复旧容器，并支持用新镜像一次性 helper 自升级；主应用本身仍非 root、只读且无 socket。完整出厂包本地构建默认停用自动跟随；源码构建/固定 digest 须移除更新器服务。`DOCKER_UPDATE_DISABLED=1` 可关闭更新器。版本号 `0.30.0`。
 - **v0.29.0**：内置红果下载支持单文件 1–8 路分块多线程；下载弹窗支持每任务指定 `DATA_DIR` 相对保存位置与线程数；合并完成的 NFO 改为记载短剧详情介绍并尝试保存本地封面、写入来源真实提供的补充元数据；合并成功后只保留唯一合集，无有效合集才保留分集；不再创建硬链接镜像/重复剧目录，NFO/封面/合集同在一个任务目录，旧版本镜像自动迁移清理。黄果 HGhubX 适配补全 Cookie Jar、多条 Set-Cookie 与逐跳请求头契约。星芽短剧改为每实例随机匿名设备并在账号禁用/签名失效时重登重试一次。版本号 `0.29.0`。
 - **v0.28.0**：每个正式 Release 在 OTA 补丁与清单之外新增完整出厂包 `hongguo-web-full-<版本>.tar.gz`，内含该版本全部 git 跟踪文件以及生成的 `release.json`、`compose.release.yaml`；解包后可用 `docker compose -f compose.yaml -f compose.release.yaml up -d --build` 本地构建带该版本 `APP_VERSION` 与出厂基线的镜像，历史每一版都可作为独立出厂版本。新增确定性归档生成器 `scripts/make-full-package.mjs`（版本/仓库/提交/路径校验、干净工作树门禁、无符号链接与路径穿越）与 `server/tests/p15-full-package.mjs`；CI tag 发布同时生成三项资产并全部纳入不可变校验。
 - **v0.27.0**：新增 HGhubX v1 单源 JSON 包直接导入与运行支持。`schemaVersion:1` 的 `{manifest,code}` 包可通过源管理粘贴或 HTTPS 地址安装，先校验并自检后保存为 `DATA_DIR/sources/<id>.json`；在独立受限子进程的 `worker_threads` + `vm` 中运行内联插件，提供同步/异步 `host.fetch`、HTTPS 来源白名单转发、持久 `host.storage`、`host.htmlQuery` 与 `host.crypto`（哈希、HMAC、AES、压缩、编码及 ECDH P-256 + HKDF），并将插件的 `home` / `category` / `search` / `detail` / `playback` 映射到现有目录与播放链路。支持 `.json` 源扫描、更新、自动更新开关、移除及源存储清理，网页源管理显示「HGhubX JSON 源」。新增 `server/tests/hghubx-runtime.test.mjs`；selftest 1253 assertions。当前覆盖核心目录与播放，`host.auth.token` 为空，未实现账号登录、Cookie Jar、浏览器渲染及 `decrypt` / `playlist` 扩展；真实在线验证通过 ffzyapi 包，其他公开包受上游超时未完成在线验证。

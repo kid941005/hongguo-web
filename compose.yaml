@@ -2,8 +2,10 @@
 #
 # 用法（二选一）：
 #   1) 用现成镜像（默认）：先把下面 TOKEN 改成自己的长随机口令，再 docker compose up -d
-#      每次 up 都会向仓库校验镜像摘要，有新发布就拉取，不会复用本机缓存的旧版本。
-#   2) 从源码构建：把下面 image: 与 pull_policy: 两行注释掉，取消 build: 的注释，然后 docker compose up -d --build
+#      每次 up 会向仓库校验镜像摘要；docker-updater 服务还会每 30 分钟检查 GHCR 最新发布，
+#      自动拉取、重建主容器并等待健康确认（支持失败回滚）。
+#   2) 从源码构建：把下面 image: 与 pull_policy: 两行注释掉，取消 build: 的注释，然后 docker compose up -d --build。
+#      同时必须删除或注释文件末尾的整个 docker-updater 服务，否则它会把本地构建替换成 GHCR 最新镜像。
 #
 # 所有配置都直接写在本文件里，改完执行 docker compose up -d 生效。
 # 常用命令： docker compose logs -f   /   docker compose down（保留数据）
@@ -142,3 +144,53 @@ services:
       - no-new-privileges:true
     cap_drop:
       - ALL
+
+  # ---------- 镜像自动更新器（独立最小权限服务）----------
+  # Docker socket 等价于宿主机 root，因此不挂给主应用，而是交给这个独立服务：
+  # 它不挂数据卷、不监听端口、不访问网络，只读根文件系统，只调用 Docker Engine API。
+  # 每 30 分钟拉取一次主应用镜像；镜像 ID 变化时保留全部挂载/端口/环境变量重建主容器，
+  # 等新容器 Docker 健康检查通过才删除旧容器；失败自动恢复旧容器。
+  # 主容器升级成功后，更新器也会用新镜像里的一次性 helper 自动替换自身。
+  # 安全提示：能访问 docker.sock 的容器等同于拥有宿主机 root 权限。不要把它改挂给主应用，
+  # 不要把 socket 暴露到网络，也不要给不可信的人修改本文件或 Docker 守护进程的权限。
+  # 从源码构建/本地开发时请删除或注释本服务，否则它会把你的本地构建替换成 GHCR 最新镜像。
+  docker-updater:
+    image: ghcr.io/kid941005/hongguo-web:latest
+    pull_policy: always
+    container_name: hongguo-web-updater
+    entrypoint: ["node", "/app/server/docker-updater.mjs"]
+    # 官方镜像自带访问 8787 的主应用健康检查；更新器不监听端口，继承它会被误判 unhealthy 导致自更新回滚。
+    healthcheck:
+      disable: true
+    # 仅用于打开宿主机 Docker socket（root 属主/属组因宿主而异）；移除全部 Linux capabilities 后只补回打开 socket 权限所需的 DAC_OVERRIDE。
+    user: "0:0"
+    network_mode: none
+    environment:
+      TZ: "Asia/Shanghai"
+      DOCKER_SOCKET: "/var/run/docker.sock"
+      DOCKER_UPDATE_CONTAINER: "hongguo-web"
+      DOCKER_UPDATER_CONTAINER: "hongguo-web-updater"
+      DOCKER_UPDATE_IMAGE: "ghcr.io/kid941005/hongguo-web:latest"
+      DOCKER_UPDATE_CHECK_INTERVAL_MINUTES: "30"  # 两次检查间隔（分钟），最小 1
+      DOCKER_UPDATE_START_DELAY_SECONDS: "30"    # 启动后首次检查延迟（秒），避免与启动竞争
+      DOCKER_UPDATE_HEALTH_TIMEOUT_SECONDS: "180" # 新容器等待 Docker 健康检查通过的上限（秒）
+      DOCKER_UPDATE_STOP_TIMEOUT_SECONDS: "15"   # 优雅停止旧容器的超时（秒）
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    cap_add:
+      - DAC_OVERRIDE
+    restart: unless-stopped
+    # 一次升级最多含 180 秒健康确认与 15 秒优雅停止；给足退出时间，避免 SIGTERM 后的交接窗口被默认 10 秒强杀。
+    stop_grace_period: 4m
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
