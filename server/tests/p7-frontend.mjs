@@ -762,7 +762,7 @@ await test('P7-FE-13 下载弹窗与提交：提示集数/范围/合并默认值
   rt.ctx.openDownloadModal();
   assert.equal(els.downloadModal.classList.contains('hidden'), false);
   assert.equal(els.dlTitle.textContent, '下载 · 剧A');
-  assert.equal(els.dlHint.textContent, '共 5 集，下载在服务端后台进行，保存到 NAS 挂载的数据目录；关闭页面不影响进度。');
+  assert.equal(els.dlHint.textContent, '共 5 集，下载在服务端后台进行，保存到已配置的下载目录（默认 data/downloads）；关闭页面不影响进度。');
   assert.equal(els.dlScopeAll.textContent, '全集（5 集）');
   assert.equal(els.dlScopeOne.textContent, '仅当前集（第 51 集）');
   assert.equal(els.dlMerge.checked, true);
@@ -1499,6 +1499,7 @@ await test('P7-FE-25 静态检查：sw.js 含正向白名单与 Range 放行；s
 await test('P7-FE-26 下载设置响应乱序：只接受最后发出的设置 GET，保存期间旧 GET 与保存后的刷新不覆盖新值', async () => {
   const makeEl = () => ({ value: '', checked: false, textContent: '' });
   const els = { dlSubdir: makeEl(), dlNfo: makeEl(), dlNfoDir: makeEl(), dlDirResolved: makeEl(), dlDirHint: makeEl(), dlDefaultThreads: makeEl(), dlThreads: makeEl(), dlSaveSubdir: makeEl() };
+  els.dlHint = makeEl(); els.downloadModal = { classList: makeClassList('hidden') };
   els.dlDefaultThreads.value = '4';
   els.dlSaveSubdir.dataset = {};
   const store = new Map([['hg_dl_threads', '2']]);
@@ -1536,6 +1537,15 @@ await test('P7-FE-26 下载设置响应乱序：只接受最后发出的设置 G
   pendingGets[3]({ dir: '/data/saving', subdir: 'saving', nfo: true, threads: 8, nfoDir: '/data/media-library' }); await flush();
   assert.equal(els.dlSubdir.value, 'saving'); assert.ok(toasts.includes('下载设置已保存'));
   assert.equal(els.dlThreads.value, '8', '迟到的设置 GET 同样回显服务端默认线程');
+  // 新会话直接点下载时，弹窗先显示占位提示；服务端设置返回后，若弹窗仍打开必须更新为实际保存目录。
+  assert.equal(els.dlHint.textContent, '', '关闭的下载弹窗不被设置加载改写');
+  els.downloadModal.classList.remove('hidden');
+  ctx.state = { detail: {} }; ctx.currentLine = () => ({ episodes: [1, 2, 3, 4] });
+  ctx.applyDlSettings({ dir: '/mnt/external/show', subdir: '/mnt/external/show', nfo: true, threads: 8 });
+  assert.equal(els.dlHint.textContent, '共 4 集，下载在服务端后台进行，保存到 /mnt/external/show；关闭页面不影响进度。');
+  els.downloadModal.classList.add('hidden');
+  ctx.applyDlSettings({ dir: '/mnt/external/later', subdir: '/mnt/external/later', nfo: true, threads: 8 });
+  assert.ok(els.dlHint.textContent.includes('/mnt/external/show') && !els.dlHint.textContent.includes('/mnt/external/later'), '关闭后迟到的设置不得改写弹窗提示');
 });
 
 await test('P7-FE-27 手动生成 NFO 忙碌反馈：立即禁用按钮并显示生成中，重复点击不再发请求，完成后恢复可操作', async () => {

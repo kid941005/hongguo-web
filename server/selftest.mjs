@@ -1768,7 +1768,7 @@ section("下载模块接线");
   eq(typeof manager.getSettings, "function", "下载管理器提供目录设置读取");
   eq(typeof manager.setSettings, "function", "下载管理器提供目录设置保存");
   eq(manager.getSettings().subdir, "downloads", "默认保存目录为 downloads");
-  await rejects(manager.setSettings({ subdir: "../逃逸" }), /目录名无效/, "拒绝 ../ 逃逸的保存目录");
+  await rejects(manager.setSettings({ subdir: "../逃逸" }), /保存目录无效/, "拒绝 ../ 逃逸的保存目录");
   const moved = await manager.setSettings({ subdir: "短剧/红果" });
   ok(moved.dir.endsWith("短剧") || moved.dir.endsWith("红果"), "自定义多级保存目录生效", moved.dir);
   eq(manager.getSettings().subdir, "短剧/红果", "保存目录按子路径记录");

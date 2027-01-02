@@ -34,16 +34,29 @@ function safeName(value, fallback = "download") {
   return text || fallback;
 }
 
-// 保存目录：相对 DATA_DIR 的子路径（NAS 上的挂载目录），不允许 ../ 逃逸。
-function normalizeSubdir(value) {
-  const given = String(value == null ? "" : value).trim();
-  // 只接受相对 DATA_DIR 的子路径。POSIX 根、Windows 盘符与 UNC 一律拒绝，而不是悄悄剥掉前导斜杠后改写位置。
-  if (/^(?:[\\/]|[A-Za-z]:)/.test(given)) return null;
+// 保存位置：相对 DATA_DIR 的子路径，或容器内的绝对路径（须位于配置的挂载根内，见 createDownloads）。
+// 这里只处理语法；绝对路径是否获准由 resolveDownloadLocation 按运行期挂载配置与真实路径判定。
+function normalizeLocationSyntax(value) {
+  if (typeof value !== "string") return null;
+  const given = value.trim();
   const raw = given.replace(/\\/g, "/");
-  if (!raw) return "downloads";
+  if (/[\u0000-\u001f\u007f]/.test(raw)) return null;
+  if (!raw) return { kind: "relative", value: "downloads" };
+  if (raw.startsWith("//")) return null; // UNC / 网络共享不由本进程解析凭证，避免误写宿主位置。
+  if (/^[A-Za-z]:/.test(raw)) {
+    if (process.platform !== "win32" || !/^[A-Za-z]:\//.test(raw)) return null;
+    if (raw.split("/").some((part) => part === "..") || raw.length > 1024) return null;
+    const abs = path.resolve(raw);
+    return abs === path.parse(abs).root ? null : { kind: "absolute", value: abs };
+  }
+  if (raw.startsWith("/")) {
+    if (raw.split("/").some((part) => part === "..") || raw.length > 1024) return null;
+    const abs = path.resolve(raw);
+    return abs === path.parse(abs).root ? null : { kind: "absolute", value: abs };
+  }
   const parts = raw.split("/").filter((part) => part && part !== ".");
-  if (!parts.length || parts.some((part) => part === ".." || /[\u0000-\u001f\u007f]/.test(part))) return null;
-  return parts.join("/").slice(0, 120);
+  if (!parts.length || parts.some((part) => part === "..")) return null;
+  return { kind: "relative", value: parts.join("/").slice(0, 120) };
 }
 
 // child 是否严格位于 parent 目录之内（不含 parent 自身）。
@@ -58,6 +71,7 @@ function isPathInside(parent, child) {
   const rel = path.relative(comparablePath(parent), comparablePath(child));
   return !!rel && rel !== ".." && !rel.startsWith(".." + path.sep) && !path.isAbsolute(rel);
 }
+function isSameOrInside(parent, child) { return samePath(parent, child) || isPathInside(parent, child); }
 // 对已存在的最深祖先做 realpath 后拼回其余部分，用于检查尚未创建的目录是否经符号链接指向别处。
 function canonicalPathSync(value) {
   let current = path.resolve(value);
@@ -69,6 +83,26 @@ function canonicalPathSync(value) {
     tail.push(path.basename(current));
     current = parent;
   }
+}
+// 检查词法路径中每个已存在分量是否为符号链接/目录联接。realpath 会把链接解析成普通目标；
+// 只看解析后目录会误把 DATA_DIR 内的链接根当成安全目录，所以创建/读取设置前必须保留这一层证据。
+// 8.3 短名与大小写别名不是链接：lstat 可见为普通目录，随后仍用 realpath 规范为真实长路径。
+function hasSymlinkComponent(absPath) {
+  try {
+    const full = path.resolve(absPath);
+    const root = path.parse(full).root;
+    const rel = path.relative(root, full);
+    if (!rel || rel === ".." || rel.startsWith(".." + path.sep) || path.isAbsolute(rel)) return false;
+    let current = root;
+    for (const part of rel.split(path.sep)) {
+      current = path.join(current, part);
+      let stat;
+      try { stat = fs.lstatSync(current); }
+      catch (error) { if (error && (error.code === "ENOENT" || error.code === "ENOTDIR")) return false; return true; }
+      if (stat.isSymbolicLink()) return true;
+    }
+    return false;
+  } catch { return true; }
 }
 const DOWNLOAD_ROOT_MARKER = ".hongguo-downloads-root";
 const DOWNLOAD_ROOT_MARKER_TEXT = "hongguo-web managed downloads root v2\n";
@@ -193,7 +227,17 @@ export function createDownloads({
   // 测试可注入假子进程；缺省走真实 spawn，生产行为不变。
   spawn: spawnProcess = spawn,
 }) {
-  const dataRoot = path.resolve(dataDir);
+  // DATA_DIR 自身也可能通过目录联接、符号链接或 Windows 8.3 短名传入。统一用真实长路径，
+  // 后续所有内部路径比较、任务状态与新建根事务都在同一命名空间里，避免把内部根误判成外部路径。
+  const dataRoot = canonicalPathSync(path.resolve(dataDir));
+  // 旧版曾允许 DATA_DIR 以目录联接或 Windows 8.3 短名启动，并把该别名写入任务/根记录。
+  // 升级到真实路径命名空间后，仅把真实落点仍在 DATA_DIR 内的旧记录归一回这里；
+  // 这是记录迁移，不是授权：根标记、任务归属标记和全部边界检查仍会逐项复核。
+  function canonicalInternalAlias(candidate) {
+    const lexical = path.resolve(dataRoot, candidate);
+    const canonical = canonicalPathSync(lexical);
+    return isPathInside(dataRoot, canonical) ? canonical : lexical;
+  }
   // 默认线程数可由 /api/downloads/settings 持久化；环境变量只决定新数据卷的初值。
   let defaultThreads = DEFAULT_THREADS;
   // 任务状态固定放 DATA_DIR/downloads，避免改保存目录后历史任务丢失；实际文件放可配置子目录。
@@ -216,13 +260,68 @@ export function createDownloads({
   // 设 DOWNLOAD_MERGE_COMPAT=0 可恢复旧行为：不一致时跳过合并并保留每集文件。
   const mergeCompat = !/^(0|false|no|off)$/i.test(String(process.env.DOWNLOAD_MERGE_COMPAT ?? "1").trim());
 
-  // 任务目录必须是 DATA_DIR 之内、不是状态目录本身或其祖先、也不与媒体库重叠，并且必须是某个受信下载根的直接子目录。
+  // 容器内挂载目录白名单。只有管理员在 DOWNLOAD_ROOTS（或绝对 DOWNLOAD_DIR）明确配置、且当前真实存在的挂载根才可写。
+  // 它们不是 DATA_DIR 的别名：状态仍保存在 DATA_DIR，下载成品与 NFO/封面直接落在任务自己的挂载目录。
+  const allowedExternalRoots = new Set();
+  function allowedExternalRootFor(dir) {
+    const canonical = canonicalPathSync(dir);
+    for (const root of allowedExternalRoots) if (isSameOrInside(root, canonical)) return root;
+    return "";
+  }
+  function inspectMountRoot(value) {
+    const syntax = normalizeLocationSyntax(value);
+    if (!syntax || syntax.kind !== "absolute") return "";
+    const abs = syntax.value;
+    try {
+      const stat = fs.lstatSync(abs);
+      if (stat.isSymbolicLink() || !stat.isDirectory()) return "";
+      const real = fs.realpathSync.native(abs);
+      if (!samePath(abs, real) || samePath(abs, path.parse(abs).root)) return "";
+      // 挂载根不能是 DATA_DIR/状态/NFO 目录的自身或祖先/后代；否则任务清理会碰到服务状态或媒体库。
+      if (pathsOverlap(real, dataRoot) || pathsOverlap(real, stateDir) || pathsOverlap(real, libraryRoot)) return "";
+      return real;
+    } catch { return ""; }
+  }
+  // 解析保存位置并给出规范形式。普通相对路径仍在 DATA_DIR 内；绝对路径只有在已配置的挂载根内才有效。
+  // 不创建目录、不写设置；供保存设置、单次下载、读回设置共用，绝不信任请求里的绝对路径。
+  function resolveDownloadLocation(value) {
+    const syntax = normalizeLocationSyntax(value);
+    if (!syntax) return null;
+    if (syntax.kind === "relative") {
+      const lexical = path.join(dataRoot, syntax.value);
+      if (hasSymlinkComponent(lexical)) return null;
+      return { location: syntax.value, abs: canonicalPathSync(lexical), external: false };
+    }
+    const lexicalAbs = path.resolve(syntax.value);
+    if (hasSymlinkComponent(lexicalAbs)) return null;
+    const canonical = canonicalPathSync(lexicalAbs);
+    const realData = canonicalPathSync(dataRoot);
+    if (isPathInside(realData, canonical)) {
+      // 指向 DATA_DIR 内部的绝对写法继续使用内部相对布局，避免同一目录出现两种任务形态。
+      const rel = path.relative(realData, canonical).split(path.sep).join("/");
+      if (!rel || rel === ".." || rel.startsWith("../")) return null;
+      return { location: rel, abs: canonical, external: false };
+    }
+    if (!allowedExternalRootFor(canonical)) return null;
+    if (pathsOverlap(canonical, realData) || pathsOverlap(canonical, stateDir) || pathsOverlap(canonical, libraryRoot)) return null;
+    return { location: canonical, abs: canonical, external: true };
+  }
+  // 任务目录必须是 DATA_DIR 之内或获准挂载根之内、不是状态目录本身或其祖先、也不与媒体库重叠，并且必须是某个受信下载根的直接子目录。
   function isSafeTaskDir(dir) {
     if (typeof dir !== "string" || !dir) return false;
     const abs = path.resolve(dataRoot, dir);
-    if (!isPathInside(dataRoot, abs)) return false;
-    if (samePath(abs, stateDir) || isPathInside(abs, stateDir)) return false;
-    if (pathsOverlap(abs, libraryRoot)) return false;
+    const realData = canonicalPathSync(dataRoot);
+    if (isPathInside(dataRoot, abs)) {
+      const canonical = canonicalPathSync(abs);
+      if (!isPathInside(realData, canonical)) return false;
+      if (samePath(abs, stateDir) || isPathInside(abs, stateDir)) return false;
+      if (pathsOverlap(abs, libraryRoot) || pathsOverlap(canonical, libraryRoot)) return false;
+    } else {
+      // 外部任务只存规范真实路径；即使状态文件被篡改写成链接别名也不会通过。
+      const canonical = canonicalPathSync(abs);
+      if (!samePath(abs, canonical) || !allowedExternalRootFor(canonical)) return false;
+      if (pathsOverlap(canonical, realData) || pathsOverlap(canonical, stateDir) || pathsOverlap(canonical, libraryRoot)) return false;
+    }
     const parent = comparablePath(path.dirname(abs));
     for (const root of downloadRoots) if (comparablePath(root) === parent) return true;
     return false;
@@ -230,12 +329,23 @@ export function createDownloads({
   function isSafeRootPath(dir) {
     if (typeof dir !== "string" || !dir) return false;
     const abs = path.resolve(dataRoot, dir);
-    if (!isPathInside(dataRoot, abs)) return false;
-    if (samePath(abs, stateDir) || isPathInside(abs, stateDir)) return false;
-    if (pathsOverlap(abs, libraryRoot)) return false;
-    return true;
+    const realData = canonicalPathSync(dataRoot);
+    if (isPathInside(dataRoot, abs)) {
+      if (samePath(abs, stateDir) || isPathInside(abs, stateDir)) return false;
+      const canonical = canonicalPathSync(abs);
+      return isPathInside(realData, canonical) && !pathsOverlap(abs, libraryRoot) && !pathsOverlap(canonical, libraryRoot);
+    }
+    const canonical = canonicalPathSync(abs);
+    if (!samePath(abs, canonical) || !allowedExternalRootFor(canonical)) return false;
+    return !pathsOverlap(canonical, realData) && !pathsOverlap(canonical, stateDir) && !pathsOverlap(canonical, libraryRoot);
   }
-  async function ensureRootDir(dir) {
+  function ensureRootDir(dir) {
+    // 事务键使用真实长路径：Windows 8.3 短名、大小写别名和目录联接不能各自拿到一把锁。
+    // canonicalPathSync 对尚未创建的尾部保留名称，父级已存在时会解析 realpath。
+    const key = comparablePath(canonicalPathSync(path.resolve(dataRoot, dir)));
+    return withRootSetupLock(key, () => ensureRootDirLocked(dir));
+  }
+  async function ensureRootDirLocked(dir) {
     // 下载根必须是任务目录的父级，绝不能是已有任务目录本身或其子目录：否则删除该根下新任务会递归删掉别的任务成品。
     const footprint = (value) => [comparablePath(path.resolve(value)), comparablePath(canonicalPathSync(value))];
     const insideTask = (candidate) => Array.from(tasks.values()).some((task) => {
@@ -243,15 +353,23 @@ export function createDownloads({
       const taskPaths = footprint(task.dir);
       return footprint(candidate).some((dir) => taskPaths.some((owned) => samePath(owned, dir) || isPathInside(owned, dir)));
     });
-    const absDir = path.resolve(dataRoot, dir);
-    // 所有拒绝条件都必须在创建目录之前检查：失败的 create/settings 请求不能留下空目录或标记。
-    if (!isPathInside(dataRoot, absDir)) throw new Error("下载根目录越出数据目录");
-    if (insideTask(absDir)) throw new Error("下载根目录不能是已有任务目录或其子目录");
+    // 统一使用规范真实路径执行 mkdir、写标记和回滚；短名别名也落到同一个目录与事务键。
+    const absDir = canonicalPathSync(path.resolve(dataRoot, dir));
+    const internal = isPathInside(dataRoot, absDir) || samePath(dataRoot, absDir);
     const realData = await fsp.realpath(dataRoot);
     const canonicalDir = canonicalPathSync(absDir);
-    if (!isPathInside(realData, canonicalDir)) throw new Error("下载根目录越出数据目录");
-    if (pathsOverlap(canonicalDir, libraryRoot)) throw new Error("下载根目录不能与媒体库重叠");
-    if (insideTask(canonicalDir)) throw new Error("下载根目录不能是已有任务目录或其子目录");
+    // 所有拒绝条件都必须在创建目录之前检查：失败的 create/settings 请求不能留下空目录或标记。
+    if (internal) {
+      if (!isPathInside(dataRoot, absDir)) throw new Error("下载根目录越出数据目录");
+      if (insideTask(absDir)) throw new Error("下载根目录不能是已有任务目录或其子目录");
+      if (!isPathInside(realData, canonicalDir)) throw new Error("下载根目录越出数据目录");
+      if (pathsOverlap(canonicalDir, libraryRoot)) throw new Error("下载根目录不能与媒体库重叠");
+      if (insideTask(canonicalDir)) throw new Error("下载根目录不能是已有任务目录或其子目录");
+    } else {
+      if (!samePath(absDir, canonicalDir) || !allowedExternalRootFor(canonicalDir)) throw new Error("下载根目录必须位于 DATA_DIR 内或 DOWNLOAD_ROOTS 配置的挂载目录内");
+      if (insideTask(absDir)) throw new Error("下载根目录不能是已有任务目录或其子目录");
+      if (pathsOverlap(canonicalDir, dataRoot) || pathsOverlap(canonicalDir, stateDir) || pathsOverlap(canonicalDir, libraryRoot)) throw new Error("下载根目录不能与数据目录、状态目录或媒体库重叠");
+    }
     const createdDirs = [];
     let markerWritten = false;
     try {
@@ -270,9 +388,15 @@ export function createDownloads({
       }
       if (stat.isSymbolicLink() || !stat.isDirectory()) throw new Error("下载根目录不能是符号链接或普通文件");
       const realDir = await fsp.realpath(absDir);
-      if (!isPathInside(realData, realDir)) throw new Error("下载根目录越出数据目录");
-      if (pathsOverlap(realDir, libraryRoot)) throw new Error("下载根目录不能与媒体库重叠");
-      if (insideTask(realDir)) throw new Error("下载根目录不能是已有任务目录或其子目录");
+      if (internal) {
+        if (!isPathInside(realData, realDir)) throw new Error("下载根目录越出数据目录");
+        if (pathsOverlap(realDir, libraryRoot)) throw new Error("下载根目录不能与媒体库重叠");
+        if (insideTask(realDir)) throw new Error("下载根目录不能是已有任务目录或其子目录");
+      } else {
+        if (!samePath(realDir, absDir) || !samePath(realDir, canonicalDir) || !allowedExternalRootFor(realDir)) throw new Error("挂载下载根的真实路径发生了变化或越出允许目录");
+        if (pathsOverlap(realDir, dataRoot) || pathsOverlap(realDir, stateDir) || pathsOverlap(realDir, libraryRoot)) throw new Error("下载根目录不能与数据目录、状态目录或媒体库重叠");
+        if (insideTask(realDir)) throw new Error("下载根目录不能是已有任务目录或其子目录");
+      }
       const marker = path.join(absDir, DOWNLOAD_ROOT_MARKER);
       const markerStat = await lstatOrNull(marker);
       if (!markerStat) {
@@ -280,7 +404,38 @@ export function createDownloads({
         markerWritten = true;
       } else if (markerStat.isSymbolicLink() || !markerStat.isFile()) throw new Error("下载根目录标记不合法");
       else if ((await fsp.readFile(marker, "utf8")) !== DOWNLOAD_ROOT_MARKER_TEXT) throw new Error("下载根目录标记不匹配");
-      downloadRoots.add(absDir);
+      // Windows 下同一目录可能以不同大小写或 8.3 短名到达。共享事务和根集合必须与 withRootSetupLock
+      // 使用同一个真实路径键，否则一个别名回滚时会删掉另一个同根请求刚提交的目录标记。
+      const rootKey = comparablePath(absDir);
+      let shared = pendingRootCreations.get(rootKey);
+      if (!shared) {
+        shared = { users: 0, committed: false, markerWritten: false, createdDirs: [], addedRoot: false };
+        pendingRootCreations.set(rootKey, shared);
+      }
+      if (markerWritten) shared.markerWritten = true;
+      if (createdDirs.length) shared.createdDirs = createdDirs;
+      if (!Array.from(downloadRoots).some((root) => comparablePath(root) === rootKey)) { downloadRoots.add(absDir); shared.addedRoot = true; }
+      shared.users += 1;
+      let settled = false;
+      const finish = () => {
+        if (settled) return false;
+        settled = true;
+        shared.users -= 1;
+        return shared.users === 0;
+      };
+      return {
+        // 设置/任务已经成功落盘：这个根是有效配置或受管任务的位置，失败的其他并发请求不得回收它。
+        commit() { finish(); shared.committed = true; if (shared.users === 0) pendingRootCreations.delete(rootKey); },
+        rollback: () => withRootSetupLock(rootKey, async () => {
+          // 与同根的创建/提交串行：最后一个失败请求回收目录和标记时，新请求不能加入旧 generation。
+          if (!finish()) return;
+          pendingRootCreations.delete(rootKey);
+          if (shared.committed) return;
+          if (shared.markerWritten) await fsp.unlink(path.join(absDir, DOWNLOAD_ROOT_MARKER)).catch(() => {});
+          for (const created of shared.createdDirs) await fsp.rmdir(created).catch(() => {});
+          if (shared.addedRoot) for (const root of Array.from(downloadRoots)) if (comparablePath(root) === rootKey) downloadRoots.delete(root);
+        }),
+      };
     } catch (error) {
       if (markerWritten) await fsp.unlink(path.join(absDir, DOWNLOAD_ROOT_MARKER)).catch(() => {});
       for (const created of createdDirs) await fsp.rmdir(created).catch(() => {});
@@ -303,14 +458,42 @@ export function createDownloads({
   // NFO 媒体库固定放在数据卷内独立的 media-library 目录：与下载目录同文件系统才能硬链接（不占额外空间），
   // 同时避开原始分集与合并长视频，防止 Emby / 飞牛把同一集识别两遍。可用 DOWNLOAD_NFO=0 改默认值。
   const libraryRoot = mediaLibraryRoot(dataRoot);
-  let defaultSubdir = normalizeSubdir(process.env.DOWNLOAD_DIR || "downloads") || "downloads";
+  // 先登记显式允许的挂载根。路径必须此刻就存在；容器启动时挂载尚未就绪不会延迟猜测，配置错误记日志并拒绝。
+  for (const entry of String(process.env.DOWNLOAD_ROOTS || "").split(/[,;\r\n]+/)) {
+    const value = entry.trim();
+    if (!value) continue;
+    const real = inspectMountRoot(value);
+    if (real) allowedExternalRoots.add(real);
+    else log(JSON.stringify({ event: "downloads_root_rejected", reason: "not_existing_plain_canonical_dir_or_overlaps_data" }));
+  }
+  let defaultSubdir = "downloads";
+  const configuredDefault = String(process.env.DOWNLOAD_DIR ?? "downloads").trim() || "downloads";
+  const defaultSyntax = normalizeLocationSyntax(configuredDefault);
+  if (defaultSyntax && defaultSyntax.kind === "relative") defaultSubdir = defaultSyntax.value;
+  else if (defaultSyntax) {
+    const lexical = defaultSyntax.value;
+    const canonical = canonicalPathSync(lexical);
+    // 以真实落点判断是否属于 DATA_DIR；Windows 8.3 短名的绝对写法仍是内部路径，
+    // 交由统一的保存位置校验规范为相对目录（内部目录联接仍会被拒绝）。
+    if (isPathInside(dataRoot, canonical)) {
+      const internal = resolveDownloadLocation(configuredDefault);
+      if (internal && !internal.external) defaultSubdir = internal.location;
+      else log(JSON.stringify({ event: "downloads_default_dir_rejected", reason: "invalid_internal_path" }));
+    } else {
+      // 绝对 DOWNLOAD_DIR 是管理员显式指定的挂载位置，也作为允许根（无需重复写进 DOWNLOAD_ROOTS）。
+      const real = inspectMountRoot(lexical);
+      if (real) { allowedExternalRoots.add(real); defaultSubdir = real; }
+      else log(JSON.stringify({ event: "downloads_default_dir_rejected", reason: "invalid_or_unconfigured_mount" }));
+    }
+  } else if (process.env.DOWNLOAD_DIR) log(JSON.stringify({ event: "downloads_default_dir_rejected", reason: "invalid_syntax" }));
   // RUN 环境的默认目录也必须校验（含真实路径与大小写）：重叠会把另一套写入误当成本任务的下载目录删除。
-  if (pathsOverlap(path.join(dataRoot, defaultSubdir), libraryRoot) || !isPathInside(canonicalPathSync(dataRoot), canonicalPathSync(path.join(dataRoot, defaultSubdir)))) {
+  const defaultResolved = resolveDownloadLocation(defaultSubdir);
+  if (!defaultResolved || (!defaultResolved.external && (pathsOverlap(defaultResolved.abs, libraryRoot) || !isPathInside(canonicalPathSync(dataRoot), canonicalPathSync(defaultResolved.abs))))) {
     log(JSON.stringify({ event: "downloads_default_dir_rejected", reason: "overlaps_library_or_outside_data" }));
     defaultSubdir = "downloads";
   }
   let subdir = defaultSubdir;
-  let rootDir = path.join(dataRoot, subdir);
+  let rootDir = (resolveDownloadLocation(subdir) || { abs: path.join(dataRoot, "downloads") }).abs;
   // 只有本服务写入过根标记的真实下载根才可作为任务目录父级；tasks.json 篡改不能把任意 DATA_DIR 目录变成删除目标。
   const downloadRoots = new Set();
   let settingsQueue = Promise.resolve();
@@ -318,11 +501,30 @@ export function createDownloads({
   // seriesKey -> { folder }：一部剧在媒体库里的固定目录名；保存在 tasks.json 顶层，删除/重试后可找回并清理。
   const librarySeries = new Map();
   const libraryLocks = new Map();
+  // 同一次启动内对同一新建根的请求共享生命周期：所有请求失败才回收，任一请求成功落盘后根永久保留。
+  const pendingRootCreations = new Map();
+  const rootSetupLocks = new Map();
+  // 只串行同一根的目录/标记事务；不锁整个下载或其它根。锁在返回句柄前释放，提交/回滚是独立短事务。
+  async function withRootSetupLock(key, fn) {
+    const previous = rootSetupLocks.get(key) || Promise.resolve();
+    let release;
+    const gate = new Promise((resolve) => { release = resolve; });
+    const tail = previous.catch(() => {}).then(() => gate);
+    rootSetupLocks.set(key, tail);
+    await previous.catch(() => {});
+    try { return await fn(); }
+    finally {
+      release();
+      if (rootSetupLocks.get(key) === tail) rootSetupLocks.delete(key);
+    }
+  }
   const tasks = new Map();
   let queue = [];
   let running = 0;
   let loaded = false;
   let loadPromise = null;
+  // 暂不可用的外部挂载任务：原样保存在 DATA_DIR 状态中，不接入 tasks，也不能被读写/清理，直到挂载恢复并重启。
+  let deferredMountTasks = [];
   let saveTimer = null;
   let lastSaveAt = 0;
   let saveSeq = 0;
@@ -357,19 +559,25 @@ export function createDownloads({
       return (await fsp.readFile(marker, "utf8")) === DOWNLOAD_ROOT_MARKER_TEXT;
     } catch { return false; }
   }
-  // 只恢复由本服务写过标记、仍是真实非链接目录且位于数据卷内/媒体库外的历史下载根。
+  // 只恢复由本服务写过标记、仍是真实非链接目录且位于数据卷或当前允许挂载根内的历史下载根。
   // 切换保存目录后旧任务目录仍是其历史根的合法直接子目录；不能因当前 rootDir 已改变就丢弃旧任务。
-  async function restoreDownloadRoot(candidate) {
+async function restoreDownloadRoot(candidate) {
     if (typeof candidate !== "string" || !candidate || candidate.length > 4096) throw new Error("root_path_invalid");
-    const abs = path.resolve(dataRoot, candidate);
+    const abs = canonicalInternalAlias(candidate);
     // 默认根恰为状态目录 data/downloads（标记与归属文件并存是既有布局）；只对它放行，其它状态目录/嵌套路径仍禁止。
     if (!samePath(abs, stateDir) && !isSafeRootPath(abs)) throw new Error("root_outside_or_overlaps");
     const stat = await lstatOrNull(abs);
     if (!stat || stat.isSymbolicLink() || !stat.isDirectory()) throw new Error("root_not_plain_directory");
     const realData = await fsp.realpath(dataRoot);
     const realDir = await fsp.realpath(abs);
-    if (!isPathInside(realData, realDir)) throw new Error("root_realpath_outside_data");
-    if (pathsOverlap(realDir, libraryRoot)) throw new Error("root_overlaps_library");
+    if (isPathInside(dataRoot, abs)) {
+      if (!isPathInside(realData, realDir)) throw new Error("root_realpath_outside_data");
+      if (pathsOverlap(realDir, libraryRoot)) throw new Error("root_overlaps_library");
+    } else {
+      // 挂载被移除或路径变成别名后不恢复它；保留磁盘文件，但不再给它删除/写入权限。
+      if (!samePath(abs, realDir) || !allowedExternalRootFor(realDir)) throw new Error("root_mount_not_allowed");
+      if (pathsOverlap(realDir, realData) || pathsOverlap(realDir, stateDir) || pathsOverlap(realDir, libraryRoot)) throw new Error("root_overlaps_data");
+    }
     if (!(await rootHasMarker(abs))) throw new Error("root_marker_invalid");
     if (!Array.from(downloadRoots).some((root) => samePath(root, abs))) downloadRoots.add(abs);
   }
@@ -400,8 +608,14 @@ export function createDownloads({
       const realDir = await fsp.realpath(dir);
       if (!isPathInside(realParent, realDir) || !samePath(path.dirname(realDir), realParent)) return "";
       const realData = await fsp.realpath(dataRoot);
-      if (!isPathInside(realData, realDir)) return "";
-      if (pathsOverlap(realDir, libraryRoot)) return "";
+      if (isPathInside(dataRoot, dir)) {
+        if (!isPathInside(realData, realDir)) return "";
+        if (pathsOverlap(realDir, libraryRoot)) return "";
+      } else {
+        // 外部任务目录本身必须是挂载根下的真实路径（非链接别名），且真实父子关系已在上方确认。
+        if (!samePath(realDir, dir) || !samePath(realDir, canonicalPathSync(dir)) || !allowedExternalRootFor(realDir)) return "";
+        if (pathsOverlap(realDir, realData) || pathsOverlap(realDir, stateDir) || pathsOverlap(realDir, libraryRoot)) return "";
+      }
       const validMarker = async (name, text) => {
         const marker = path.join(realDir, name);
         const stat = await lstatOrNull(marker);
@@ -479,33 +693,40 @@ export function createDownloads({
 
   async function ensureRoot() {
     await fsp.mkdir(stateDir, { recursive: true });
-    await ensureRootDir(rootDir);
+    const rootHandle = await ensureRootDir(rootDir);
+    rootHandle.commit();
   }
 
   function readSettings() {
     subdir = defaultSubdir;
     try {
       const parsed = JSON.parse(fs.readFileSync(settingsFile, "utf8"));
-      const saved = normalizeSubdir(parsed && parsed.subdir);
-      // 设置文件按不可信输入校验：目录须真实位于数据目录内且不与 NFO 媒体库重叠，防两套写盘逻辑互相清理或跨出数据卷。
-      if (saved) {
-        const candidate = path.join(dataRoot, saved);
+      const resolved = parsed && parsed.subdir !== undefined ? resolveDownloadLocation(parsed.subdir) : null;
+      // 设置文件按不可信输入复核：外部保存位置必须仍在本次启动获准的挂载根内且真实存在；不存在的挂载不能创建替代目录。
+      let accepted = false;
+      if (resolved) {
+        const candidate = resolved.abs;
         const realData = canonicalPathSync(dataRoot);
-        const realCandidate = canonicalPathSync(candidate);
-        // 保存过的根若已变成链接/联接或普通文件，必须拒绝并回退安全默认，不能让后续 load 在后台静默失败。
         let existing = null;
         try { existing = fs.lstatSync(candidate); } catch (error) { if (!error || error.code !== "ENOENT") existing = true; }
         const shapeOk = !existing || (existing !== true && existing.isDirectory() && !existing.isSymbolicLink());
-        if (shapeOk && isPathInside(realData, realCandidate) && !pathsOverlap(candidate, libraryRoot) && !pathsOverlap(realCandidate, libraryRoot)) subdir = saved;
-        else log(JSON.stringify({ event: "downloads_saved_dir_rejected", reason: "symlink_file_or_unsafe_boundary" }));
+        if (resolved.external) {
+          try { accepted = shapeOk && existing !== null && samePath(fs.realpathSync.native(candidate), candidate) && !!allowedExternalRootFor(candidate); }
+          catch { accepted = false; }
+        } else {
+          const realCandidate = canonicalPathSync(candidate);
+          accepted = shapeOk && isPathInside(realData, realCandidate) && !pathsOverlap(candidate, libraryRoot) && !pathsOverlap(realCandidate, libraryRoot);
+        }
       }
+      if (accepted) subdir = resolved.location;
+      else if (parsed && parsed.subdir !== undefined) log(JSON.stringify({ event: "downloads_saved_dir_rejected", reason: "symlink_file_unmounted_or_unsafe_boundary" }));
       if (parsed && typeof parsed.nfo === "boolean") nfoEnabled = parsed.nfo;
       if (parsed && parsed.threads !== undefined && parsed.threads !== null) {
         const savedThreads = Number(parsed.threads);
         if (Number.isInteger(savedThreads) && savedThreads >= 1 && savedThreads <= 8) defaultThreads = savedThreads;
       }
     } catch { /* 没有设置文件就用默认目录 */ }
-    rootDir = path.join(dataRoot, subdir);
+    rootDir = (resolveDownloadLocation(subdir) || { abs: path.join(dataRoot, "downloads") }).abs;
   }
 
   function pathsOverlap(a, b) {
@@ -516,7 +737,7 @@ export function createDownloads({
   }
 
   function getSettings() {
-    return { subdir, dir: rootDir, base: dataRoot, defaultSubdir, nfo: nfoEnabled, nfoDir: libraryRoot, threads: defaultThreads };
+    return { subdir, dir: rootDir, base: dataRoot, defaultSubdir, roots: Array.from(allowedExternalRoots), nfo: nfoEnabled, nfoDir: libraryRoot, threads: defaultThreads };
   }
 
   function setSettings(body) {
@@ -527,15 +748,20 @@ export function createDownloads({
   }
 
   async function setSettingsNow(body) {
+    let rootHandle = null;
     await load();
     let next = subdir;
+    let resolved = resolveDownloadLocation(subdir);
     let nextNfo = nfoEnabled;
     let nextThreads = defaultThreads;
     let changed = false;
     // 兼容旧客户端/脚本的 { dir: "..." } 写法；subdir 优先于旧字段。
     if (body && (body.subdir !== undefined || body.dir !== undefined)) {
-      next = normalizeSubdir(body.subdir !== undefined ? body.subdir : body.dir);
-      if (!next) throw fail("BAD_INPUT", "目录名无效：只能是 DATA_DIR 下的相对路径，不能包含 ..");
+      const wanted = body.subdir !== undefined ? body.subdir : body.dir;
+      if (typeof wanted !== "string") throw fail("BAD_INPUT", "保存目录必须是字符串");
+      resolved = resolveDownloadLocation(wanted);
+      if (!resolved) throw fail("BAD_INPUT", "保存目录无效：请填 DATA_DIR 下的相对路径，或位于 DOWNLOAD_ROOTS 允许挂载目录内的绝对路径；不能包含 ..、UNC 或控制字符");
+      next = resolved.location;
       changed = true;
     }
     if (body && body.nfo !== undefined) {
@@ -551,18 +777,21 @@ export function createDownloads({
       changed = true;
     }
     if (!changed) throw fail("BAD_INPUT", "缺少要保存的设置");
-    const target = path.join(dataRoot, next);
-    if (samePath(target, dataRoot) || !isPathInside(dataRoot, target)) {
-      throw fail("BAD_INPUT", "目录必须位于数据目录内");
+    if (!resolved) throw fail("BAD_INPUT", "当前保存目录已不可用，请重新填写保存目录");
+    const target = resolved.abs;
+    if (!resolved.external) {
+      if (samePath(target, dataRoot) || !isPathInside(dataRoot, target)) {
+        throw fail("BAD_INPUT", "目录必须位于数据目录内");
+      }
+      if (pathsOverlap(target, libraryRoot)) {
+        throw fail("BAD_INPUT", "保存目录不能与 NFO 媒体库目录（media-library）重叠");
+      }
+      if (!isPathInside(canonicalPathSync(dataRoot), canonicalPathSync(target))) {
+        throw fail("BAD_INPUT", "保存目录必须真实位于数据目录内且不能与媒体库重叠");
+      }
     }
-    if (pathsOverlap(target, libraryRoot)) {
-      throw fail("BAD_INPUT", "保存目录不能与 NFO 媒体库目录（media-library）重叠");
-    }
-    if (!isPathInside(canonicalPathSync(dataRoot), canonicalPathSync(target))) {
-      throw fail("BAD_INPUT", "保存目录必须真实位于数据目录内且不能与媒体库重叠");
-    }
-    try { await ensureRootDir(target); }
-    catch { throw fail("BAD_INPUT", "保存目录不能是符号链接、链接到媒体库或含冲突标记的目录"); }
+    try { rootHandle = await ensureRootDir(target); }
+    catch { throw fail("BAD_INPUT", "保存目录不可用：需是 DATA_DIR 内或 DOWNLOAD_ROOTS 挂载根内的真实目录，不能是符号链接、与状态/媒体库重叠、已有任务目录或含冲突标记"); }
     const tmp = settingsFile + "." + process.pid + "." + (++saveSeq) + "." + crypto.randomBytes(4).toString("hex") + ".tmp";
     try {
       await fsp.writeFile(tmp, JSON.stringify({ subdir: next, nfo: nextNfo, threads: nextThreads }, null, 2));
@@ -576,8 +805,10 @@ export function createDownloads({
     } catch (error) {
       await fsp.rm(tmp, { force: true }).catch(() => {});
       reportSaveError("set_settings", error);
+      await rootHandle.rollback();
       throw error;
     }
+    rootHandle.commit();
     const previousNfo = nfoEnabled;
     subdir = next;
     rootDir = target;
@@ -615,7 +846,18 @@ export function createDownloads({
   }
 
   async function writeStateSnapshot() {
-    const data = JSON.stringify({ version: 2, tasks: snapshotTasks(), librarySeries: Object.fromEntries(librarySeries), downloadRoots: Array.from(downloadRoots) });
+    // 暂不可用的外部挂载任务不进入运行期视图，但原始记录必须随每次保存一并保留，否则一旦创建新任务或改设置就会把旧记录冲掉。
+    const liveTasks = snapshotTasks();
+    const liveIds = new Set(liveTasks.map((task) => task.id));
+    const persistedRoots = new Set(downloadRoots);
+    // 外部任务暂不可用时其父根也已被卸载/移出允许列表；保留父根候选，挂回后下一次启动才可凭原标记与当前允许列表重新接入。
+    // 这只是持久候选，不代表已授权；任何读写仍须当前 DOWNLOAD_ROOTS / DOWNLOAD_DIR 与真实路径、owner 标记全部通过。
+    for (const task of deferredMountTasks) {
+      if (typeof task.dir !== "string" || !task.dir) continue;
+      const parent = path.dirname(path.resolve(dataRoot, task.dir));
+      if (parent && !samePath(parent, path.dirname(parent))) persistedRoots.add(parent);
+    }
+    const data = JSON.stringify({ version: 2, tasks: [...liveTasks, ...deferredMountTasks.filter((task) => !liveIds.has(task.id))], librarySeries: Object.fromEntries(librarySeries), downloadRoots: Array.from(persistedRoots) });
     // 每次写盘独立 tmp，并在 rename 前 fsync；写失败只清理自己的 tmp，不影响旧状态文件。
     const tmp = stateFile + "." + process.pid + "." + (++saveSeq) + "." + crypto.randomBytes(4).toString("hex") + ".tmp";
     try {
@@ -1011,6 +1253,11 @@ export function createDownloads({
   }
 
   // 对外返回的精简结构：前端只拿展示需要的字段与播放地址。
+  function displayLocation(dir) {
+    const abs = path.resolve(dataRoot, dir);
+    const relative = isPathInside(dataRoot, abs) ? path.relative(dataRoot, abs).split(path.sep).join("/") : "";
+    return relative || abs.split(path.sep).join("/");
+  }
   function publicTask(task) {
     const stat = statusOfTask(task);
     return {
@@ -1020,7 +1267,7 @@ export function createDownloads({
       title: task.title,
       cover: task.cover || "",
       threads: task.builtin ? clampThreads(task.threads || 1) : 1,
-      subdir: path.relative(dataRoot, path.dirname(path.resolve(task.dir))).split(path.sep).join("/"),
+      subdir: displayLocation(path.dirname(path.resolve(task.dir))),
       quality: task.quality,
       merge: !!task.merge,
       finished: !!task.finished,
@@ -1120,6 +1367,7 @@ export function createDownloads({
   async function doLoad() {
     readSettings();
     librarySeries.clear();
+    deferredMountTasks = [];
     downloadRoots.clear();
     await ensureRoot();
     let raw = "";
@@ -1159,12 +1407,38 @@ export function createDownloads({
     // 解析阶段任务尚未装入 tasks，恢复根前先记录原始任务目录，防旧版/篡改状态把根放进任务目录。
     const loadingTaskDirs = parsed.tasks
       .filter((task) => task && typeof task === "object" && typeof task.dir === "string" && task.dir)
-      .map((task) => path.resolve(dataRoot, task.dir));
-    if (Array.isArray(parsed.downloadRoots)) {
-      // 状态文件由本机数据卷持久化；根列表只接受当前标记与边界复核通过的目录，绝不新建/改写历史根。
+      .map((task) => canonicalInternalAlias(task.dir));
+    const supportsExternalRoots = Array.isArray(parsed.downloadRoots);
+    const persistedRootKeys = new Set();
+    if (supportsExternalRoots) {
       for (const candidate of parsed.downloadRoots.slice(0, 64)) {
+        if (typeof candidate !== "string" || !candidate || candidate.length > 4096 || /[\u0000-\u001f\u007f]/.test(candidate)) continue;
+        persistedRootKeys.add(comparablePath(canonicalInternalAlias(candidate)));
+      }
+    }
+    if (supportsExternalRoots) {
+      // 状态文件由本机数据卷持久化；根列表只接受当前标记与边界复核通过的目录，绝不新建/改写历史根。
+      // 除已装入的根外，也检查暂不可用外部任务的父根候选（可能在旧保存中缺失）；它不是授权，恢复仍须当前允许根与磁盘标记。
+      const restoreCandidates = [];
+      const seenRestoreCandidates = new Set();
+      const addRestoreCandidate = (candidate) => {
+        if (restoreCandidates.length >= 64 || typeof candidate !== "string" || !candidate || candidate.length > 4096) return;
+        const abs = canonicalInternalAlias(candidate);
+        const key = comparablePath(abs);
+        if (seenRestoreCandidates.has(key)) return;
+        seenRestoreCandidates.add(key);
+        restoreCandidates.push(candidate);
+      };
+      for (const candidate of parsed.downloadRoots.slice(0, 64)) addRestoreCandidate(candidate);
+      for (const rawTask of parsed.tasks) {
+        if (!rawTask || typeof rawTask !== "object" || typeof rawTask.dir !== "string" || rawTask.dir.length > 4096 || !path.isAbsolute(rawTask.dir)) continue;
+        const rawAbs = path.resolve(dataRoot, rawTask.dir);
+        if (samePath(rawAbs, dataRoot) || isPathInside(dataRoot, rawAbs)) continue;
+        addRestoreCandidate(path.dirname(rawAbs));
+      }
+      for (const candidate of restoreCandidates) {
         try {
-          const candidateAbs = path.resolve(dataRoot, String(candidate));
+          const candidateAbs = path.resolve(dataRoot, candidate);
           const realCandidate = canonicalPathSync(candidateAbs);
           if (loadingTaskDirs.some((taskDir) => {
             const realTask = canonicalPathSync(taskDir);
@@ -1185,7 +1459,7 @@ export function createDownloads({
     const legacyTaskRecords = new Set();
     let legacyTaskEvidence = null;
     const hasDownloadRoot = (dir) => Array.from(downloadRoots).some((root) => samePath(root, dir));
-    if (!Array.isArray(parsed.downloadRoots)) {
+    if (!supportsExternalRoots) {
       const realData = await fsp.realpath(dataRoot);
       // 旧版没有标记。只认与任务记录相符的目录：命名必须来自旧算法，已完成分集/合并文件必须真实存在；
       // 空目录只允许用于没有任何已完成文件的历史任务。带用户其它文件的同名目录不接管，防止伪造状态删除用户目录。
@@ -1225,10 +1499,12 @@ export function createDownloads({
       };
       for (const rawTask of parsed.tasks) {
         if (!rawTask || typeof rawTask !== "object" || typeof rawTask.dir !== "string" || !rawTask.dir) continue;
-        const candidateDir = path.resolve(dataRoot, rawTask.dir);
+        const candidateDir = canonicalInternalAlias(rawTask.dir);
         const parent = path.dirname(candidateDir);
         if (!isPathInside(dataRoot, candidateDir) || !isPathInside(dataRoot, parent)) continue;
         const parentAlreadyTrusted = hasDownloadRoot(parent);
+        // 旧记录写入的是可访问的 DATA_DIR 别名，归一后同步回内存对象，后续接入/落盘均用真实路径。
+        if (!samePath(candidateDir, path.resolve(dataRoot, rawTask.dir))) rawTask.dir = candidateDir;
         if (!legacyTaskEvidence(rawTask, candidateDir)) {
           log(JSON.stringify({ event: "downloads_root_migration_skipped", taskId: String(rawTask.id || ""), reason: "legacy_dir_evidence_mismatch" }));
           continue;
@@ -1294,8 +1570,24 @@ export function createDownloads({
       const task = rawTask;
       // tasks.json 是磁盘上的状态文件，不能无条件信任：目录/文件名必须落在 DATA_DIR 内，
       // 否则被篡改的状态可在 serveFile 读任意文件、或在 remove 时 rm 任意目录。
-      const resolvedDir = typeof task.dir === "string" && task.dir ? path.resolve(dataRoot, task.dir) : "";
+      const resolvedDir = typeof task.dir === "string" && task.dir ? canonicalInternalAlias(task.dir) : "";
       if (!resolvedDir || !isSafeTaskDir(resolvedDir)) {
+        // 外部挂载可能暂时缺失、未挂回或尚未重新列入允许根：这不是损坏记录。只接受带根列表的新状态里的规范绝对外部路径；
+        // 原始记录留在 tasks.json 中，重启并恢复挂载/允许根后按原有 owner 标记与边界重新校验接入。
+        const taskParentKey = resolvedDir ? comparablePath(path.dirname(resolvedDir)) : "";
+        const parentIsKnownRoot = !!taskParentKey && (persistedRootKeys.has(taskParentKey) ||
+          Array.from(allowedExternalRoots).some((root) => comparablePath(root) === taskParentKey));
+        const deferredExternal = supportsExternalRoots && parentIsKnownRoot && typeof task.dir === "string" && task.dir.length <= 4096 &&
+          !/[\u0000-\u001f\u007f]/.test(task.dir) && path.isAbsolute(task.dir) && resolvedDir && !samePath(resolvedDir, dataRoot) && !isPathInside(dataRoot, resolvedDir);
+        if (deferredExternal) {
+          if (tasks.has(task.id) || deferredMountTasks.some((item) => item.id === task.id)) {
+            skippedRawTasks.push({ taskId: String(task.id), reason: "duplicate_task_id" });
+          } else {
+            deferredMountTasks.push(task);
+            log(JSON.stringify({ event: "downloads_external_task_deferred", taskId: String(task.id), reason: "mount_unavailable_or_not_allowed" }));
+          }
+          continue;
+        }
         log(JSON.stringify({ event: "downloads_state_task_skipped", taskId: String(task.id), reason: "invalid_dir" }));
         skippedRawTasks.push({ taskId: String(task.id), reason: "invalid_dir" });
         continue;
@@ -1372,8 +1664,8 @@ export function createDownloads({
       const modernLibraryMode = ["movie", "episodes"].includes(rawLibraryState.mode) ? rawLibraryState.mode : "";
       let libraryDir = "";
       if (modernLibraryMode && (libraryStatus === "done" || libraryStatus === "disabled") && typeof rawLibraryState.dir === "string" && rawLibraryState.dir.length <= 1024) {
-        const candidateDir = path.resolve(dataRoot, rawLibraryState.dir);
-        if (isPathInside(dataRoot, candidateDir) && comparablePath(candidateDir) === comparablePath(resolvedDir)) libraryDir = resolvedDir;
+        const candidateDir = canonicalInternalAlias(rawLibraryState.dir);
+        if (comparablePath(candidateDir) === comparablePath(resolvedDir)) libraryDir = resolvedDir;
       }
       task.library = {
         status: libraryStatus,
@@ -1402,6 +1694,7 @@ export function createDownloads({
       task._proc = null;
       task.canceled = false;
       tasks.set(task.id, task);
+      deferredMountTasks = deferredMountTasks.filter((item) => item.id !== task.id);
     }
     // 恢复时修复上次崩溃或关闭自动 NFO 留下的「已完成但待生成」：开启则幂等补做，关闭则明确标为仅手动。
     const hasDoneEpisode = (task) => (task.episodes || []).some((ep) => ep && ep.status === "done" && ep.file);
@@ -1444,6 +1737,9 @@ export function createDownloads({
         throw error;
       }
       log(JSON.stringify({ event: "downloads_state_skipped_backup", backup, count: skippedRawTasks.length, reasons: Array.from(new Set(skippedRawTasks.map((item) => item.reason))) }));
+    }
+    if (deferredMountTasks.length) {
+      log(JSON.stringify({ event: "downloads_tasks_waiting_for_mount", count: deferredMountTasks.length, taskIds: deferredMountTasks.map((task) => task.id) }));
     }
     await persistApi("load");
     loaded = true;
@@ -2379,15 +2675,17 @@ export function createDownloads({
       if (!Number.isInteger(rawThreads) || rawThreads < 1 || rawThreads > 8) throw fail("BAD_INPUT", "下载线程数必须是 1–8 的整数");
       threads = rawThreads;
     }
-    // 保存位置是本次任务的选项：DATA_DIR 内的相对子目录；不改变全局默认，也不允许逃出数据卷。
+    // 保存位置是本次任务的选项：DATA_DIR 内的相对子目录，或 DOWNLOAD_ROOTS 允许挂载根内的绝对路径；不改变全局默认。
     let requestedSubdir = null;
     let targetRoot = rootDir;
+    let rootHandle = null;
     if (body && body.subdir !== undefined && body.subdir !== null && String(body.subdir).trim() !== "") {
       if (typeof body.subdir !== "string") throw fail("BAD_INPUT", "保存位置必须是 DATA_DIR 下的相对路径");
-      requestedSubdir = normalizeSubdir(body.subdir);
-      if (!requestedSubdir) throw fail("BAD_INPUT", "保存位置无效：只能填写 DATA_DIR 下的相对路径，不能包含 ..");
-      const candidate = path.join(dataRoot, requestedSubdir);
-      if (samePath(candidate, dataRoot) || !isPathInside(dataRoot, candidate) || pathsOverlap(candidate, libraryRoot) || (pathsOverlap(candidate, stateDir) && !samePath(candidate, stateDir))) {
+      const requested = resolveDownloadLocation(body.subdir);
+      if (!requested) throw fail("BAD_INPUT", "保存位置无效：请填 DATA_DIR 下的相对路径，或位于 DOWNLOAD_ROOTS 允许挂载目录内的绝对路径；不能包含 ..、UNC 或控制字符");
+      requestedSubdir = requested.location;
+      const candidate = requested.abs;
+      if (!requested.external && (samePath(candidate, dataRoot) || !isPathInside(dataRoot, candidate) || pathsOverlap(candidate, libraryRoot) || (pathsOverlap(candidate, stateDir) && !samePath(candidate, stateDir)))) {
         throw fail("BAD_INPUT", "保存位置必须在数据目录内，且不能与状态目录或旧媒体库重叠");
       }
       targetRoot = candidate;
@@ -2423,7 +2721,7 @@ export function createDownloads({
     // 同一部剧已经在下载时不再拒绝，把新选的分集追加进正在跑的任务（issue #20 第 2 点）。
     if (active) {
       if (requestedSubdir && !samePath(path.dirname(path.resolve(active.dir)), targetRoot)) {
-        throw fail("BAD_INPUT", "该剧已有进行中的任务保存在 " + path.relative(dataRoot, active.dir).split(path.sep).join("/") + "，请等待完成或先取消再更改保存位置");
+        throw fail("BAD_INPUT", "该剧已有进行中的任务保存在 " + displayLocation(active.dir) + "，请等待完成或先取消再更改保存位置");
       }
       const have = new Set(active.episodes.map((ep) => ep.index));
       const added = indexes.filter((index) => !have.has(index));
@@ -2456,19 +2754,20 @@ export function createDownloads({
         if (access === "legacy") continue;
         if (access !== "full") throw fail("BAD_INPUT", "这部剧的原任务目录不再受本服务管理，拒绝复用；请检查数据目录权限或联系管理员");
         if (!samePath(path.dirname(path.resolve(task.dir)), targetRoot)) {
-          throw fail("BAD_INPUT", "本剧已有文件保存在 " + path.relative(dataRoot, task.dir).split(path.sep).join("/") + "；为保持一剧一目录，请沿用该位置或先删除旧任务");
+          throw fail("BAD_INPUT", "本剧已有文件保存在 " + displayLocation(task.dir) + "；为保持一剧一目录，请沿用该位置或先删除旧任务");
         }
         break;
       }
-      try { await ensureRootDir(targetRoot); } catch { throw fail("BAD_INPUT", "保存位置不能是符号链接、链接到媒体库、已有任务目录或目录标记不合法"); }
+      try { rootHandle = await ensureRootDir(targetRoot); } catch { throw fail("BAD_INPUT", "保存位置不可用：需位于 DATA_DIR 内或 DOWNLOAD_ROOTS 挂载根内，不能是符号链接、与状态/媒体库重叠、已有任务目录或含冲突标记"); }
     }
     const merged = body && body.merge !== undefined ? !!body.merge : indexes.length >= 2;
     const now = Date.now();
     const id = "dl-" + now.toString(36) + "-" + crypto.randomBytes(3).toString("hex");
+    try {
     const allocation = await allocateTaskDir(detail.source || source, seriesId, detail.title, id, targetRoot);
     const dir = allocation.dir;
     if (requestedSubdir && allocation.created === false && !samePath(path.dirname(path.resolve(dir)), targetRoot)) {
-      throw fail("BAD_INPUT", "本剧已有文件保存在 " + path.relative(dataRoot, dir).split(path.sep).join("/") + "；为保持一剧一目录，请沿用该位置或先删除旧任务");
+      throw fail("BAD_INPUT", "本剧已有文件保存在 " + displayLocation(dir) + "；为保持一剧一目录，请沿用该位置或先删除旧任务");
     }
     const createdDir = allocation.created === true;
     reservedDirs.add(dir);
@@ -2493,7 +2792,7 @@ export function createDownloads({
         builtin,
         quality,
         threads,
-        subdir: path.relative(dataRoot, path.dirname(path.resolve(dir))).split(path.sep).join("/"),
+        subdir: displayLocation(path.dirname(path.resolve(dir))),
         merge: merged && indexes.length >= 2,
         lineFlag: line.flag || "flag",
         mode: indexes.length === detail.episodes.length ? "all" : "episodes",
@@ -2511,6 +2810,7 @@ export function createDownloads({
       tasks.set(task.id, task);
       try {
         await persistApi("create");
+        if (rootHandle) rootHandle.commit();
       } catch (error) {
         tasks.delete(task.id);
         if (createdDir) {
@@ -2525,6 +2825,10 @@ export function createDownloads({
       return publicTask(task);
     } finally {
       reservedDirs.delete(dir);
+    }
+    } catch (error) {
+      if (rootHandle) await rootHandle.rollback();
+      throw error;
     }
   }
 
@@ -2766,13 +3070,9 @@ export function createDownloads({
     if (!isSafeTaskDir(task.dir)) return null;
     try {
       // 旧版只读接管目录可以继续读取/播放和生成 NFO，但写入路径一律使用 assertOwnedTaskDir 的完整归属校验。
+      // 归属与边界只由 taskDirAccess 判定：内部目录沿 DATA_DIR 规则，外部挂载目录须在 DOWNLOAD_ROOTS/绝对 DOWNLOAD_DIR 内。不然外部任务能下载却无法播放/取 NFO。
       if (!(await taskDirAccess(task.dir))) return null;
-      const realRoot = await fsp.realpath(dataRoot);
-      const realState = await fsp.realpath(stateDir);
-      const realDir = await fsp.realpath(task.dir);
-      if (!isPathInside(realRoot, realDir)) return null;
-      if (realDir === realState || isPathInside(realDir, realState)) return null;
-      return realDir;
+      return await fsp.realpath(task.dir);
     } catch {
       return null;
     }

@@ -101,7 +101,8 @@ services:
       # DOWNLOAD_FOLDER_SUFFIX: "1"
       # DOWNLOAD_MERGE_COMPAT: "0"           # 设为 0 则分集编码/分辨率等不一致时跳过合并（默认 1：归一化后合并）
       # DOWNLOAD_CONCURRENCY: "1"            # 同时下载的任务数
-      # DOWNLOAD_DIR: "downloads"            # 下载子目录（相对 DATA_DIR），也可在下载面板里改
+      # DOWNLOAD_DIR: "downloads"            # 默认下载位置：相对 DATA_DIR，或挂载进容器的绝对目录（绝对路径同时作为允许根）
+      # DOWNLOAD_ROOTS: "/mnt/downloads,/mnt/nas2/短剧"  # 额外允许写入的容器挂载根（逗号分隔、必须已存在普通目录）；UI 可再填其下子目录
 
       # ---------- 播放通道监控 ----------
       PLAYBACK_MONITOR: "1"                     # 1=定时探针检测内置红果播放通道（0=关闭，前端不显示通道横幅）
@@ -115,7 +116,9 @@ services:
       SOURCE_UPDATE_START_DELAY_SECONDS: "15"  # 启动后首次检查延迟（秒）
 
     volumes:
-      # 数据目录直接落在宿主机当前目录下的 ./hongguo-data（账号/历史/收藏/导入的源）。
+      # 下载到其他容器目录时，在此增加卷映射，例如下一行，并在 environment 配置 DOWNLOAD_ROOTS（或绝对 DOWNLOAD_DIR）。
+      # - /mnt/nas/downloads:/mnt/downloads
+      # 数据目录直接落在宿主机当前目录下的 ./hongguo-data（账号/历史/收藏/导入的源、默认下载）。
       # 想放到别处就改左边路径，例如 /volume1/docker/hongguo-data:/app/data
       - ./hongguo-data:/app/data
 

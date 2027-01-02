@@ -1540,7 +1540,7 @@
     if (!eps.length) { toast('这部剧没有可下载的分集'); return; }
     closeMenus(); closeMobileMenu();
     $('dlTitle').textContent = '下载 · ' + (d.title || '');
-    $('dlHint').textContent = '共 ' + eps.length + ' 集，下载在服务端后台进行，保存到 ' + (dlSettings && dlSettings.dir ? dlSettings.dir : 'NAS 挂载的数据目录') + '；关闭页面不影响进度。';
+    $('dlHint').textContent = '共 ' + eps.length + ' 集，下载在服务端后台进行，保存到' + (dlSettings && dlSettings.dir ? ' ' + dlSettings.dir : '已配置的下载目录（默认 data/downloads）') + '；关闭页面不影响进度。';
     loadDlSettings();
     $('dlQualityWrap').style.display = d.builtin === false ? 'none' : '';
     $('dlQuality').value = d.builtin === false ? 'auto' : dlQualityChoice();
@@ -1627,7 +1627,12 @@
     }
     if ($('dlNfoDir')) $('dlNfoDir').textContent = '标准 NFO 与封面直接写入各任务的下载目录（不再另建媒体库目录）。';
     if ($('dlDirResolved')) $('dlDirResolved').textContent = '实际保存到：' + st.dir;
-    if ($('dlDirHint')) $('dlDirHint').textContent = '文件保存在：' + st.dir + '（Docker 部署时即挂载的 NAS 目录）。任务在后台进行，可关闭页面。';
+    if ($('dlDirHint')) $('dlDirHint').textContent = '文件保存在：' + st.dir + '（容器内实际目录；请确认已映射到所需宿主机存储）。任务在后台进行，可关闭页面。';
+    if ($('dlHint') && $('downloadModal') && !$('downloadModal').classList.contains('hidden')) {
+      var lines = state.detail && currentLine(state.detail);
+      var epCount = lines && lines.episodes ? lines.episodes.length : 0;
+      $('dlHint').textContent = (epCount ? '共 ' + epCount + ' 集，' : '') + '下载在服务端后台进行，保存到 ' + st.dir + '；关闭页面不影响进度。';
+    }
   }
 
   function loadDlSettings() {
@@ -1699,7 +1704,7 @@
     api('/api/downloads').then(function (res) {
       if (seq !== dlSeq) return;
       var tasks = (res && res.tasks) || [];
-      if (res && res.dir) $('dlDirHint').textContent = '文件保存到：' + res.dir + '（Docker 部署时即挂载的 NAS 目录）。任务在后台进行，可关闭页面。';
+      if (res && res.dir) $('dlDirHint').textContent = '文件保存到：' + res.dir + '（容器内实际目录；请确认已映射到所需宿主机存储）。任务在后台进行，可关闭页面。';
       renderDownloads(tasks);
     }).catch(function () { /* 轮询失败静默，下一轮再试，避免每 2 秒弹一次 toast */ });
   }

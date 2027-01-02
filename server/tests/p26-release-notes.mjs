@@ -20,7 +20,7 @@ let passed = 0; const failures = []; let assertions = 0;
 async function test(name, fn) { try { await fn(); passed += 1; console.log("PASS " + name); } catch (error) { failures.push({ name, error }); console.error("FAIL " + name + " :: " + String(error && error.stack || error)); } }
 function ok(value, message) { assert.ok(value, message); assertions += 1; }
 function eq(actual, expected, message) { assert.deepStrictEqual(actual, expected, message); assertions += 1; }
-const VERSION = "9.8.7";
+const VERSION = JSON.parse(readFileSync(path.join(APP_ROOT, "server", "package.json"), "utf8")).version;
 const sha256 = (text) => crypto.createHash("sha256").update(text, "utf8").digest("hex");
 function fixture(version = VERSION) {
   return [
@@ -135,12 +135,12 @@ await test("读取与 CLI：缺失文件返回结构化错误，成功输出 JSO
     mkdirSync(path.join(tmp, "release-notes")); fs.writeFileSync(path.join(tmp, "release-notes", "v1.2.3.md"), fixture("1.2.3"));
     const found = readReleaseNotes("1.2.3", tmp); ok(found.ok); eq(found.version, "1.2.3");
   } finally { rmSync(tmp, { recursive: true, force: true }); }
-  const okRun = spawnSync(process.execPath, [SCRIPT, "--version", "0.31.0"], { encoding: "utf8", timeout: 10000 }); eq(okRun.status, 0, okRun.stderr); const out = JSON.parse(okRun.stdout.trim()); eq(out.event, "release_notes_validated"); eq(out.version, "0.31.0"); eq(out.file, "release-notes/v0.31.0.md"); ok(out.bytes >= 500 && out.changeItems >= 3);
+  const okRun = spawnSync(process.execPath, [SCRIPT, "--version", VERSION], { encoding: "utf8", timeout: 10000 }); eq(okRun.status, 0, okRun.stderr); const out = JSON.parse(okRun.stdout.trim()); eq(out.event, "release_notes_validated"); eq(out.version, VERSION); eq(out.file, "release-notes/v" + VERSION + ".md"); ok(out.bytes >= 500 && out.changeItems >= 3);
   const badRun = spawnSync(process.execPath, [SCRIPT, "--version", "0.0.0"], { encoding: "utf8", timeout: 10000 }); eq(badRun.status, 1); ok(badRun.stderr.includes("缺少本版发布说明"));
   const badVersion = spawnSync(process.execPath, [SCRIPT, "--version", "../0.31.0"], { encoding: "utf8", timeout: 10000 }); eq(badVersion.status, 1); ok(badVersion.stderr.includes("必须是纯 x.y.z"));
   const noArgs = spawnSync(process.execPath, [SCRIPT], { encoding: "utf8", timeout: 10000 }); eq(noArgs.status, 2); ok(noArgs.stderr.includes("用法"));
-  const goodTag = spawnSync(process.execPath, [SCRIPT, "--tag", "v0.31.0"], { encoding: "utf8", timeout: 10000 }); eq(goodTag.status, 0, goodTag.stderr); const tagged = JSON.parse(goodTag.stdout.trim()); eq(tagged.event, "release_tag_verified"); eq(tagged.tag, "v0.31.0"); eq(tagged.version, "0.31.0"); eq(tagged.packageVersion, "0.31.0"); eq(tagged.file, "release-notes/v0.31.0.md"); ok(tagged.bytes >= 500 && tagged.changeItems >= 3);
-  const badTagFormat = spawnSync(process.execPath, [SCRIPT, "--tag", "0.31.0"], { encoding: "utf8", timeout: 10000 }); eq(badTagFormat.status, 2); ok(badTagFormat.stderr.includes("必须是 v<主>.<次>.<修>"));
+  const goodTag = spawnSync(process.execPath, [SCRIPT, "--tag", "v" + VERSION], { encoding: "utf8", timeout: 10000 }); eq(goodTag.status, 0, goodTag.stderr); const tagged = JSON.parse(goodTag.stdout.trim()); eq(tagged.event, "release_tag_verified"); eq(tagged.tag, "v" + VERSION); eq(tagged.version, VERSION); eq(tagged.packageVersion, VERSION); eq(tagged.file, "release-notes/v" + VERSION + ".md"); ok(tagged.bytes >= 500 && tagged.changeItems >= 3);
+  const badTagFormat = spawnSync(process.execPath, [SCRIPT, "--tag", VERSION], { encoding: "utf8", timeout: 10000 }); eq(badTagFormat.status, 2); ok(badTagFormat.stderr.includes("必须是 v<主>.<次>.<修>"));
   const badTagVersion = spawnSync(process.execPath, [SCRIPT, "--tag", "v9.8.7"], { encoding: "utf8", timeout: 10000 }); eq(badTagVersion.status, 1); ok(badTagVersion.stderr.includes("不一致"));
 });
 
