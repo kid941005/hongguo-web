@@ -726,7 +726,8 @@ SCENARIOS["mr2-tasks-fail"] = { kind: "single", run: async (ctx) => {
   const revLow = path.join(L.dataDir, "rev-root", "sub");
   const revUpper = process.platform === "win32" ? path.join(L.dataDir, "REV-ROOT", "Sub") : revLow;
   check(samePathText(revLow, revUpper), "反向并发两个拼写指向同一根");
-  const revTasksRaw = fs.readFileSync(L.tasksFile, "utf8");
+  // 反向并发前先等既有任务的完成/媒体库状态稳定落盘，避免前一个任务的合法后台保存干扰本次快照。
+  await waitStateStable(L, (parsed) => [keep.id, after.id].every((id) => { const task = findTask(parsed, id); return !!task && task.status === "done" && task.library && task.library.status === "done"; }));
   failWritesTo(L.tasksFile, true);
   const c1 = manager.setSettings({ subdir: revLow }).then((value) => ({ ok: true, value }), (error) => ({ ok: false, error }));
   await sleep(30);
@@ -741,7 +742,8 @@ SCENARIOS["mr2-tasks-fail"] = { kind: "single", run: async (ctx) => {
   check(!fs.existsSync(path.join(revLow, "内部剧丁")), "反向并发：失败 create 的任务目录被清理");
   check(manager.list().tasks.every((task) => task.seriesId !== "extE"), "反向并发：失败任务不在任务列表");
   const revState = readJson(L.tasksFile);
-  check(fs.readFileSync(L.tasksFile, "utf8") === revTasksRaw && !!revState && revState.tasks.every((task) => task.seriesId !== "extE"), "反向并发：tasks.json 保持原样且不含失败任务");
+  // 失败的 create 不得把 extE 写入状态；其他已完成任务的后台保存可合法更新其进度/媒体库字段，因此校验语义而非把整份 JSON 字节冻结。
+  check(!!revState && Array.isArray(revState.tasks) && [keep.id, after.id].every((id) => { const task = findTask(revState, id); return !!task && task.status === "done" && task.library && task.library.status === "done"; }) && revState.tasks.every((task) => task.seriesId !== "extE"), "反向并发：tasks.json 中既有任务保持完成且不含失败任务");
   failWritesTo(L.tasksFile, false);
   const revTask = await manager.create({ source: "p27", id: "extE" });
   check(insideDir(revLow, revTask.dir), "反向恢复后可创建任务，实际 " + revTask.dir);
