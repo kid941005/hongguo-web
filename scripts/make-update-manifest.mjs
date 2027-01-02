@@ -26,8 +26,16 @@ function arg(name, fallback = "") {
 }
 
 const version = String(arg("version", "")).replace(/^v/, "").trim();
+const epochArg = arg("source-date-epoch", "");
 if (!version) {
-  console.error("用法：ota-signing-key 经环境变量 OTA_SIGNING_KEY 提供；node scripts/make-update-manifest.mjs --version <x.y.z> [--out dist] [--notes 文本]");
+  console.error("用法：ota-signing-key 经环境变量 OTA_SIGNING_KEY 提供；node scripts/make-update-manifest.mjs --version <x.y.z> [--out dist] [--notes 文本] [--source-date-epoch 秒]");
+  process.exit(1);
+}
+// 显式固定 tar mtime 与清单 releasedAt，保证同一提交重跑得到相同字节；签名是确定性的 Ed25519。
+// 省略时仍取当前时间（本地临时构建）；正式发布必须由 CI 传 --source-date-epoch <提交时间>。
+const epoch = epochArg === "" ? Math.floor(Date.now() / 1000) : Number(epochArg);
+if (epochArg !== "" && (!/^[1-9][0-9]*$/.test(epochArg) || !Number.isSafeInteger(epoch) || epoch <= 0 || !Number.isFinite(new Date(epoch * 1000).getTime()))) {
+  console.error("不合法的时间戳（--source-date-epoch 必须是正整数秒）：" + epochArg);
   process.exit(1);
 }
 if (!/^[0-9A-Za-z][0-9A-Za-z._+-]{0,63}$/.test(version)) {
@@ -47,13 +55,13 @@ const entries = files.map((rel) => ({
   path: rel,
   data: fs.readFileSync(path.join(APP_ROOT, rel.split("/").join(path.sep))),
 }));
-const archive = buildTarGz(entries);
+const archive = buildTarGz(entries, { mtime: epoch });
 const archiveName = "hongguo-web-patch-" + version + ".tar.gz";
 let manifest = {
   schema: 1,
   app: "hongguo-web",
   version,
-  releasedAt: new Date().toISOString(),
+  releasedAt: new Date(epoch * 1000).toISOString(),
   notes,
   archive: {
     name: archiveName,

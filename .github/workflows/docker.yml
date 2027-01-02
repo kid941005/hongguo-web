@@ -50,6 +50,21 @@ jobs:
         with:
           persist-credentials: false
 
+      # 在 verify 阶段（image 推送之前）核对 tag、package.json 与此 tag 的说明；版本错配时不会先推镜像再在 release 失败。
+      - name: Verify tag matches package version and release notes
+        if: github.ref_type == 'tag'
+        env:
+          NODE_IMAGE: node:22.22.2-trixie-slim@sha256:55931e785da6feb47a9ed9ee54093b7710f3cbab9962708e5c4c9b5318c66451
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -eu
+          docker run --rm \
+            -e REF_NAME \
+            -v "$GITHUB_WORKSPACE:/w:ro" \
+            -w /w \
+            "$NODE_IMAGE" \
+            node scripts/release-notes.mjs --tag "${REF_NAME}"
+
       # 与 Dockerfile 同一 Node 版本与多架构摘要；corepack 按 server/package.json 的 packageManager
       # 使用固定 pnpm@9.15.9（corepack 按 packageManager 解析），不再用未固定的包运行器临时拉取 pnpm。专项测试均不依赖真实 ffmpeg/GPU/外网。
       - name: Selftest and specialized regressions (Node pinned, offline)
@@ -251,6 +266,20 @@ jobs:
           fi
           echo "OK: ${GITHUB_SHA} 已包含在 origin/main 中"
 
+      # 发布正文来自版本库里的 release-notes/v<版本>.md；缺失或不详细时在构建/签名之前失败。
+      - name: Validate release notes
+        env:
+          NODE_IMAGE: node:22.22.2-trixie-slim@sha256:55931e785da6feb47a9ed9ee54093b7710f3cbab9962708e5c4c9b5318c66451
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -eu
+          version="${REF_NAME#v}"
+          docker run --rm \
+            -v "$GITHUB_WORKSPACE:/w" \
+            -w /w \
+            "$NODE_IMAGE" \
+            node scripts/release-notes.mjs --version "${version}"
+
       - name: Build update patch
         id: patch
         env:
@@ -270,13 +299,15 @@ jobs:
             exit 1
           fi
           echo "version=${version}" >> "$GITHUB_OUTPUT"
+          # 固定 tar mtime 与清单 releasedAt 为 tag 提交时间（秒），使同一提交重跑得到相同补丁/清单；与完整包使用同一时间源。
+          epoch="$(git show -s --format=%ct "${GITHUB_SHA}")"
           # -e OTA_SIGNING_KEY（不带 =值）由 docker 从当前环境透传，密钥不出现在命令行参数里。
           docker run --rm \
             -e OTA_SIGNING_KEY \
             -v "$GITHUB_WORKSPACE:/w" \
             -w /w \
             "$NODE_IMAGE" \
-            node scripts/make-update-manifest.mjs --version "${version}" --out dist
+            node scripts/make-update-manifest.mjs --version "${version}" --out dist --source-date-epoch "${epoch}"
 
       - name: Build full release package
         env:
@@ -332,6 +363,11 @@ jobs:
           patch="dist/hongguo-web-patch-${VERSION}.tar.gz"
           manifest="dist/update-manifest.json"
           full="dist/hongguo-web-full-${VERSION}.tar.gz"
+          notes="release-notes/v${VERSION}.md"
+          if [ ! -f "${notes}" ]; then
+            echo "缺少本版发布说明: ${notes}" >&2
+            exit 1
+          fi
           for f in "${patch}" "${manifest}" "${full}"; do
             if [ ! -f "${f}" ]; then
               echo "缺少待发布资产: ${f}" >&2
@@ -367,7 +403,9 @@ jobs:
               # 只上传缺失资产；不带 --clobber，若资产已被并发创建则 gh 报错退出而不是覆盖。
               gh release upload "${tag}" ${missing}
             fi
+            # 资产校验/补传完成后刷新发布正文；重跑不会改动资产，只同步当前 tag 的说明文件。
+            gh release edit "${tag}" --notes-file "${notes}"
           else
             gh release create "${tag}" "${patch}" "${manifest}" "${full}" \
-              --title "v${VERSION}" --generate-notes
+              --title "v${VERSION}" --notes-file "${notes}"
           fi
