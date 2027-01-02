@@ -6077,6 +6077,7 @@
     closeRateMenu();
     closeEpisodePanel();
     closeSleepMenu();
+    if (window.HGSuperResUI) window.HGSuperResUI.onPlayerClose();
     cancelSleep(true);
     hidePlayerError();
     hidePlayerLoading();
@@ -7009,6 +7010,16 @@
   window.addEventListener('focus', checkVersionAndReload);
   // 启动先问 /health：服务端设了 TOKEN 而本地没有口令时，先把口令框弹出来，
   // 否则首页会刷成一屏「服务访问口令不正确」，用户既不知道要填什么、也无处可填。
+  // 可选客户端超分：仅在支持 WebGPU 的浏览器显示，默认关闭，不参与源请求和媒体代理。
+  if (window.HGSuperRes && typeof window.HGSuperRes.initUI === 'function') window.HGSuperRes.initUI({
+    notify: toast,
+    onMenuChange: function (open) {
+      if (open) {
+        // 超分面板与倍速、清晰度、定时、选集面板互斥，避免两个设置浮层互相遮挡。
+        closeRateMenu(); closeQualityMenu(); closeSleepMenu(); closeEpisodePanel(); wakePlayerUi(true);
+      } else releasePlayerUi();
+    },
+  });
   probeTokenRequirement().then(function (required) {
     if (required && !readToken()) { showGate(); return null; }
     return loadSources().then(function () {

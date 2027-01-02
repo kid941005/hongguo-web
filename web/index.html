@@ -317,6 +317,7 @@
     <div id="pBackdrop" class="p-backdrop" aria-hidden="true"></div>
     <div id="pStage" class="p-stage">
       <video id="video" playsinline preload="metadata" controlslist="nofullscreen"></video>
+      <canvas id="videoSr" class="sr-canvas hidden" aria-hidden="true"></canvas>
       <div class="p-ui">
         <div class="p-top">
           <div class="p-heading">
@@ -324,6 +325,33 @@
             <span id="pMeta" class="pmeta"></span>
           </div>
           <div class="p-top-right">
+            <div id="srWrap" class="srwrap hidden">
+              <button id="btnSuperRes" class="p-pill sr-btn" type="button" title="Anime4K 超分（WebGPU）：仅提升渲染清晰度，不补帧、不改变帧率" aria-label="超分设置" aria-haspopup="dialog" aria-controls="srMenu" aria-expanded="false" aria-pressed="false">
+                <span class="sr-spark" aria-hidden="true">✦</span><span id="srLabel">超分</span>
+              </button>
+              <div id="srMenu" class="p-menu sr-menu hidden" role="dialog" aria-label="超分设置">
+                <div class="sr-head"><b>Anime4K 超分</b><span class="sr-gpu">WebGPU</span></div>
+                <p class="sr-desc">用本机显卡实时放大画面；不补帧、不改变片源码率和帧率。</p>
+                <div class="sr-row"><span>开关</span><button id="srToggle" class="sr-toggle" type="button" aria-pressed="false">已关闭</button></div>
+                <div class="sr-label">算法模式</div>
+                <div class="sr-grid sr-modes" role="radiogroup" aria-label="超分算法模式">
+                  <button class="sr-opt" type="button" role="radio" aria-checked="false" data-sr-mode="ModeA" title="ModeA：轻量管线">A 轻量</button>
+                  <button class="sr-opt" type="button" role="radio" aria-checked="false" data-sr-mode="ModeB" title="ModeB：均衡管线">B 均衡</button>
+                  <button class="sr-opt" type="button" role="radio" aria-checked="false" data-sr-mode="ModeC" title="ModeC：增强管线">C 增强</button>
+                  <button class="sr-opt" type="button" role="radio" aria-checked="false" data-sr-mode="ModeAA" title="ModeAA：细节管线，显卡负载更高">AA 细节</button>
+                  <button class="sr-opt" type="button" role="radio" aria-checked="false" data-sr-mode="ModeBB" title="ModeBB：细节管线，显卡负载更高">BB 细节</button>
+                  <button class="sr-opt" type="button" role="radio" aria-checked="false" data-sr-mode="ModeCA" title="ModeCA：细节管线，显卡负载更高">CA 细节</button>
+                </div>
+                <div class="sr-label">放大倍数</div>
+                <div class="sr-grid sr-scales" role="radiogroup" aria-label="超分放大倍数">
+                  <button class="sr-opt" type="button" role="radio" aria-checked="false" data-sr-scale="1.5">1.5×</button>
+                  <button class="sr-opt" type="button" role="radio" aria-checked="false" data-sr-scale="2">2×</button>
+                  <button class="sr-opt" type="button" role="radio" aria-checked="false" data-sr-scale="3">3×</button>
+                  <button class="sr-opt" type="button" role="radio" aria-checked="false" data-sr-scale="4">4×</button>
+                </div>
+                <div id="srHint" class="sr-hint" role="status" aria-live="polite">关闭 · 仅提升画面细节，不插帧，不改变片源码率与帧率</div>
+              </div>
+            </div>
             <span id="resBadge" class="resbadge hidden" title="当前播放分辨率"></span>
             <button id="btnClosePlayer" class="p-icon-btn p-close" type="button" title="关闭播放器（Esc）" aria-label="关闭播放器">
               <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M6 6l12 12M18 6L6 18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
@@ -715,6 +743,7 @@
 </div>
 <div id="toast" class="toast hidden"></div>
 <script src="/vendor/hls.light.min.js"></script>
+<script src="/enhance.js"></script>
 <script src="/app.js"></script>
 </body>
 </html>

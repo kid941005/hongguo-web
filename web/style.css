@@ -1254,3 +1254,36 @@ body{
 @media (max-width:680px){
   .hg-actions .btn{flex:1 1 auto;justify-content:center}
 }
+
+/* ================= 客户端 Anime4K 超分（WebGPU，可选） ================= */
+.sr-canvas{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;z-index:1;pointer-events:none;background:#000}
+#video.sr-source{opacity:0}
+.srwrap{position:relative;display:inline-flex;flex:0 0 auto}
+.sr-btn{height:30px;padding:0 10px;gap:5px;font-size:11.5px;background:rgba(0,0,0,.32);border-color:rgba(255,255,255,.16);color:rgba(255,255,255,.88)}
+.sr-spark{font-size:12px;line-height:1;opacity:.72}
+.sr-btn:hover{background:rgba(255,255,255,.16);color:#fff}
+.sr-btn.on{color:#05201d;background:#84ebd8;border-color:transparent;font-weight:700;box-shadow:0 0 0 1px rgba(132,235,216,.35)}
+.sr-btn.on:hover{color:#05201d;background:#9af2e2}
+.sr-btn.on .sr-spark{opacity:1}
+.sr-btn.starting .sr-spark{animation:sr-pulse .9s ease-in-out infinite}
+@keyframes sr-pulse{50%{opacity:.25}}
+.p-menu.sr-menu{position:fixed;top:0;bottom:auto;left:0;right:auto;width:256px;max-width:calc(100vw - 24px);max-height:calc(100dvh - 24px);overflow-y:auto;overscroll-behavior:contain;padding:12px;z-index:40;text-align:left}
+.sr-head{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:5px;color:#f3f5fb}
+.sr-head b{font-size:12.5px;font-weight:700;letter-spacing:.2px}
+.sr-gpu{font-size:9px;font-weight:700;letter-spacing:.5px;color:#84ebd8;border:1px solid rgba(132,235,216,.4);background:rgba(132,235,216,.1);border-radius:5px;padding:2px 5px;line-height:1.2}
+.sr-desc{margin:0 0 9px;color:rgba(255,255,255,.55);font-size:10.5px;line-height:1.55}
+.sr-row{display:flex;align-items:center;justify-content:space-between;gap:8px;margin:2px 0 3px;font-size:12px;color:#e9edf6}
+.sr-toggle{min-width:72px;height:28px;padding:0 11px;border:1px solid rgba(255,255,255,.2);border-radius:8px;background:rgba(255,255,255,.08);color:#e9edf6;font-size:11.5px;line-height:1;cursor:pointer}
+.sr-toggle:hover{background:rgba(255,255,255,.15)}
+.sr-toggle.on{color:#05201d;background:#84ebd8;border-color:transparent;font-weight:700}
+.sr-label{margin:9px 0 5px;color:rgba(255,255,255,.48);font-size:10px;letter-spacing:.4px}
+.sr-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:4px}
+.sr-scales{grid-template-columns:repeat(4,minmax(0,1fr))}
+.sr-opt{height:29px;padding:0 3px;border:1px solid transparent;border-radius:7px;background:rgba(255,255,255,.055);color:#dfe5ef;font-size:11px;line-height:1;white-space:nowrap;cursor:pointer}
+.sr-opt:hover{background:rgba(255,255,255,.13);color:#fff}
+.sr-opt.on{color:#b9fff3;border-color:rgba(132,235,216,.5);background:rgba(132,235,216,.14);font-weight:700}
+.sr-hint{margin-top:10px;padding-top:8px;border-top:1px solid rgba(255,255,255,.1);color:rgba(255,255,255,.56);font-size:10px;line-height:1.55;overflow-wrap:anywhere}
+@media (max-width:500px){
+  .sr-btn{height:28px;padding:0 7px;font-size:10.5px}
+  .resbadge{padding:3px 5px;font-size:10px}
+}

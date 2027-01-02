@@ -30,3 +30,10 @@
 ## 5. 前端依赖
 
 - `web/vendor/hls.light.min.js`：hls.js 1.5.x（Apache-2.0），文件头保留原版权声明。
+
+## 6. web/vendor/anime4k-webgpu/（可选客户端超分）
+
+- 来源：npm 发行包 `anime4k-webgpu@1.0.0`（仓库 `Anime4KWebBoost/Anime4K-WebGPU`，包元数据 `license: "MIT"`）。
+- `web/vendor/anime4k-webgpu/index.js` 与 `LICENSE.md` 原样保留自该发行包；完整许可与版权声明见同目录 `LICENSE.md`。
+- 许可：MIT。
+- `web/enhance.js` 是本项目独立编写的浏览器适配层（按需加载、WebGPU 画布呈现、播放器叠加和错误回收），不包含 MoonTVPlus 的 CC BY-NC-SA 代码。发行包 `index.js` 未被改写；适配器调用其 presets/纹理输出接口，并改写、复用了 MIT 上游 renderer 的 WGSL 全屏呈现与逐帧渲染循环（文件头有来源注释）。上游 renderer 的 MIT 许可与发行包内 `LICENSE.md` 一并保留。

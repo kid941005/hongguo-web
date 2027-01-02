@@ -37,6 +37,7 @@
 | 第三方源 | 糖葫芦单文件 JS 源与 HGhubX v1 JSON 源；受限子进程/专用插件线程运行；导入自检、日志、删除、可选 HTTPS 自动更新；多源并发聚合搜索与播放失败换源 |
 | 发现 | 首页精选、分类分页、搜索、推荐、猜你喜欢与无限滚动；推荐可按男频/女频等本地估算偏好重排 |
 | 播放 | HLS 多码率/视频直连、进度续播、倍速、选集、跨季连播、定时关闭、全屏与快捷键；失败诊断、兼容 360P 与替代源 |
+| 客户端超分（可选） | 支持的浏览器可按需启用 Anime4K WebGPU 实时放大（六种算法、1.5/2/3/4×）；纯本机显示增强，不补帧、不改片源码率/帧率，不写入下载文件；缺少 WebGPU 接口或非安全上下文时隐藏入口，运行失败则回落原始播放 |
 | 下载到 NAS | 服务端后台下载、单集直下、内置红果 1–8 路分块多线程、每任务线程数与保存位置（DATA_DIR 内相对目录或任意已挂载并经 DOWNLOAD_ROOTS 允许的容器目录）；合并合集；本地封面与标准 NFO；任务取消/重试/直接播放 |
 | 个人数据 | 账号登录、历史与续播、收藏、追剧、新一季订阅、站内提醒、倍速偏好；可选红果官方账号扫码同步历史与收藏 |
 | 运维 | /health、/api/metrics、/api/alerts、缓存清理、预热、Webhook、访问日志、镜像自动升级、独立更新器 |
@@ -99,7 +100,7 @@ curl -s http://localhost:8787/health
 正常响应示意：
 
 ```json
-{"service":"hongguo-web","ok":true,"version":"0.31.0","active":"hongguo","sources":5,"accounts":true,"tokenRequired":true,"update":{"available":false,"version":""}}
+{"service":"hongguo-web","ok":true,"version":"0.33.0","active":"hongguo","sources":5,"accounts":true,"tokenRequired":true,"update":{"available":false,"version":""}}
 ```
 
 `version` 是当前运行补丁版本；镜像出厂版本见设置页或更新状态。两者含义不同，见下文。可选冒烟脚本：
@@ -239,7 +240,7 @@ curl -s http://localhost:8787/health
 
 - **临时暂停**：`docker compose stop docker-updater`。下次 `docker compose up -d` 会再次启动它；不建议仅依赖 `DOCKER_UPDATE_DISABLED: "1"` 作长期隔离，它仍保留运行的 root/socket 特权容器。
 - **彻底关闭**：删除或注释 Compose 中整个 `docker-updater` 服务，执行 `docker compose up -d --remove-orphans`。如果旧部署的运行中更新器没有被 Compose 关联清理，再执行 `docker rm -f hongguo-web-updater`（自定义名用实际名）并 `docker ps` 确认不存在。只执行 stop 或只移除 profile 都不会删除旧容器。
-- **固定 `:0.31.0` / `@sha256:<digest>`**：镜像标签或摘要被固定后不会自动追最新；必须同时关闭更新器，否则它仍按默认 `DOCKER_UPDATE_IMAGE=:latest` 拉取并替换主容器。固定 digest 时更新器也拒绝 digest 作为更新目标，不要保留它。
+- **固定 `:0.33.0` / `@sha256:<digest>`**：镜像标签或摘要被固定后不会自动追最新；必须同时关闭更新器，否则它仍按默认 `DOCKER_UPDATE_IMAGE=:latest` 拉取并替换主容器。固定 digest 时更新器也拒绝 digest 作为更新目标，不要保留它。
 - **源码构建、完整出厂包或自建镜像**：默认关闭自动跟随官方 `:latest`。完整出厂包生成的 profile 自动停用更新器定义；自行从源码构建则手动删除/注释 `docker-updater` 并清理遗留容器。若希望自建镜像也自动更新，可发布到公开带标签仓库并把 `DOCKER_UPDATE_IMAGE` 改成该引用，同时确保容器名和 socket bind 匹配；当前更新器不支持私有仓库认证。
 - **完整包切换残留警告**：profile 只阻止这次 compose 启动更新器，不会停止/删除以前从默认 Compose 部署并仍在运行的旧更新器；`--remove-orphans` 也不会清理被 profile 隐藏的服务。切换前必须先移除旧更新器，见完整包章节。
 
@@ -258,7 +259,7 @@ curl -s http://localhost:8787/health
 | 镜像 | 说明 |
 | --- | --- |
 | `ghcr.io/kid941005/hongguo-web:latest` | 默认 Compose 使用，当前最高正式版本；主服务 `pull_policy: always` |
-| `ghcr.io/kid941005/hongguo-web:<版本>` | 固定正式版本，如 `:0.31.0`；同名标签也在 Docker Hub `kid941005/hongguo-web` |
+| `ghcr.io/kid941005/hongguo-web:<版本>` | 固定正式版本，如 `:0.33.0`；同名标签也在 Docker Hub `kid941005/hongguo-web` |
 | `:edge` | main 分支构建的滚动预览，不等同于正式版；不要用于稳定出厂部署 |
 
 - 正式版本由 `vX.Y.Z` tag 触发构建，`scripts/resolve-image-tags.sh` 只在发布版本为最高稳定版时推进 `latest`；重跑旧 tag 不会把 `latest` 回退。语义化版本以 GitHub Release 与标签为准，不凭本地源码版本号猜测镜像是否已推送。
@@ -283,10 +284,10 @@ curl -s http://localhost:8787/health
 
 ```bash
 # 从 GitHub Release 下载完整包，并校验发布页给出的 SHA-256
-gh release download v0.31.0 --pattern 'hongguo-web-full-0.31.0.tar.gz'
-sha256sum hongguo-web-full-0.31.0.tar.gz   # PowerShell: Get-FileHash -Algorithm SHA256
-tar -xzf hongguo-web-full-0.31.0.tar.gz
-cd hongguo-web-0.31.0
+gh release download v0.33.0 --pattern 'hongguo-web-full-0.33.0.tar.gz'
+sha256sum hongguo-web-full-0.33.0.tar.gz   # PowerShell: Get-FileHash -Algorithm SHA256
+tar -xzf hongguo-web-full-0.33.0.tar.gz
+cd hongguo-web-0.33.0
 
 # 直接编辑基础 Compose：TOKEN 必须改；数据目录仍默认 ./hongguo-data
 docker compose -f compose.yaml -f compose.release.yaml up -d --build
@@ -428,6 +429,13 @@ cd server && pnpm install --prod --frozen-lockfile && cd .. && APP_VERSION=dev n
 - 快捷键（焦点不在输入框/交互控件且播放器打开）：空格或 K 播放/暂停，←/→ 前后 5 秒（界面按钮为 ±10 秒），↑/↓ 音量 ±10%，M 静音，F 全屏，`,` / `.` 调整倍速，B 上一集，N 下一集，Esc 逐级关闭菜单/全屏/播放器。
 - HEVC 1080P 在支持硬件/软件解码的浏览器可原片直连；无头或旧浏览器可能只有声音无画面，此时可切 360P 兼容线路或等服务器按需转成 H.264。界面提示“当前设备解不了这一档画面（常见于 HEVC 有声音无画面），请切到 360P 兼容线路或换源。”不等于上游没有链接，也不保证无头 Chrome 能直接显示 HEVC。
 
+### 可选客户端超分（Anime4K WebGPU）
+
+- 播放器右上角「✦ 超分」提供本机实时放大：WebGPU 可用且页面为 HTTPS 或 localhost 时显示；默认关闭 / `ModeA` / `2×`，可选六种算法与 `1.5×/2×/3×/4×`。偏好只存本浏览器，不需要环境变量或服务端配置。
+- **只做空间超分，不插帧、不改变帧率，也不改变服务端码率、下载内容或 NFO。** MoonTVPlus 本身没有插帧实现；本项目未复制其 CC BY-NC-SA 代码，而是集成 npm `anime4k-webgpu@1.0.0`（MIT）并编写独立适配层，许可见 [第三方声明](THIRD-PARTY-NOTICES.md) 与 [客户端超分说明](docs/客户端超分.md)。
+- 大库约 3.4 MB，仅用户开启时按需加载；各模式/倍数切换会重建并释放旧 GPU 会话；关闭开关、关闭播放器或播放器隐藏时释放资源并恢复原始 video。无 WebGPU、组件加载失败、设备丢失或分辨率超限时停止本次超分并回落到原播放，保留用户显式偏好供重试，不阻塞观看。
+- 超分消耗**客户端** GPU、显存与电量，真人内容收益有限；建议从默认轻量档试用。只支持 WebGPU 的浏览器/设备，不代表在无头软件渲染下验证过的画质或速度等同真实 GPU；详见 [客户端超分说明](docs/客户端超分.md)。
+
 ### 下载到任意已挂载目录
 
 下载位置不再限定在 `/app/data`。应用只在**管理员明确允许的容器内目录**写入；不会接受宿主机路径或未挂载目录，仍需 Docker 卷映射把容器目录映射到宿主机。以下示例直接写在 Compose 中（不使用 `.env` 或变量插值）：
@@ -520,7 +528,7 @@ services:
 
 ### 组件与数据流
 
-- **单实例 Node.js 后端 + 原生前端**：要求 Node ≥ 22.13（SQLite/ESM 等运行条件），入口 [server/start.mjs](server/start.mjs)，依赖在 [server/package.json](server/package.json)；前端位于 `web/`（原生 JS、HLS 播放与 hls.js），由同一 HTTP 服务托管。`WEB_CONCURRENCY>1` 时启用 cluster 只读边缘 worker，属高级部署能力，不是多租户隔离。
+- **单实例 Node.js 后端 + 原生前端**：要求 Node ≥ 22.13（SQLite/ESM 等运行条件），入口 [server/start.mjs](server/start.mjs)，依赖在 [server/package.json](server/package.json)；前端位于 `web/`（原生 JS、HLS 播放与 hls.js；可选客户端超分的独立适配在 `web/enhance.js`，MIT 算法库原样放在 `web/vendor/anime4k-webgpu/`），由同一 HTTP 服务托管。`WEB_CONCURRENCY>1` 时启用 cluster 只读边缘 worker，属高级部署能力，不是多租户隔离。
 - **目录与播放层**：`server/catalog.mjs` 聚合内置红果和第三方的 home/category/detail/search；`provider.mjs` / `official.mjs` / `vendor/hongguo.cjs` 负责官方签名、模型档位、取址和解密；`media.mjs` / `stream.mjs` / `transcode.mjs` / `hls-tc.mjs` 负责安全代理、Range、兼容转码与缓存。`server/updater.mjs` 是轻量 OTA；`server/docker-updater.mjs` 是独立镜像更新器；`sources/` 是 JS 与 HGhubX 源的沙箱、校验、安装和管理。
 - **数据位置**：`DATA_DIR` 是唯一状态根，典型包括 `hongguo.db`（账号/个人数据等 SQLite）、`account.key` 或外部 `HG_ACCOUNT_KEY`、`sources/`（用户源）、`source-storage/`（HGhubX 持久 KV）、`downloads/`（任务状态）、下载内容及封面/NFO、`runtime/` 与更新备份、`catalog-cache` / `hls-cache` / 临时转码区。官网镜像的只读基线在 `/app/.factory`；`APP_VERSION` 是镜像出厂版本，当前生效补丁版本由 OTA 状态报告，两者可以不同，这是设计而非故障。
 - **后端网络**：官方播放签名属于上游客户端兼容实现，可能受区域、设备身份、风控、上游协议变更与网络环境；源码保留了主链失败后的降级/回退并返回明确错误，不能承诺所有档位任意时间可用。内置账号扫码同步仅面向本人账号，凭据加密保存在服务端，不提供第三方源登录接管。
@@ -538,6 +546,7 @@ services:
 - 单一实例面向个人/家庭自托管；下载任务、播放通道探针和更新器状态是全局的，没有按用户分权或商业平台的审计/管理员角色。账户无邮件找回/短信验证。
 - 第三方源上游说变就变；中文聚合类源可能分页到末页不完整、账号被禁、地区不可用或接口要求自研签名。能用“导入/自检通过”不等于长期稳定。黄果社区包未在线全面验证；星芽等登录鉴权若上游风控升级仍可能失败。
 - 无头 Chrome 或浏览器缺 HEVC/VVC 解码时可能仅声音或触发服务端转码，转码受 CPU/GPU、输入上限、磁盘与超时影响；高码率长视频应留足空间并观察 `/api/metrics`、日志与任务错误。客户端性能和 CDN 等网络状况不是服务端能完全控制的。
+- 客户端超分仅在支持 WebGPU 的安全上下文（HTTPS 或 localhost）可用；纯前端空间放大，不补帧、不提高片源真实分辨率，也不替代解码兼容转码。更高倍数/细节模式增加本机 GPU 负载；本仓库的真实验证使用无头 Chrome 的软件 WebGPU 适配器，未验证所有物理手机/硬件 GPU/iOS WebKit 的帧率与画质，不支持或设备丢失时自动回到原始播放。
 - 自动更新器当前只匿名拉取公开镜像、无法拉取私有仓库；旧容器使用静态 IP 时会跳过更新（`docker_updater_skip_static_ip`）；仅处理普通单容器换镜像，不升级 Docker Engine/Compose 插件，也不自动修改 Compose 文件。运行中切换事务没有持久化事务日志：Docker daemon 崩溃或强杀可能留下 `-next-` / `-previous-` 容器需人工恢复，详见上文与运维报告。
 - 轻量 OTA **永远不会升级镜像本身**，也不会修改镜像出厂版本、只读根或新增二进制依赖；默认只是通知。不要在旧镜像的 OTA 上期望获得新镜像的启动级修复，版本异常时先按上文拉取/重建镜像。
 
@@ -564,7 +573,7 @@ node server/selftest.mjs
 for t in server/tests/*.mjs; do node "$t" || exit 1; done
 ```
 
-自测为离线/无外网依赖的单元与集成断言（当前约 1250 条，随版本增加）；专项脚本覆盖源沙箱、HGhubX 兼容、下载多线程/保存位置/合并/NFO/旧布局回归、星芽源、OTA 策略、完整包工具链、Docker 更新器的状态机/重建配置模拟边界等，数量随版本增长，以实际输出为准。本地不装 `pnpm` 时 CI 会在固定 Node 镜像里安装生产依赖并运行同一套检查；GPU、ffmpeg、真实上游与 Docker Engine 行为需额外环境，不应当用 mock 测试冒充真实硬件/上游已验收。
+自测为离线/无外网依赖的单元与集成断言（当前约 1250 条，随版本增加）；专项脚本覆盖源沙箱、HGhubX 兼容、下载多线程/保存位置/合并/NFO/旧布局回归、星芽源、OTA 策略、完整包工具链、Docker 更新器的状态机/重建配置模拟边界等，数量随版本增长，以实际输出为准。可选超分的专项回归为 `server/tests/p28-superres.mjs`；其中 mock 验证逻辑与生命周期，真实浏览器验证见 [客户端超分说明](docs/客户端超分.md)。本地不装 `pnpm` 时 CI 会在固定 Node 镜像里安装生产依赖并运行同一套检查；GPU、ffmpeg、真实上游与 Docker Engine 行为需额外环境，不应当用 mock 测试冒充真实硬件/上游已验收。
 
 ### GitHub Actions 与发布流水线
 
@@ -579,6 +588,7 @@ for t in server/tests/*.mjs; do node "$t" || exit 1; done
 
 ### 版本说明
 
+- **v0.33.0**：播放器新增默认关闭的可选客户端 Anime4K WebGPU 超分。支持 WebGPU 的安全上下文中可按需启用六种算法预设与 1.5×/2×/3×/4× 放大，仅增强本机显示，不插帧、不修改服务端取流/下载文件/码率/帧率，失败时回落原始播放；许可与验证边界见 `docs/客户端超分.md`。
 - **v0.32.0**：下载目录支持容器内任意已挂载绝对路径。新增 `DOWNLOAD_ROOTS` 允许根（绝对 `DOWNLOAD_DIR` 也可隐式允许），下载面板/API 可保存或按任务指定挂载根内子目录；外部目录沿用受管根/任务标记、真实路径边界、独占目录清理与重启恢复，并继续兼容 `DATA_DIR` 内相对保存位置。
 - **v0.31.0（文档与发布工程）**：重写 README，按实际代码校准 OTA 自动闸门与手动写盘/延后重启的区别、镜像出厂版本、更新器安全与停止边界、下载合集与混合分集/NFO 布局、鉴权与源兼容性、环境变量及实际工作流触发器；记录 docker.sock 自动升级与重启语义；每个正式 Release 使用随源码评审、由 CI 校验的详细说明，并为 v0.29.0、v0.30.0 回填正文。发布工具链以 tag 提交时间固定 OTA 补丁 tar mtime 与清单 `releasedAt`，使同一提交重跑可复现，并在 verify 阶段核对 tag、`server/package.json` 与说明一致。应用运行时行为与 v0.30.0 相同，实际功能是截至 v0.30.0 的稳定实现。
 - **v0.30.0**：Docker 部署新增独立 `docker-updater` 自动跟随最新公开镜像，健康验证/失败恢复、配置/端口/卷/健康检查继承新镜像默认并保留用户覆盖；完整包本地构建默认禁用自动跟随。

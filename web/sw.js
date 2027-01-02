@@ -10,7 +10,7 @@
 const CACHE_REV = 'v2';
 const STATIC_CACHE = 'hg-static-' + CACHE_REV;
 const PRECACHE = [
-  '/', '/index.html', '/style.css', '/app.js',
+  '/', '/index.html', '/style.css', '/app.js', '/enhance.js',
   '/vendor/hls.light.min.js', '/manifest.webmanifest',
   '/icons/icon-192.png', '/icons/icon-512.png',
 ];
@@ -18,8 +18,10 @@ const PRECACHE = [
 // 其它同源 GET（未来的下载/导出/更新包/用户文件等动态路由）一律不拦截、不写缓存，
 // 避免把敏感响应存进 hg-static-*；/api/ 与 /health 仍在 fetch 里单独排除。
 const STATIC_PATHS = new Set([
-  '/', '/index.html', '/style.css', '/app.js',
+  '/', '/index.html', '/style.css', '/app.js', '/enhance.js',
   '/vendor/hls.light.min.js', '/manifest.webmanifest',
+  // Anime4K 库较大，不强制预缓存；仅用户开启超分时按需下载，经此白名单进入离线缓存。
+  '/vendor/anime4k-webgpu/index.js',
 ]);
 function isStaticPath(pathname) {
   return STATIC_PATHS.has(pathname) || pathname.indexOf('/icons/') === 0;
