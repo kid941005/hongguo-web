@@ -28,6 +28,24 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 let assertCount = 0;
 const managers = [];
 const createdBases = [];
+// chmod 只读在 Windows 会拒绝覆盖，但 Linux root（CI 的 Node 容器）仍可写，不能用来注入故障。
+// 仅拦截指定的 settings.json / tasks.json 临时文件，让两个平台走同一条真实的写入失败回滚路径。
+const writeFaultTargets = new Set();
+const nativeWriteFile = fsp.writeFile;
+fsp.writeFile = async function writeFileWithFaults(file, data, options) {
+  const name = String(file);
+  for (const target of writeFaultTargets) {
+    if (name.startsWith(target + ".") && name.endsWith(".tmp")) {
+      const error = new Error("注入保存文件写盘失败");
+      error.code = "EACCES";
+      throw error;
+    }
+  }
+  return nativeWriteFile.call(this, file, data, options);
+};
+function failWritesTo(target, enabled) {
+  if (enabled) writeFaultTargets.add(target); else writeFaultTargets.delete(target);
+}
 
 function check(cond, msg) { assertCount += 1; if (!cond) throw new Error("断言失败: " + msg); }
 function setEnv(vars) {
@@ -597,7 +615,7 @@ SCENARIOS["mr2-settings-fail"] = { kind: "single", run: async (ctx) => {
   check(samePathText(baseSettings.dir, stateDirOf(L.dataDir)) && baseSettings.threads === 2, "初始设置写入成功");
   const settingsRaw = fs.readFileSync(L.settingsFile, "utf8");
   const settingsBefore = manager.getSettings();
-  fs.chmodSync(L.settingsFile, 0o444);
+  failWritesTo(L.settingsFile, true);
   const fresh = path.join(L.mountA, "fresh-root", "deep");
   const failure = await expectReject(manager.setSettings({ subdir: fresh, threads: 4 }), null, null, "只读 settings.json 的 setSettings");
   check(["EPERM", "EACCES", "EBUSY"].includes(failure.code), "setSettings 失败码应为文件系统错误，实际 " + failure.code + " " + failure.message);
@@ -611,7 +629,7 @@ SCENARIOS["mr2-settings-fail"] = { kind: "single", run: async (ctx) => {
   check(typeof manager.list().saveError === "string" && manager.list().saveError.length > 0, "list().saveError 暴露保存失败");
   const rootsNow = manager.getSettings().roots;
   check(rootsNow.length === 1 && samePathText(rootsNow[0], L.mountA), "settings.roots 仍列出配置的允许根");
-  fs.chmodSync(L.settingsFile, 0o644);
+  failWritesTo(L.settingsFile, false);
   const retried = await manager.setSettings({ subdir: fresh, threads: 4 });
   check(samePathText(retried.dir, fresh) && retried.threads === 4 && samePathText(retried.subdir, fresh), "恢复可写后重试 setSettings 成功");
   check(rootMarkerAt(fresh) === ROOT_MARKER_TEXT, "重试成功后写入根标记");
@@ -619,14 +637,14 @@ SCENARIOS["mr2-settings-fail"] = { kind: "single", run: async (ctx) => {
   check(!!settingsNow && samePathText(settingsNow.subdir, fresh) && settingsNow.threads === 4 && settingsNow.nfo === true, "重试成功后 settings.json 持久化新目录与线程数");
   // 已有根下更深的子目录写盘失败：只回收本次新建子目录，既有根与标记保留
   const again = path.join(fresh, "deeper");
-  fs.chmodSync(L.settingsFile, 0o444);
+  failWritesTo(L.settingsFile, true);
   await expectReject(manager.setSettings({ subdir: again, threads: 6 }), null, null, "已有根下的新子目录写盘失败");
   check(rootMarkerAt(fresh) === ROOT_MARKER_TEXT, "回滚不删除既有根的标记");
   check(samePathText(manager.getSettings().dir, fresh), "第二次失败后保存目录仍为上次成功值");
   check(manager.getSettings().threads === 4, "第二次失败后线程数仍为上次成功值");
   check(!fs.existsSync(again), "第二次失败只回滚本次新建的子目录");
   check(fs.readFileSync(L.settingsFile, "utf8") === JSON.stringify(readJson(L.settingsFile), null, 2) || readJson(L.settingsFile).threads === 4, "第二次失败后 settings.json 仍为旧值");
-  fs.chmodSync(L.settingsFile, 0o644);
+  failWritesTo(L.settingsFile, false);
   check(samePathText((await manager.setSettings({ subdir: fresh })).dir, fresh), "回到原目录的设置可保存");
   check(hasEvent(logs, "downloads_save_failed", (e) => e.context === "set_settings") && events(logs, "downloads_save_failed").length >= 2, "两次失败均有保存失败日志");
 }};
@@ -643,7 +661,7 @@ SCENARIOS["mr2-tasks-fail"] = { kind: "single", run: async (ctx) => {
   check(samePathText(path.dirname(keep.dir), L.mountA) && insideDir(L.mountA, keep.dir), "初始任务落在挂载根下");
   const tasksRaw = fs.readFileSync(L.tasksFile, "utf8");
   const keepFiles = visible(keep.dir);
-  fs.chmodSync(L.tasksFile, 0o444);
+  failWritesTo(L.tasksFile, true);
   const fresh = path.join(L.mountA, "fresh-root", "sub");
   const failedCreate = await expectReject(manager.create({ source: "p27", id: "extA", subdir: fresh }), null, null, "只读 tasks.json 的 create");
   check(["EPERM", "EACCES", "EBUSY"].includes(failedCreate.code), "create 落盘失败应为文件系统错误，实际 " + failedCreate.code + " " + failedCreate.message);
@@ -658,7 +676,7 @@ SCENARIOS["mr2-tasks-fail"] = { kind: "single", run: async (ctx) => {
   check(JSON.stringify(visible(keep.dir)) === JSON.stringify(keepFiles), "已提交任务目录不受失败请求影响");
   check(rootMarkerAt(L.mountA) === ROOT_MARKER_TEXT, "已存在挂载根的根标记保留");
   check(JSON.stringify(visible(L.mountA)) === JSON.stringify([path.basename(keep.dir)]), "挂载根内无失败请求残留目录，实际 " + JSON.stringify(visible(L.mountA)));
-  fs.chmodSync(L.tasksFile, 0o644);
+  failWritesTo(L.tasksFile, false);
   const recovered = await manager.create({ source: "p27", id: "extA", subdir: fresh });
   check(insideDir(L.mountA, recovered.dir) && samePathText(path.dirname(recovered.dir), fresh), "恢复可写后可在同一新根创建任务");
   check(rootMarkerAt(fresh) === ROOT_MARKER_TEXT, "恢复后新根写入根标记");
@@ -673,7 +691,7 @@ SCENARIOS["mr2-tasks-fail"] = { kind: "single", run: async (ctx) => {
   const dirLow = path.join(L.dataDir, "race-root", "sub");
   const dirUpper = process.platform === "win32" ? path.join(L.dataDir, "RACE-ROOT", "Sub") : dirLow;
   check(samePathText(dirLow, dirUpper), "两个拼写指向同一内部保存根");
-  fs.chmodSync(L.settingsFile, 0o444);
+  failWritesTo(L.settingsFile, true);
   const pSettings = manager.setSettings({ subdir: dirLow }).then(() => ({ ok: true }), (error) => ({ ok: false, error }));
   await sleep(30);
   const pCreate = manager.create({ source: "p27", id: "extC", subdir: dirUpper }).then((task) => ({ ok: true, task }), (error) => ({ ok: false, error }));
@@ -697,7 +715,7 @@ SCENARIOS["mr2-tasks-fail"] = { kind: "single", run: async (ctx) => {
     check(!fs.existsSync(raceTask.dir), "删除后并发任务目录清理");
     check(rootMarkerAt(dirLow) === ROOT_MARKER_TEXT && fs.existsSync(dirLow), "删除任务后该内部根及标记保留");
   }
-  fs.chmodSync(L.settingsFile, 0o644);
+  failWritesTo(L.settingsFile, false);
   const settle = await manager.setSettings({ subdir: dirLow });
   check(samePathText(settle.dir, dirLow) && samePathText(manager.getSettings().dir, dirLow), "恢复可写后设置到该内部根成功");
   const after = await manager.create({ source: "p27", id: "extD" });
@@ -709,7 +727,7 @@ SCENARIOS["mr2-tasks-fail"] = { kind: "single", run: async (ctx) => {
   const revUpper = process.platform === "win32" ? path.join(L.dataDir, "REV-ROOT", "Sub") : revLow;
   check(samePathText(revLow, revUpper), "反向并发两个拼写指向同一根");
   const revTasksRaw = fs.readFileSync(L.tasksFile, "utf8");
-  fs.chmodSync(L.tasksFile, 0o444);
+  failWritesTo(L.tasksFile, true);
   const c1 = manager.setSettings({ subdir: revLow }).then((value) => ({ ok: true, value }), (error) => ({ ok: false, error }));
   await sleep(30);
   const c2 = manager.create({ source: "p27", id: "extE", subdir: revUpper }).then((task) => ({ ok: true, task }), (error) => ({ ok: false, error }));
@@ -724,7 +742,7 @@ SCENARIOS["mr2-tasks-fail"] = { kind: "single", run: async (ctx) => {
   check(manager.list().tasks.every((task) => task.seriesId !== "extE"), "反向并发：失败任务不在任务列表");
   const revState = readJson(L.tasksFile);
   check(fs.readFileSync(L.tasksFile, "utf8") === revTasksRaw && !!revState && revState.tasks.every((task) => task.seriesId !== "extE"), "反向并发：tasks.json 保持原样且不含失败任务");
-  fs.chmodSync(L.tasksFile, 0o644);
+  failWritesTo(L.tasksFile, false);
   const revTask = await manager.create({ source: "p27", id: "extE" });
   check(insideDir(revLow, revTask.dir), "反向恢复后可创建任务，实际 " + revTask.dir);
   await waitTask(manager, revTask.id);
@@ -873,7 +891,8 @@ PHASES["c2-shortname-create-p2"] = async (ctx) => {
   check(rootMarkerAt(ids.longTarget) === ROOT_MARKER_TEXT && fs.existsSync(ids.longTarget), "删除 B 任务后保留长名根与根标记");
   await expectTaskGone(manager, b.id);
 };
-SCENARIOS["c2-shortname-create"] = { kind: "multi", phases: ["c2-shortname-create-p1", "c2-shortname-create-p2"] };
+// 8.3 短文件名是 Windows 专属语义；POSIX 的符号链接别名按安全策略必须拒绝，不能冒充同一个有效根。
+if (process.platform === "win32") SCENARIOS["c2-shortname-create"] = { kind: "multi", phases: ["c2-shortname-create-p1", "c2-shortname-create-p2"] };
 
 // 重载：旧任务的任务目录/媒体库/文件/播放/删除在重启后保持不变。
 PHASES["reload-keep-p1"] = async (ctx) => {
